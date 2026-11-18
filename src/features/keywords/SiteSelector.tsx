@@ -15,7 +15,10 @@ export function SiteSelector({ className }: { className?: string }) {
   return (
     <div className={className}>
       <Select dir="rtl" value={activeSiteId ?? ""} onValueChange={setActiveSiteId}>
-        <SelectTrigger className="w-full min-w-56 gap-2 bg-card sm:w-80 [&>span]:truncate" aria-label="انتخاب سایت فعال">
+        <SelectTrigger
+          className="w-full min-w-56 gap-2 bg-card sm:w-80 [&>span]:truncate"
+          aria-label="انتخاب سایت فعال"
+        >
           <Globe className="size-4 text-muted-foreground" aria-hidden />
           <SelectValue placeholder="سایت فعالی وجود ندارد" />
         </SelectTrigger>
