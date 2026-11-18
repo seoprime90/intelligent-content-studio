@@ -46,3 +46,64 @@ export interface ExternalService {
   category: "cms" | "seo" | "storage" | "infra" | "ai" | "automation" | "backend";
   status: ServiceStatus;
 }
+
+/* ---------- Keyword Intelligence (UI-01) ---------- */
+export type SiteId = string;
+export type SiteStatus = "active" | "inactive";
+export type SiteIntegration = "wordpress" | "rankmath" | "gsc";
+/** Demo-only indicator. "demo_connected" never means a real connection exists. */
+export type IntegrationIndicator = "demo_connected" | "not_connected" | "error";
+
+export interface Site {
+  siteId: SiteId;
+  tenantId: TenantId;
+  name: string;
+  domain: string;
+  status: SiteStatus;
+  connections: Record<SiteIntegration, IntegrationIndicator>;
+  lastSyncAt: string | null; // ISO
+}
+
+export type KeywordKpiKey =
+  | "indexed_pages"
+  | "keywords"
+  | "clusters"
+  | "content_opportunities"
+  | "update_opportunities"
+  | "internal_links";
+
+export interface SiteTrendPoint {
+  date: string; // ISO date
+  clicks: number;
+  impressions: number;
+  ctr: number; // percent
+  position: number;
+}
+
+export interface SiteActivity {
+  id: string;
+  siteId: SiteId;
+  tenantId: TenantId;
+  action: string;
+  target: string;
+  at: string;
+}
+
+export interface SiteOpportunity {
+  id: string;
+  siteId: SiteId;
+  tenantId: TenantId;
+  kind: "new_content" | "update" | "internal_link";
+  keyword: string;
+  detail: string;
+  impact: "high" | "medium" | "low";
+}
+
+export interface SiteDashboardData {
+  siteId: SiteId;
+  tenantId: TenantId;
+  kpis: Record<KeywordKpiKey, number>;
+  trend: SiteTrendPoint[];
+  activity: SiteActivity[];
+  opportunities: SiteOpportunity[];
+}

@@ -35,3 +35,4 @@ use the editor.
 - Domain types in `src/types/domain.ts` carry `tenantId` — keeps future API multi-tenant.
 - UI is Persian RTL by default; use logical spacing (`ps/pe/start/end`) not left/right — keeps RTL correct.
 - Feature UI goes in `src/features/<name>/`, shared pieces in `src/components/common/`, nav in `src/config/navigation.ts`.
+- Keyword Intelligence routes share active-site state via `SiteProvider` in the `/keywords` layout — one site context for all KI pages; it is UI state, not access control.

@@ -9,6 +9,7 @@ import {
   Plug,
   BarChart3,
   Settings,
+  Globe,
   type LucideIcon,
 } from "lucide-react";
 
@@ -65,6 +66,16 @@ export const NAV_ITEMS: NavItem[] = [
   { to: "/integrations", label: "اتصال‌ها", en: "Integrations", icon: Plug, group: "system" },
   { to: "/reports", label: "گزارش‌ها", en: "Reports", icon: BarChart3, group: "system" },
   { to: "/settings", label: "تنظیمات", en: "Settings", icon: Settings, group: "system" },
+];
+
+/** Sub-pages inside Keyword Intelligence (UI-01). Not shown in the main sidebar. */
+export const KEYWORD_SUBNAV: {
+  to: "/keywords" | "/keywords/sites";
+  label: string;
+  icon: LucideIcon;
+}[] = [
+  { to: "/keywords", label: "داشبورد", icon: LayoutDashboard },
+  { to: "/keywords/sites", label: "مدیریت سایت‌ها", icon: Globe },
 ];
 
 export function findNavItem(pathname: string): NavItem | undefined {

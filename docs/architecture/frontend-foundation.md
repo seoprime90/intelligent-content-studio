@@ -38,3 +38,15 @@ LangGraph (orchestration), n8n (automation, hybrid), 9Router (model gateway).
 ## Not done yet
 
 API client layer, auth, real data fetching, i18n framework, dark mode, per-module UIs.
+
+## UI-01 — Keyword Intelligence: multi-site context, dashboard, site management
+
+- Routes: `/keywords` (layout `keywords.tsx` + dashboard `keywords.index.tsx`), `/keywords/sites`.
+- `SiteProvider` (`src/features/keywords/SiteContext.tsx`) wraps every `/keywords/*` route so future
+  module pages reuse the same active site; `SiteSelector` is the shared picker.
+- Types `Site`, `SiteDashboardData` etc. in `src/types/domain.ts` carry `siteId` and `tenantId`.
+- Demo data: `src/mocks/keywordSites.ts`, keyed by `siteId`, fictional `.example` domains.
+- Site add/edit/activate and "manual sync" are in-memory demo state only: no persistence,
+  credentials, API calls or real connections. KPI cards open a detail dialog (no UI-02+ pages).
+- **Site selection is frontend demo state, not security enforcement.** Real tenant and site
+  isolation must be enforced by FastAPI and PostgreSQL in the future.

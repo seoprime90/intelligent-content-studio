@@ -19,6 +19,8 @@ import { Route as ReportsRouteImport } from './routes/reports'
 import { Route as SeoRouteImport } from './routes/seo'
 import { Route as SettingsRouteImport } from './routes/settings'
 import { Route as WorkflowsRouteImport } from './routes/workflows'
+import { Route as KeywordsIndexRouteImport } from './routes/keywords.index'
+import { Route as KeywordsSitesRouteImport } from './routes/keywords.sites'
 
 const IndexRoute = IndexRouteImport.update({
   id: '/',
@@ -70,11 +72,21 @@ const WorkflowsRoute = WorkflowsRouteImport.update({
   path: '/workflows',
   getParentRoute: () => rootRouteImport,
 } as any)
+const KeywordsIndexRoute = KeywordsIndexRouteImport.update({
+  id: '/',
+  path: '/',
+  getParentRoute: () => KeywordsRoute,
+} as any)
+const KeywordsSitesRoute = KeywordsSitesRouteImport.update({
+  id: '/sites',
+  path: '/sites',
+  getParentRoute: () => KeywordsRoute,
+} as any)
 
 export interface FileRoutesByFullPath {
   '/': typeof IndexRoute
   '/integrations': typeof IntegrationsRoute
-  '/keywords': typeof KeywordsRoute
+  '/keywords': typeof KeywordsRouteWithChildren
   '/media': typeof MediaRoute
   '/production': typeof ProductionRoute
   '/projects': typeof ProjectsRoute
@@ -82,11 +94,12 @@ export interface FileRoutesByFullPath {
   '/seo': typeof SeoRoute
   '/settings': typeof SettingsRoute
   '/workflows': typeof WorkflowsRoute
+  '/keywords/sites': typeof KeywordsSitesRoute
+  '/keywords/': typeof KeywordsIndexRoute
 }
 export interface FileRoutesByTo {
   '/': typeof IndexRoute
   '/integrations': typeof IntegrationsRoute
-  '/keywords': typeof KeywordsRoute
   '/media': typeof MediaRoute
   '/production': typeof ProductionRoute
   '/projects': typeof ProjectsRoute
@@ -94,12 +107,14 @@ export interface FileRoutesByTo {
   '/seo': typeof SeoRoute
   '/settings': typeof SettingsRoute
   '/workflows': typeof WorkflowsRoute
+  '/keywords/sites': typeof KeywordsSitesRoute
+  '/keywords': typeof KeywordsIndexRoute
 }
 export interface FileRoutesById {
   __root__: typeof rootRouteImport
   '/': typeof IndexRoute
   '/integrations': typeof IntegrationsRoute
-  '/keywords': typeof KeywordsRoute
+  '/keywords': typeof KeywordsRouteWithChildren
   '/media': typeof MediaRoute
   '/production': typeof ProductionRoute
   '/projects': typeof ProjectsRoute
@@ -107,6 +122,8 @@ export interface FileRoutesById {
   '/seo': typeof SeoRoute
   '/settings': typeof SettingsRoute
   '/workflows': typeof WorkflowsRoute
+  '/keywords/sites': typeof KeywordsSitesRoute
+  '/keywords/': typeof KeywordsIndexRoute
 }
 export interface FileRouteTypes {
   fileRoutesByFullPath: FileRoutesByFullPath
@@ -121,11 +138,12 @@ export interface FileRouteTypes {
     | '/seo'
     | '/settings'
     | '/workflows'
+    | '/keywords/sites'
+    | '/keywords/'
   fileRoutesByTo: FileRoutesByTo
   to:
     | '/'
     | '/integrations'
-    | '/keywords'
     | '/media'
     | '/production'
     | '/projects'
@@ -133,6 +151,8 @@ export interface FileRouteTypes {
     | '/seo'
     | '/settings'
     | '/workflows'
+    | '/keywords/sites'
+    | '/keywords'
   id:
     | '__root__'
     | '/'
@@ -145,12 +165,14 @@ export interface FileRouteTypes {
     | '/seo'
     | '/settings'
     | '/workflows'
+    | '/keywords/sites'
+    | '/keywords/'
   fileRoutesById: FileRoutesById
 }
 export interface RootRouteChildren {
   IndexRoute: typeof IndexRoute
   IntegrationsRoute: typeof IntegrationsRoute
-  KeywordsRoute: typeof KeywordsRoute
+  KeywordsRoute: typeof KeywordsRouteWithChildren
   MediaRoute: typeof MediaRoute
   ProductionRoute: typeof ProductionRoute
   ProjectsRoute: typeof ProjectsRoute
@@ -232,13 +254,41 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof WorkflowsRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/keywords/': {
+      id: '/keywords/'
+      path: '/'
+      fullPath: '/keywords/'
+      preLoaderRoute: typeof KeywordsIndexRouteImport
+      parentRoute: typeof KeywordsRoute
+    }
+    '/keywords/sites': {
+      id: '/keywords/sites'
+      path: '/sites'
+      fullPath: '/keywords/sites'
+      preLoaderRoute: typeof KeywordsSitesRouteImport
+      parentRoute: typeof KeywordsRoute
+    }
   }
 }
+
+interface KeywordsRouteChildren {
+  KeywordsSitesRoute: typeof KeywordsSitesRoute
+  KeywordsIndexRoute: typeof KeywordsIndexRoute
+}
+
+const KeywordsRouteChildren: KeywordsRouteChildren = {
+  KeywordsSitesRoute: KeywordsSitesRoute,
+  KeywordsIndexRoute: KeywordsIndexRoute,
+}
+
+const KeywordsRouteWithChildren = KeywordsRoute._addFileChildren(
+  KeywordsRouteChildren,
+)
 
 const rootRouteChildren: RootRouteChildren = {
   IndexRoute: IndexRoute,
   IntegrationsRoute: IntegrationsRoute,
-  KeywordsRoute: KeywordsRoute,
+  KeywordsRoute: KeywordsRouteWithChildren,
   MediaRoute: MediaRoute,
   ProductionRoute: ProductionRoute,
   ProjectsRoute: ProjectsRoute,
