@@ -1,0 +1,75 @@
+import {
+  LayoutDashboard,
+  Search,
+  FolderKanban,
+  PenLine,
+  Images,
+  SearchCheck,
+  Workflow,
+  Plug,
+  BarChart3,
+  Settings,
+  type LucideIcon,
+} from "lucide-react";
+
+export interface NavItem {
+  to:
+    | "/"
+    | "/keywords"
+    | "/projects"
+    | "/production"
+    | "/media"
+    | "/seo"
+    | "/workflows"
+    | "/integrations"
+    | "/reports"
+    | "/settings";
+  label: string;
+  en: string;
+  icon: LucideIcon;
+  group: "main" | "system";
+}
+
+export const NAV_ITEMS: NavItem[] = [
+  { to: "/", label: "نمای کلی", en: "Overview", icon: LayoutDashboard, group: "main" },
+  {
+    to: "/keywords",
+    label: "هوشمندی کلمات کلیدی",
+    en: "Keyword Intelligence",
+    icon: Search,
+    group: "main",
+  },
+  {
+    to: "/projects",
+    label: "پروژه‌های محتوا",
+    en: "Content Projects",
+    icon: FolderKanban,
+    group: "main",
+  },
+  {
+    to: "/production",
+    label: "تولید محتوا",
+    en: "Content Production",
+    icon: PenLine,
+    group: "main",
+  },
+  { to: "/media", label: "رسانه و تصاویر", en: "Media Library", icon: Images, group: "main" },
+  {
+    to: "/seo",
+    label: "سئو و آماده‌سازی انتشار",
+    en: "SEO & Publishing Prep",
+    icon: SearchCheck,
+    group: "main",
+  },
+  { to: "/workflows", label: "گردش‌کارها", en: "Workflows", icon: Workflow, group: "system" },
+  { to: "/integrations", label: "اتصال‌ها", en: "Integrations", icon: Plug, group: "system" },
+  { to: "/reports", label: "گزارش‌ها", en: "Reports", icon: BarChart3, group: "system" },
+  { to: "/settings", label: "تنظیمات", en: "Settings", icon: Settings, group: "system" },
+];
+
+export function findNavItem(pathname: string): NavItem | undefined {
+  return (
+    NAV_ITEMS.find((i) => i.to === pathname) ??
+    NAV_ITEMS.find((i) => i.to !== "/" && pathname.startsWith(i.to))
+  );
+}

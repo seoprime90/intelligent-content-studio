@@ -1,0 +1,40 @@
+# ICPE Frontend Foundation (Phase M0 + M1 UI)
+
+## Status
+
+UI scaffolding only. **No backend, database, authentication, AI calls, integrations,
+workflows or publishing are implemented.** All metrics/lists are demo data from `src/mocks/`
+and are labelled "داده نمایشی" (Demo data) in the UI.
+
+## Stack
+
+- TanStack Start v1 (React 19, TypeScript, Vite 7), file routes in `src/routes/`.
+- Tailwind CSS v4; design tokens (oklch) in `src/styles.css`. Light theme only.
+- Persian (`fa`) RTL by default (`<html lang="fa" dir="rtl">`). Font stack: Vazirmatn
+  (optional Google Fonts link) → Tahoma → system fonts, so the UI works if font loading fails.
+- shadcn/ui primitives in `src/components/ui/`.
+
+## Structure
+
+- `src/components/layout/` — app shell, sidebar (drawer on < lg), top bar.
+- `src/components/common/` — DemoBadge, StatusBadge, SectionCard, PageHeader, EmptyState, PlaceholderPage.
+- `src/features/<feature>/` — feature modules (currently `overview`).
+- `src/config/` — navigation and lifecycle-stage definitions.
+- `src/types/domain.ts` — view-model types; every entity has `tenantId`.
+- `src/mocks/` — typed demo data, never imported by shared UI primitives.
+
+## Backend boundary (planned)
+
+- External **Python 3.13+ FastAPI** service owns all business logic, authentication and authorisation.
+- External **PostgreSQL**, tenant-aware from day one (V1 UX shows a single workspace).
+- Frontend will call FastAPI over HTTP; no secrets or service credentials in the frontend.
+- Auth will be designed with FastAPI; the UI never trusts client-side state for access decisions.
+
+## Planned services (all "Not connected"/"Planned")
+
+FastAPI, PostgreSQL, WordPress, Rank Math, Google Search Console, MinIO, Redis,
+LangGraph (orchestration), n8n (automation, hybrid), 9Router (model gateway).
+
+## Not done yet
+
+API client layer, auth, real data fetching, i18n framework, dark mode, per-module UIs.

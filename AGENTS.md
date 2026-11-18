@@ -28,3 +28,10 @@ use the editor.
   own key and store it in Secrets.
 - **Secrets.** Lovable manages them. Do not put secret values in the repo.
 <!-- LOVABLE:END -->
+
+## Project rules
+- Business logic, auth and data live in the external FastAPI backend; the frontend holds no secrets and no Lovable Cloud — keeps one source of truth.
+- Mock data lives only in `src/mocks/` and must be visibly labelled with `DemoBadge` in the UI — prevents mistaking demo values for live data.
+- Domain types in `src/types/domain.ts` carry `tenantId` — keeps future API multi-tenant.
+- UI is Persian RTL by default; use logical spacing (`ps/pe/start/end`) not left/right — keeps RTL correct.
+- Feature UI goes in `src/features/<name>/`, shared pieces in `src/components/common/`, nav in `src/config/navigation.ts`.
