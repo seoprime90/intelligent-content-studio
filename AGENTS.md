@@ -36,3 +36,4 @@ use the editor.
 - UI is Persian RTL by default; use logical spacing (`ps/pe/start/end`) not left/right — keeps RTL correct.
 - Feature UI goes in `src/features/<name>/`, shared pieces in `src/components/common/`, nav in `src/config/navigation.ts`.
 - Keyword Intelligence routes share active-site state via `SiteProvider` in the `/keywords` layout — one site context for all KI pages; it is UI state, not access control.
+- Keyword Intelligence page data lives in `KiDataProvider`, a reducer store keyed by `siteId` with pure reducers in `src/features/keywords/ki/kiReducers.ts` — edits never cross sites and stay unit-testable.

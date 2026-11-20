@@ -10,6 +10,10 @@ import {
   BarChart3,
   Settings,
   Globe,
+  FileText,
+  KeyRound,
+  Target,
+  Boxes,
   type LucideIcon,
 } from "lucide-react";
 
@@ -68,14 +72,24 @@ export const NAV_ITEMS: NavItem[] = [
   { to: "/settings", label: "تنظیمات", en: "Settings", icon: Settings, group: "system" },
 ];
 
-/** Sub-pages inside Keyword Intelligence (UI-01). Not shown in the main sidebar. */
+/** Sub-pages inside Keyword Intelligence (UI-01, UI-02). Not shown in the main sidebar. */
 export const KEYWORD_SUBNAV: {
-  to: "/keywords" | "/keywords/sites";
+  to:
+    | "/keywords"
+    | "/keywords/sites"
+    | "/keywords/inventory"
+    | "/keywords/database"
+    | "/keywords/intent"
+    | "/keywords/clusters";
   label: string;
   icon: LucideIcon;
 }[] = [
   { to: "/keywords", label: "داشبورد", icon: LayoutDashboard },
   { to: "/keywords/sites", label: "مدیریت سایت‌ها", icon: Globe },
+  { to: "/keywords/inventory", label: "فهرست محتوا", icon: FileText },
+  { to: "/keywords/database", label: "کلمات کلیدی", icon: KeyRound },
+  { to: "/keywords/intent", label: "هدف جستجو", icon: Target },
+  { to: "/keywords/clusters", label: "خوشه‌بندی", icon: Boxes },
 ];
 
 export function findNavItem(pathname: string): NavItem | undefined {

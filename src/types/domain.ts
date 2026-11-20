@@ -107,3 +107,89 @@ export interface SiteDashboardData {
   activity: SiteActivity[];
   opportunities: SiteOpportunity[];
 }
+
+/* ---------- Keyword Intelligence (UI-02) ---------- */
+export type ContentType = "post" | "page";
+export type WpStatus = "publish" | "draft" | "pending" | "private";
+
+/** Demo WordPress snapshot row. Never loaded from a real WordPress site. */
+export interface ContentItem {
+  id: string;
+  siteId: SiteId;
+  tenantId: TenantId;
+  title: string;
+  slug: string;
+  type: ContentType;
+  wpStatus: WpStatus;
+  category: string;
+  modifiedAt: string; // ISO
+  gscClicks: number | null;
+  primaryKeywordId: string | null;
+  focusKeyword: string | null;
+}
+
+export type SearchIntent = "informational" | "commercial" | "transactional" | "navigational";
+export type KeywordAssociation = "primary" | "secondary" | "unassigned";
+export type KeywordStatus = "tracked" | "new" | "ignored";
+
+export interface GscMetrics {
+  clicks: number;
+  impressions: number;
+  ctr: number; // percent
+  position: number;
+}
+
+export interface KeywordRecord {
+  id: string;
+  siteId: SiteId;
+  tenantId: TenantId;
+  keyword: string;
+  association: KeywordAssociation;
+  contentId: string | null;
+  clusterId: string | null;
+  gsc: GscMetrics | null;
+  /** 0–100 demo heuristic. */
+  opportunityScore: number;
+  status: KeywordStatus;
+  /** GSC does not supply search volume; null means "unknown", never 0. */
+  searchVolume: { value: number; source: string } | null;
+}
+
+export type ReviewState = "suggested" | "approved" | "overridden";
+
+export interface IntentClassification {
+  id: string;
+  siteId: SiteId;
+  tenantId: TenantId;
+  targetType: "keyword" | "content";
+  targetId: string;
+  suggested: SearchIntent;
+  confidence: number; // 0–1
+  explanation: string;
+  evidence: string[];
+  review: ReviewState;
+  finalIntent: SearchIntent;
+  overrideNote?: string;
+}
+
+export type ClusterStatus = "suggested" | "approved" | "rejected";
+
+export interface TopicCluster {
+  id: string;
+  siteId: SiteId;
+  tenantId: TenantId;
+  name: string;
+  primaryTopic: string;
+  keywordIds: string[];
+  confidence: number; // 0–1
+  status: ClusterStatus;
+}
+
+export interface ClusterHistoryEntry {
+  version: number;
+  siteId: SiteId;
+  tenantId: TenantId;
+  action: "create" | "edit" | "move" | "merge" | "split" | "status";
+  summary: string;
+  at: string;
+}

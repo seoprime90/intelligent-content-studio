@@ -50,3 +50,14 @@ API client layer, auth, real data fetching, i18n framework, dark mode, per-modul
   credentials, API calls or real connections. KPI cards open a detail dialog (no UI-02+ pages).
 - **Site selection is frontend demo state, not security enforcement.** Real tenant and site
   isolation must be enforced by FastAPI and PostgreSQL in the future.
+
+## UI-02 — Keyword Intelligence: inventory, keywords, intent, clusters
+
+- Routes: `/keywords/inventory`, `/keywords/database`, `/keywords/intent`, `/keywords/clusters`, all inside
+  the `/keywords` layout and listed in `KEYWORD_SUBNAV`.
+- Code: `src/features/keywords/ki/`. `KiDataProvider` (inside `SiteProvider`) holds a reducer store keyed by
+  `siteId`; `selectWorkspace` returns only the active site's records. Pure logic: `kiReducers.ts`, `tableQuery.ts`.
+- Demo data: `src/mocks/keywordIntelligence.ts`, deterministic, site-prefixed ids. `site-new` has no data.
+- Search volume is always `null` and shown as "unknown": GSC does not provide volume.
+- Intent review, keyword status and cluster create/edit/move/merge/split/undo are in-memory demo state only;
+  they reset on reload. No WordPress, GSC, AI or backend calls. Not a security boundary.

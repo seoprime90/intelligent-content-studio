@@ -20,6 +20,10 @@ import { Route as SeoRouteImport } from './routes/seo'
 import { Route as SettingsRouteImport } from './routes/settings'
 import { Route as WorkflowsRouteImport } from './routes/workflows'
 import { Route as KeywordsIndexRouteImport } from './routes/keywords.index'
+import { Route as KeywordsClustersRouteImport } from './routes/keywords.clusters'
+import { Route as KeywordsDatabaseRouteImport } from './routes/keywords.database'
+import { Route as KeywordsIntentRouteImport } from './routes/keywords.intent'
+import { Route as KeywordsInventoryRouteImport } from './routes/keywords.inventory'
 import { Route as KeywordsSitesRouteImport } from './routes/keywords.sites'
 
 const IndexRoute = IndexRouteImport.update({
@@ -77,6 +81,26 @@ const KeywordsIndexRoute = KeywordsIndexRouteImport.update({
   path: '/',
   getParentRoute: () => KeywordsRoute,
 } as any)
+const KeywordsClustersRoute = KeywordsClustersRouteImport.update({
+  id: '/clusters',
+  path: '/clusters',
+  getParentRoute: () => KeywordsRoute,
+} as any)
+const KeywordsDatabaseRoute = KeywordsDatabaseRouteImport.update({
+  id: '/database',
+  path: '/database',
+  getParentRoute: () => KeywordsRoute,
+} as any)
+const KeywordsIntentRoute = KeywordsIntentRouteImport.update({
+  id: '/intent',
+  path: '/intent',
+  getParentRoute: () => KeywordsRoute,
+} as any)
+const KeywordsInventoryRoute = KeywordsInventoryRouteImport.update({
+  id: '/inventory',
+  path: '/inventory',
+  getParentRoute: () => KeywordsRoute,
+} as any)
 const KeywordsSitesRoute = KeywordsSitesRouteImport.update({
   id: '/sites',
   path: '/sites',
@@ -94,6 +118,10 @@ export interface FileRoutesByFullPath {
   '/seo': typeof SeoRoute
   '/settings': typeof SettingsRoute
   '/workflows': typeof WorkflowsRoute
+  '/keywords/clusters': typeof KeywordsClustersRoute
+  '/keywords/database': typeof KeywordsDatabaseRoute
+  '/keywords/intent': typeof KeywordsIntentRoute
+  '/keywords/inventory': typeof KeywordsInventoryRoute
   '/keywords/sites': typeof KeywordsSitesRoute
   '/keywords/': typeof KeywordsIndexRoute
 }
@@ -107,6 +135,10 @@ export interface FileRoutesByTo {
   '/seo': typeof SeoRoute
   '/settings': typeof SettingsRoute
   '/workflows': typeof WorkflowsRoute
+  '/keywords/clusters': typeof KeywordsClustersRoute
+  '/keywords/database': typeof KeywordsDatabaseRoute
+  '/keywords/intent': typeof KeywordsIntentRoute
+  '/keywords/inventory': typeof KeywordsInventoryRoute
   '/keywords/sites': typeof KeywordsSitesRoute
   '/keywords': typeof KeywordsIndexRoute
 }
@@ -122,6 +154,10 @@ export interface FileRoutesById {
   '/seo': typeof SeoRoute
   '/settings': typeof SettingsRoute
   '/workflows': typeof WorkflowsRoute
+  '/keywords/clusters': typeof KeywordsClustersRoute
+  '/keywords/database': typeof KeywordsDatabaseRoute
+  '/keywords/intent': typeof KeywordsIntentRoute
+  '/keywords/inventory': typeof KeywordsInventoryRoute
   '/keywords/sites': typeof KeywordsSitesRoute
   '/keywords/': typeof KeywordsIndexRoute
 }
@@ -138,6 +174,10 @@ export interface FileRouteTypes {
     | '/seo'
     | '/settings'
     | '/workflows'
+    | '/keywords/clusters'
+    | '/keywords/database'
+    | '/keywords/intent'
+    | '/keywords/inventory'
     | '/keywords/sites'
     | '/keywords/'
   fileRoutesByTo: FileRoutesByTo
@@ -151,6 +191,10 @@ export interface FileRouteTypes {
     | '/seo'
     | '/settings'
     | '/workflows'
+    | '/keywords/clusters'
+    | '/keywords/database'
+    | '/keywords/intent'
+    | '/keywords/inventory'
     | '/keywords/sites'
     | '/keywords'
   id:
@@ -165,6 +209,10 @@ export interface FileRouteTypes {
     | '/seo'
     | '/settings'
     | '/workflows'
+    | '/keywords/clusters'
+    | '/keywords/database'
+    | '/keywords/intent'
+    | '/keywords/inventory'
     | '/keywords/sites'
     | '/keywords/'
   fileRoutesById: FileRoutesById
@@ -261,6 +309,34 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof KeywordsIndexRouteImport
       parentRoute: typeof KeywordsRoute
     }
+    '/keywords/clusters': {
+      id: '/keywords/clusters'
+      path: '/clusters'
+      fullPath: '/keywords/clusters'
+      preLoaderRoute: typeof KeywordsClustersRouteImport
+      parentRoute: typeof KeywordsRoute
+    }
+    '/keywords/database': {
+      id: '/keywords/database'
+      path: '/database'
+      fullPath: '/keywords/database'
+      preLoaderRoute: typeof KeywordsDatabaseRouteImport
+      parentRoute: typeof KeywordsRoute
+    }
+    '/keywords/intent': {
+      id: '/keywords/intent'
+      path: '/intent'
+      fullPath: '/keywords/intent'
+      preLoaderRoute: typeof KeywordsIntentRouteImport
+      parentRoute: typeof KeywordsRoute
+    }
+    '/keywords/inventory': {
+      id: '/keywords/inventory'
+      path: '/inventory'
+      fullPath: '/keywords/inventory'
+      preLoaderRoute: typeof KeywordsInventoryRouteImport
+      parentRoute: typeof KeywordsRoute
+    }
     '/keywords/sites': {
       id: '/keywords/sites'
       path: '/sites'
@@ -272,11 +348,19 @@ declare module '@tanstack/react-router' {
 }
 
 interface KeywordsRouteChildren {
+  KeywordsClustersRoute: typeof KeywordsClustersRoute
+  KeywordsDatabaseRoute: typeof KeywordsDatabaseRoute
+  KeywordsIntentRoute: typeof KeywordsIntentRoute
+  KeywordsInventoryRoute: typeof KeywordsInventoryRoute
   KeywordsSitesRoute: typeof KeywordsSitesRoute
   KeywordsIndexRoute: typeof KeywordsIndexRoute
 }
 
 const KeywordsRouteChildren: KeywordsRouteChildren = {
+  KeywordsClustersRoute: KeywordsClustersRoute,
+  KeywordsDatabaseRoute: KeywordsDatabaseRoute,
+  KeywordsIntentRoute: KeywordsIntentRoute,
+  KeywordsInventoryRoute: KeywordsInventoryRoute,
   KeywordsSitesRoute: KeywordsSitesRoute,
   KeywordsIndexRoute: KeywordsIndexRoute,
 }
