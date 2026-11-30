@@ -2,6 +2,12 @@ node_modules
 dist
 .output
 .vinxi
+.nitro
+.tanstack
+backend/.venv
+backend/.pytest_cache
+backend/.ruff_cache
+backend/.mypy_cache
 pnpm-lock.yaml
 package-lock.json
 bun.lock

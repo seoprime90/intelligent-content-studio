@@ -1,0 +1,175 @@
+"""FastAPI dependency wiring for repositories, adapters, and services."""
+
+from __future__ import annotations
+
+from typing import Annotated
+
+from fastapi import Depends
+
+from icpe.ai import (
+    AIRequestLogger,
+    CapabilityRegistry,
+    ModelRegistry,
+    ProviderHealthMonitor,
+    ProviderRegistry,
+    TaskProfileRegistry,
+    TaskRouter,
+    UsageTracker,
+)
+from icpe.config import Settings, get_settings
+from icpe.integrations.nine_router import NineRouterAdapter
+from icpe.repositories import (
+    ContentPageRepository,
+    IntelligenceRepository,
+    KeywordRepository,
+    SiteRepository,
+)
+from icpe.security import CredentialVault
+from icpe.services import (
+    AnalysisService,
+    ApprovalService,
+    ClusteringService,
+    DecisionIntelligenceService,
+    IntentService,
+    MappingService,
+    SyncService,
+)
+
+
+def get_vault(settings: Annotated[Settings, Depends(get_settings)]) -> CredentialVault:
+    return CredentialVault(
+        key=settings.icpe_credential_encryption_key,
+        fallback_seed=settings.icpe_jwt_secret,
+    )
+
+
+def get_site_repo(vault: Annotated[CredentialVault, Depends(get_vault)]) -> SiteRepository:
+    return SiteRepository(vault)
+
+
+def get_content_repo() -> ContentPageRepository:
+    return ContentPageRepository()
+
+
+def get_keyword_repo() -> KeywordRepository:
+    return KeywordRepository()
+
+
+def get_intel_repo() -> IntelligenceRepository:
+    return IntelligenceRepository()
+
+
+def get_nine_router(settings: Annotated[Settings, Depends(get_settings)]) -> NineRouterAdapter:
+    return NineRouterAdapter(
+        base_url=settings.nine_router_base_url,
+        api_key=settings.nine_router_api_key,
+        default_model=settings.nine_router_default_model,
+        timeout_seconds=settings.integration_timeout_seconds,
+    )
+
+
+def get_sync_service(
+    site_repo: Annotated[SiteRepository, Depends(get_site_repo)],
+    content_repo: Annotated[ContentPageRepository, Depends(get_content_repo)],
+    keyword_repo: Annotated[KeywordRepository, Depends(get_keyword_repo)],
+    intel_repo: Annotated[IntelligenceRepository, Depends(get_intel_repo)],
+) -> SyncService:
+    return SyncService(
+        site_repo=site_repo,
+        content_repo=content_repo,
+        keyword_repo=keyword_repo,
+        intel_repo=intel_repo,
+    )
+
+
+def get_mapping_service(
+    content_repo: Annotated[ContentPageRepository, Depends(get_content_repo)],
+    keyword_repo: Annotated[KeywordRepository, Depends(get_keyword_repo)],
+) -> MappingService:
+    return MappingService(content_repo=content_repo, keyword_repo=keyword_repo)
+
+
+def get_capability_registry() -> CapabilityRegistry:
+    return CapabilityRegistry()
+
+
+def get_provider_registry(
+    vault: Annotated[CredentialVault, Depends(get_vault)],
+    caps: Annotated[CapabilityRegistry, Depends(get_capability_registry)],
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> ProviderRegistry:
+    return ProviderRegistry(vault=vault, cap_registry=caps, settings=settings)
+
+
+def get_model_registry(
+    caps: Annotated[CapabilityRegistry, Depends(get_capability_registry)],
+) -> ModelRegistry:
+    return ModelRegistry(caps)
+
+
+def get_task_profile_registry(
+    providers: Annotated[ProviderRegistry, Depends(get_provider_registry)],
+    models: Annotated[ModelRegistry, Depends(get_model_registry)],
+) -> TaskProfileRegistry:
+    return TaskProfileRegistry(providers, models)
+
+
+def get_health_monitor() -> ProviderHealthMonitor:
+    return ProviderHealthMonitor()
+
+
+def get_usage_tracker() -> UsageTracker:
+    return UsageTracker()
+
+
+def get_task_router(
+    providers: Annotated[ProviderRegistry, Depends(get_provider_registry)],
+    profiles: Annotated[TaskProfileRegistry, Depends(get_task_profile_registry)],
+    health: Annotated[ProviderHealthMonitor, Depends(get_health_monitor)],
+    usage: Annotated[UsageTracker, Depends(get_usage_tracker)],
+) -> TaskRouter:
+    return TaskRouter(
+        provider_registry=providers,
+        profile_registry=profiles,
+        health_monitor=health,
+        usage_tracker=usage,
+        request_logger=AIRequestLogger(),
+    )
+
+
+def get_decision_service(
+    router: Annotated[TaskRouter, Depends(get_task_router)],
+) -> DecisionIntelligenceService:
+    return DecisionIntelligenceService(router)
+
+
+def get_intent_service(
+    keyword_repo: Annotated[KeywordRepository, Depends(get_keyword_repo)],
+    content_repo: Annotated[ContentPageRepository, Depends(get_content_repo)],
+    llm: Annotated[NineRouterAdapter, Depends(get_nine_router)],
+    decision_service: Annotated[DecisionIntelligenceService, Depends(get_decision_service)],
+) -> IntentService:
+    return IntentService(
+        keyword_repo=keyword_repo,
+        content_repo=content_repo,
+        llm=llm,
+        decision_service=decision_service,
+    )
+
+
+def get_clustering_service(
+    keyword_repo: Annotated[KeywordRepository, Depends(get_keyword_repo)],
+    intel_repo: Annotated[IntelligenceRepository, Depends(get_intel_repo)],
+) -> ClusteringService:
+    return ClusteringService(keyword_repo=keyword_repo, intel_repo=intel_repo)
+
+
+def get_analysis_service(
+    content_repo: Annotated[ContentPageRepository, Depends(get_content_repo)],
+    keyword_repo: Annotated[KeywordRepository, Depends(get_keyword_repo)],
+) -> AnalysisService:
+    return AnalysisService(content_repo=content_repo, keyword_repo=keyword_repo)
+
+
+def get_approval_service() -> ApprovalService:
+    return ApprovalService()

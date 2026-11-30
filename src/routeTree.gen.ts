@@ -24,6 +24,7 @@ import { Route as KeywordsClustersRouteImport } from './routes/keywords.clusters
 import { Route as KeywordsDatabaseRouteImport } from './routes/keywords.database'
 import { Route as KeywordsIntentRouteImport } from './routes/keywords.intent'
 import { Route as KeywordsInventoryRouteImport } from './routes/keywords.inventory'
+import { Route as KeywordsOpportunitiesRouteImport } from './routes/keywords.opportunities'
 import { Route as KeywordsSitesRouteImport } from './routes/keywords.sites'
 
 const IndexRoute = IndexRouteImport.update({
@@ -101,6 +102,11 @@ const KeywordsInventoryRoute = KeywordsInventoryRouteImport.update({
   path: '/inventory',
   getParentRoute: () => KeywordsRoute,
 } as any)
+const KeywordsOpportunitiesRoute = KeywordsOpportunitiesRouteImport.update({
+  id: '/opportunities',
+  path: '/opportunities',
+  getParentRoute: () => KeywordsRoute,
+} as any)
 const KeywordsSitesRoute = KeywordsSitesRouteImport.update({
   id: '/sites',
   path: '/sites',
@@ -122,6 +128,7 @@ export interface FileRoutesByFullPath {
   '/keywords/database': typeof KeywordsDatabaseRoute
   '/keywords/intent': typeof KeywordsIntentRoute
   '/keywords/inventory': typeof KeywordsInventoryRoute
+  '/keywords/opportunities': typeof KeywordsOpportunitiesRoute
   '/keywords/sites': typeof KeywordsSitesRoute
   '/keywords/': typeof KeywordsIndexRoute
 }
@@ -139,6 +146,7 @@ export interface FileRoutesByTo {
   '/keywords/database': typeof KeywordsDatabaseRoute
   '/keywords/intent': typeof KeywordsIntentRoute
   '/keywords/inventory': typeof KeywordsInventoryRoute
+  '/keywords/opportunities': typeof KeywordsOpportunitiesRoute
   '/keywords/sites': typeof KeywordsSitesRoute
   '/keywords': typeof KeywordsIndexRoute
 }
@@ -158,6 +166,7 @@ export interface FileRoutesById {
   '/keywords/database': typeof KeywordsDatabaseRoute
   '/keywords/intent': typeof KeywordsIntentRoute
   '/keywords/inventory': typeof KeywordsInventoryRoute
+  '/keywords/opportunities': typeof KeywordsOpportunitiesRoute
   '/keywords/sites': typeof KeywordsSitesRoute
   '/keywords/': typeof KeywordsIndexRoute
 }
@@ -178,6 +187,7 @@ export interface FileRouteTypes {
     | '/keywords/database'
     | '/keywords/intent'
     | '/keywords/inventory'
+    | '/keywords/opportunities'
     | '/keywords/sites'
     | '/keywords/'
   fileRoutesByTo: FileRoutesByTo
@@ -195,6 +205,7 @@ export interface FileRouteTypes {
     | '/keywords/database'
     | '/keywords/intent'
     | '/keywords/inventory'
+    | '/keywords/opportunities'
     | '/keywords/sites'
     | '/keywords'
   id:
@@ -213,6 +224,7 @@ export interface FileRouteTypes {
     | '/keywords/database'
     | '/keywords/intent'
     | '/keywords/inventory'
+    | '/keywords/opportunities'
     | '/keywords/sites'
     | '/keywords/'
   fileRoutesById: FileRoutesById
@@ -337,6 +349,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof KeywordsInventoryRouteImport
       parentRoute: typeof KeywordsRoute
     }
+    '/keywords/opportunities': {
+      id: '/keywords/opportunities'
+      path: '/opportunities'
+      fullPath: '/keywords/opportunities'
+      preLoaderRoute: typeof KeywordsOpportunitiesRouteImport
+      parentRoute: typeof KeywordsRoute
+    }
     '/keywords/sites': {
       id: '/keywords/sites'
       path: '/sites'
@@ -352,6 +371,7 @@ interface KeywordsRouteChildren {
   KeywordsDatabaseRoute: typeof KeywordsDatabaseRoute
   KeywordsIntentRoute: typeof KeywordsIntentRoute
   KeywordsInventoryRoute: typeof KeywordsInventoryRoute
+  KeywordsOpportunitiesRoute: typeof KeywordsOpportunitiesRoute
   KeywordsSitesRoute: typeof KeywordsSitesRoute
   KeywordsIndexRoute: typeof KeywordsIndexRoute
 }
@@ -361,6 +381,7 @@ const KeywordsRouteChildren: KeywordsRouteChildren = {
   KeywordsDatabaseRoute: KeywordsDatabaseRoute,
   KeywordsIntentRoute: KeywordsIntentRoute,
   KeywordsInventoryRoute: KeywordsInventoryRoute,
+  KeywordsOpportunitiesRoute: KeywordsOpportunitiesRoute,
   KeywordsSitesRoute: KeywordsSitesRoute,
   KeywordsIndexRoute: KeywordsIndexRoute,
 }

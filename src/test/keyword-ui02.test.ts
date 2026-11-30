@@ -20,7 +20,7 @@ const clusterOf = (ws: SiteWorkspace, kw: string) =>
   ws.clusters.filter((c) => c.keywordIds.includes(kw)).map((c) => c.id);
 
 describe("UI-02 navigation", () => {
-  it("keyword sub-navigation has the 6 sections and each route exists", () => {
+  it("keyword sub-navigation has the 7 sections and each route exists", () => {
     expect(KEYWORD_SUBNAV.map((i) => i.to)).toEqual([
       "/keywords",
       "/keywords/sites",
@@ -28,6 +28,7 @@ describe("UI-02 navigation", () => {
       "/keywords/database",
       "/keywords/intent",
       "/keywords/clusters",
+      "/keywords/opportunities",
     ]);
     const router = createRouter({ routeTree, context: { queryClient: new QueryClient() } });
     for (const i of KEYWORD_SUBNAV)

@@ -1,0 +1,942 @@
+/**
+ * Typed HTTP client for the external Python FastAPI backend (ICPE API).
+ * Holds zero secrets; credentials entered in configuration forms are sent over
+ * HTTPS/HTTP directly to FastAPI and never cached in browser state.
+ */
+import type {
+  AnalysisResultRecord,
+  ClusterHistoryEntry,
+  ClusterStatus,
+  ContentItem,
+  DomainEventRecord,
+  IntegrationIndicator,
+  IntentClassification,
+  KeywordAssociation,
+  KeywordRecord,
+  KeywordRole,
+  KeywordStatus,
+  MappingReviewStatus,
+  PageKeywordMapping,
+  RecommendationRecord,
+  ReviewState,
+  SearchIntent,
+  Site,
+  SiteIntegration,
+  SiteTrendPoint,
+  SyncJobRecord,
+  TopicCluster,
+  WpStatus,
+} from "@/types/domain";
+
+export const API_BASE_URL =
+  (typeof import.meta !== "undefined" &&
+    (import.meta as unknown as { env?: Record<string, string> }).env?.["VITE_ICPE_API_URL"]) ||
+  "http://localhost:8000/api/v1";
+
+export class IcpeApiError extends Error {
+  status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.status = status;
+  }
+}
+
+async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(`${API_BASE_URL}${path}`, {
+    ...init,
+    headers: {
+      "Content-Type": "application/json",
+      ...(init?.headers ?? {}),
+    },
+  });
+  if (!res.ok) {
+    let detail = `HTTP ${res.status}`;
+    try {
+      const body = (await res.json()) as { detail?: string };
+      if (body.detail) detail = body.detail;
+    } catch {
+      // ignore non-json error body
+    }
+    throw new IcpeApiError(res.status, detail);
+  }
+  return (await res.json()) as T;
+}
+
+/* ---------- Raw API DTO shapes ---------- */
+interface RawSiteIntegration {
+  id: string;
+  site_id: string;
+  tenant_id: string;
+  provider: SiteIntegration;
+  status: "not_connected" | "connected" | "error";
+  config_summary: Record<string, unknown>;
+  has_credentials: boolean;
+  last_checked_at: string | null;
+  last_error: string | null;
+}
+
+interface RawSite {
+  site_id: string;
+  tenant_id: string;
+  name: string;
+  domain: string;
+  base_url: string;
+  cms_type: string;
+  language: string;
+  status: "active" | "inactive";
+  last_sync_at: string | null;
+  integrations: RawSiteIntegration[];
+}
+
+interface RawContentPage {
+  id: string;
+  site_id: string;
+  tenant_id: string;
+  external_id: string;
+  content_type: "post" | "page";
+  wp_status: WpStatus;
+  url: string;
+  canonical_url: string | null;
+  slug: string;
+  title: string;
+  meta_description: string | null;
+  categories: string[];
+  modified_at: string | null;
+  focus_keyword: string | null;
+  gsc_clicks: number | null;
+  primary_keyword_id: string | null;
+  last_synced_at: string;
+}
+
+interface RawPageKeywordLink {
+  id: string;
+  page_id: string;
+  page_title: string;
+  page_url: string;
+  keyword_id: string;
+  keyword: string;
+  role: KeywordRole;
+  source: string;
+  confidence: number;
+  review_status: MappingReviewStatus;
+  reviewed_by: string | null;
+  reviewed_at: string | null;
+}
+
+interface RawKeyword {
+  id: string;
+  site_id: string;
+  tenant_id: string;
+  keyword: string;
+  status: KeywordStatus;
+  cluster_id: string | null;
+  intent: SearchIntent | null;
+  opportunity_score: number;
+  gsc: { clicks: number; impressions: number; ctr: number; position: number } | null;
+  search_volume: { value: number; source: string } | null;
+  mappings: RawPageKeywordLink[];
+}
+
+interface RawIntent {
+  id: string;
+  site_id: string;
+  tenant_id: string;
+  target_type: "keyword" | "content";
+  target_id: string;
+  suggested: SearchIntent;
+  confidence: number;
+  explanation: string;
+  evidence: string[];
+  review: ReviewState;
+  final_intent: SearchIntent;
+  override_note: string | null;
+}
+
+interface RawClusterWorkspace {
+  version: number;
+  clusters: {
+    id: string;
+    site_id: string;
+    tenant_id: string;
+    name: string;
+    primary_topic: string;
+    keyword_ids: string[];
+    confidence: number;
+    status: ClusterStatus;
+  }[];
+  history: {
+    version: number;
+    site_id: string;
+    tenant_id: string;
+    action: ClusterHistoryEntry["action"];
+    summary: string;
+    at: string;
+  }[];
+}
+
+interface RawSyncJob {
+  id: string;
+  site_id: string;
+  tenant_id: string;
+  job_type: string;
+  status: string;
+  period_start: string | null;
+  period_end: string | null;
+  triggered_by: string;
+  items_discovered: number;
+  items_upserted: number;
+  error_message: string | null;
+  started_at: string | null;
+  finished_at: string | null;
+  created_at: string;
+  history: {
+    id: string;
+    provider: string;
+    action: string;
+    status: string;
+    records_read: number;
+    records_written: number;
+    details: Record<string, unknown>;
+    recorded_at: string;
+  }[];
+}
+
+interface RawAnalysisResult {
+  id: string;
+  site_id: string;
+  tenant_id: string;
+  analysis_type: string;
+  subject_type: string;
+  subject_id: string;
+  severity: string;
+  score: number;
+  title: string;
+  summary: string;
+  evidence: Record<string, unknown>;
+  source_basis: string;
+  created_at: string;
+}
+
+interface RawRecommendation {
+  id: string;
+  site_id: string;
+  tenant_id: string;
+  rec_type: string;
+  target_keyword_id: string | null;
+  target_page_id: string | null;
+  title: string;
+  rationale: string;
+  suggested_action: Record<string, unknown>;
+  origin: string;
+  confidence: number;
+  approval_status: string;
+  approved_by: string | null;
+  approved_at: string | null;
+  decision_note: string | null;
+  created_at: string;
+}
+
+interface RawDomainEvent {
+  id: string;
+  site_id: string | null;
+  tenant_id: string;
+  event_type: string;
+  aggregate_type: string;
+  aggregate_id: string;
+  payload: Record<string, unknown>;
+  actor: string;
+  occurred_at: string;
+}
+
+function mapIndicator(st?: string): IntegrationIndicator {
+  if (st === "connected") return "demo_connected";
+  if (st === "error") return "error";
+  return "not_connected";
+}
+
+function mapSite(r: RawSite): Site {
+  const byProv = Object.fromEntries(r.integrations.map((i) => [i.provider, i.status]));
+  return {
+    siteId: r.site_id,
+    tenantId: r.tenant_id,
+    name: r.name,
+    domain: r.domain,
+    status: r.status,
+    connections: {
+      wordpress: mapIndicator(byProv["wordpress"]),
+      rankmath: mapIndicator(byProv["rankmath"]),
+      gsc: mapIndicator(byProv["gsc"]),
+    },
+    lastSyncAt: r.last_sync_at,
+  };
+}
+
+function mapSyncJob(j: RawSyncJob): SyncJobRecord {
+  return {
+    id: j.id,
+    siteId: j.site_id,
+    tenantId: j.tenant_id,
+    jobType: j.job_type,
+    status: j.status,
+    periodStart: j.period_start,
+    periodEnd: j.period_end,
+    triggeredBy: j.triggered_by,
+    itemsDiscovered: j.items_discovered,
+    itemsUpserted: j.items_upserted,
+    errorMessage: j.error_message,
+    startedAt: j.started_at,
+    finishedAt: j.finished_at,
+    createdAt: j.created_at,
+    history: j.history.map((h) => ({
+      id: h.id,
+      provider: h.provider,
+      action: h.action,
+      status: h.status,
+      recordsRead: h.records_read,
+      recordsWritten: h.records_written,
+      details: h.details,
+      recordedAt: h.recorded_at,
+    })),
+  };
+}
+
+function mapRecommendation(r: RawRecommendation): RecommendationRecord {
+  return {
+    id: r.id,
+    siteId: r.site_id,
+    tenantId: r.tenant_id,
+    recType: r.rec_type,
+    targetKeywordId: r.target_keyword_id,
+    targetPageId: r.target_page_id,
+    title: r.title,
+    rationale: r.rationale,
+    suggestedAction: r.suggested_action,
+    origin: r.origin,
+    confidence: r.confidence,
+    approvalStatus: r.approval_status,
+    approvedBy: r.approved_by,
+    approvedAt: r.approved_at,
+    decisionNote: r.decision_note,
+    createdAt: r.created_at,
+  };
+}
+
+export interface AiCapabilityDto {
+  id: string;
+  name: string;
+  description: string;
+  input_formats: string[];
+  output_formats: string[];
+}
+
+export interface AiModelDto {
+  id: string;
+  provider_id: string;
+  model_key: string;
+  display_name: string;
+  capabilities: string[];
+  context_window: number | null;
+  input_cost_per_1m: number | null;
+  output_cost_per_1m: number | null;
+  avg_latency_ms: number | null;
+  quality_tier: number;
+  is_enabled: boolean;
+}
+
+export interface AiProviderDto {
+  id: string;
+  tenant_id: string;
+  vendor: string;
+  name: string;
+  adapter_type: string;
+  base_url: string;
+  is_enabled: boolean;
+  health_status: string;
+  failure_count: number;
+  has_credentials: boolean;
+  last_checked_at: string | null;
+  last_error: string | null;
+  capabilities: string[];
+  models: AiModelDto[];
+}
+
+export interface AiTaskProfileDto {
+  id: string;
+  tenant_id: string;
+  task_key: string;
+  name: string;
+  required_capability: string;
+  routing_preference: "quality_first" | "cost_first" | "latency_first" | "balanced";
+  confidence_threshold: number;
+  max_budget_usd_daily: number | null;
+  timeout_seconds: number;
+  max_retries: number;
+  routing_rules: {
+    id: string;
+    provider_id: string;
+    model_id: string | null;
+    priority: number;
+    is_default: boolean;
+    is_enabled: boolean;
+  }[];
+  fallback_rules: {
+    id: string;
+    from_provider_id: string | null;
+    fallback_provider_id: string;
+    fallback_model_id: string | null;
+    priority: number;
+    is_enabled: boolean;
+  }[];
+}
+
+export interface AiUsageSummaryDto {
+  days: number;
+  total_requests: number;
+  total_input_tokens: number;
+  total_output_tokens: number;
+  measured_cost_usd: number;
+  estimated_cost_usd: number;
+  by_provider: {
+    provider_name: string;
+    requests: number;
+    input_tokens: number;
+    output_tokens: number;
+    measured_cost_usd: number;
+    estimated_cost_usd: number;
+    avg_latency_ms: number;
+  }[];
+}
+
+export interface AiRequestLogDto {
+  id: string;
+  correlation_id: string;
+  task_key: string;
+  capability: string;
+  provider_name: string;
+  model_key: string;
+  attempt_number: number;
+  is_fallback: boolean;
+  latency_ms: number;
+  status: string;
+  error_code: string | null;
+  error_message: string | null;
+  response_meta: Record<string, unknown>;
+  created_at: string;
+}
+
+export const icpeClient = {
+  async health() {
+    return request<{
+      status: string;
+      database: string;
+      redis: string;
+      nine_router_configured: boolean;
+    }>("/health");
+  },
+
+  async listSites(): Promise<Site[]> {
+    const rows = await request<RawSite[]>("/sites");
+    return rows.map(mapSite);
+  },
+
+  async createSite(input: { name: string; domain: string; baseUrl?: string }): Promise<Site> {
+    const row = await request<RawSite>("/sites", {
+      method: "POST",
+      body: JSON.stringify({
+        name: input.name,
+        domain: input.domain,
+        base_url: input.baseUrl,
+      }),
+    });
+    return mapSite(row);
+  },
+
+  async updateSite(
+    siteId: string,
+    patch: { name?: string; domain?: string; status?: "active" | "inactive" },
+  ): Promise<Site> {
+    const row = await request<RawSite>(`/sites/${siteId}`, {
+      method: "PATCH",
+      body: JSON.stringify(patch),
+    });
+    return mapSite(row);
+  },
+
+  async configureWordPress(
+    siteId: string,
+    body: {
+      base_url?: string;
+      username: string;
+      app_password?: string;
+      include_drafts?: boolean;
+    },
+  ) {
+    return request<RawSiteIntegration>(`/sites/${siteId}/integrations/wordpress`, {
+      method: "PUT",
+      body: JSON.stringify(body),
+    });
+  },
+
+  async configureGsc(
+    siteId: string,
+    body: {
+      property_uri: string;
+      service_account_json?: Record<string, unknown>;
+      default_days?: number;
+    },
+  ) {
+    return request<RawSiteIntegration>(`/sites/${siteId}/integrations/gsc`, {
+      method: "PUT",
+      body: JSON.stringify(body),
+    });
+  },
+
+  async triggerSync(
+    siteId: string,
+    jobType: "wordpress_inventory" | "gsc_performance" | "full_sync" = "full_sync",
+  ): Promise<SyncJobRecord> {
+    const raw = await request<RawSyncJob>(`/sites/${siteId}/sync`, {
+      method: "POST",
+      body: JSON.stringify({ job_type: jobType }),
+    });
+    return mapSyncJob(raw);
+  },
+
+  async listSyncHistory(siteId: string): Promise<SyncJobRecord[]> {
+    const rows = await request<RawSyncJob[]>(`/sites/${siteId}/sync/history`);
+    return rows.map(mapSyncJob);
+  },
+
+  async listInventory(siteId: string): Promise<ContentItem[]> {
+    const res = await request<{ items: RawContentPage[] }>(
+      `/sites/${siteId}/inventory?page=1&page_size=200`,
+    );
+    return res.items.map((p) => ({
+      id: p.id,
+      siteId: p.site_id,
+      tenantId: p.tenant_id,
+      title: p.title,
+      slug: p.slug,
+      type: p.content_type === "page" ? "page" : "post",
+      wpStatus: p.wp_status,
+      category: p.categories[0] ?? "عمومی",
+      modifiedAt: p.modified_at ?? p.last_synced_at,
+      gscClicks: p.gsc_clicks,
+      primaryKeywordId: p.primary_keyword_id,
+      focusKeyword: p.focus_keyword,
+    }));
+  },
+
+  async listKeywords(siteId: string): Promise<KeywordRecord[]> {
+    const res = await request<{ items: RawKeyword[] }>(
+      `/sites/${siteId}/keywords?page=1&page_size=200`,
+    );
+    return res.items.map((k) => {
+      const primary = k.mappings.find(
+        (m) => m.role === "primary" && m.review_status !== "rejected",
+      );
+      const anyLink = primary ?? k.mappings[0] ?? null;
+      const association: KeywordAssociation = primary
+        ? "primary"
+        : anyLink
+          ? "secondary"
+          : "unassigned";
+      return {
+        id: k.id,
+        siteId: k.site_id,
+        tenantId: k.tenant_id,
+        keyword: k.keyword,
+        association,
+        contentId: anyLink?.page_id ?? null,
+        clusterId: k.cluster_id,
+        gsc: k.gsc
+          ? {
+              clicks: k.gsc.clicks,
+              impressions: k.gsc.impressions,
+              ctr: k.gsc.ctr,
+              position: k.gsc.position,
+            }
+          : null,
+        opportunityScore: Math.round(k.opportunity_score),
+        status: k.status,
+        searchVolume: k.search_volume,
+      };
+    });
+  },
+
+  async updateKeywordStatus(siteId: string, keywordId: string, status: KeywordStatus) {
+    return request(`/sites/${siteId}/keywords/${keywordId}/status`, {
+      method: "PATCH",
+      body: JSON.stringify({ status }),
+    });
+  },
+
+  async listMappings(siteId: string): Promise<PageKeywordMapping[]> {
+    const rows = await request<RawPageKeywordLink[]>(`/sites/${siteId}/mappings`);
+    return rows.map((m) => ({
+      id: m.id,
+      siteId,
+      tenantId: "",
+      pageId: m.page_id,
+      pageTitle: m.page_title,
+      pageUrl: m.page_url,
+      keywordId: m.keyword_id,
+      keyword: m.keyword,
+      role: m.role,
+      source: m.source,
+      confidence: m.confidence,
+      reviewStatus: m.review_status,
+      reviewedBy: m.reviewed_by,
+      reviewedAt: m.reviewed_at,
+    }));
+  },
+
+  async assignMapping(
+    siteId: string,
+    body: {
+      pageId: string;
+      keywordId: string;
+      role: KeywordRole;
+      replaceExistingPrimary?: boolean;
+    },
+  ) {
+    return request<RawPageKeywordLink>(`/sites/${siteId}/mappings`, {
+      method: "POST",
+      body: JSON.stringify({
+        page_id: body.pageId,
+        keyword_id: body.keywordId,
+        role: body.role,
+        source: "manual",
+        confidence: 1.0,
+        review_status: "approved",
+        replace_existing_primary: Boolean(body.replaceExistingPrimary),
+      }),
+    });
+  },
+
+  async reviewMapping(
+    siteId: string,
+    mappingId: string,
+    reviewStatus: MappingReviewStatus,
+    role?: KeywordRole,
+  ) {
+    return request<RawPageKeywordLink>(`/sites/${siteId}/mappings/${mappingId}/review`, {
+      method: "PATCH",
+      body: JSON.stringify({ review_status: reviewStatus, role }),
+    });
+  },
+
+  async listIntents(siteId: string): Promise<IntentClassification[]> {
+    const rows = await request<RawIntent[]>(`/sites/${siteId}/intent`);
+    return rows.map((i) => ({
+      id: i.id,
+      siteId: i.site_id,
+      tenantId: i.tenant_id,
+      targetType: i.target_type,
+      targetId: i.target_id,
+      suggested: i.suggested,
+      confidence: i.confidence,
+      explanation: i.explanation,
+      evidence: i.evidence,
+      review: i.review,
+      finalIntent: i.final_intent,
+      ...(i.override_note ? { overrideNote: i.override_note } : {}),
+    }));
+  },
+
+  async classifyIntents(siteId: string) {
+    return request<{ classified: number }>(`/sites/${siteId}/intent/classify`, { method: "POST" });
+  },
+
+  async approveIntents(siteId: string, ids: string[]) {
+    return request(`/sites/${siteId}/intent/approve`, {
+      method: "POST",
+      body: JSON.stringify({ ids }),
+    });
+  },
+
+  async overrideIntent(siteId: string, intentId: string, intent: SearchIntent, note: string) {
+    return request(`/sites/${siteId}/intent/${intentId}/override`, {
+      method: "POST",
+      body: JSON.stringify({ intent, note }),
+    });
+  },
+
+  async resetIntent(siteId: string, intentId: string) {
+    return request(`/sites/${siteId}/intent/${intentId}/reset`, { method: "POST" });
+  },
+
+  async getClusterWorkspace(siteId: string): Promise<{
+    version: number;
+    clusters: TopicCluster[];
+    history: ClusterHistoryEntry[];
+  }> {
+    const raw = await request<RawClusterWorkspace>(`/sites/${siteId}/clusters`);
+    return {
+      version: raw.version,
+      clusters: raw.clusters.map((c) => ({
+        id: c.id,
+        siteId: c.site_id,
+        tenantId: c.tenant_id,
+        name: c.name,
+        primaryTopic: c.primary_topic,
+        keywordIds: c.keyword_ids,
+        confidence: c.confidence,
+        status: c.status,
+      })),
+      history: raw.history.map((h) => ({
+        version: h.version,
+        siteId: h.site_id,
+        tenantId: h.tenant_id,
+        action: h.action,
+        summary: h.summary,
+        at: h.at,
+      })),
+    };
+  },
+
+  async autoCluster(siteId: string) {
+    return request(`/sites/${siteId}/clusters/auto`, { method: "POST" });
+  },
+
+  async createCluster(siteId: string, name: string, primaryTopic: string) {
+    return request(`/sites/${siteId}/clusters`, {
+      method: "POST",
+      body: JSON.stringify({ name, primary_topic: primaryTopic }),
+    });
+  },
+
+  async editCluster(siteId: string, clusterId: string, name: string, primaryTopic: string) {
+    return request(`/sites/${siteId}/clusters/${clusterId}`, {
+      method: "PATCH",
+      body: JSON.stringify({ name, primary_topic: primaryTopic }),
+    });
+  },
+
+  async updateClusterStatus(siteId: string, clusterId: string, status: ClusterStatus) {
+    return request(`/sites/${siteId}/clusters/${clusterId}/status`, {
+      method: "PATCH",
+      body: JSON.stringify({ status }),
+    });
+  },
+
+  async moveClusterKeyword(siteId: string, keywordId: string, toClusterId: string) {
+    return request(`/sites/${siteId}/clusters/move`, {
+      method: "POST",
+      body: JSON.stringify({ keyword_id: keywordId, to_cluster_id: toClusterId }),
+    });
+  },
+
+  async mergeClusters(siteId: string, clusterIds: string[], name: string) {
+    return request(`/sites/${siteId}/clusters/merge`, {
+      method: "POST",
+      body: JSON.stringify({ cluster_ids: clusterIds, name }),
+    });
+  },
+
+  async splitCluster(siteId: string, clusterId: string, keywordIds: string[], name: string) {
+    return request(`/sites/${siteId}/clusters/${clusterId}/split`, {
+      method: "POST",
+      body: JSON.stringify({ keyword_ids: keywordIds, name }),
+    });
+  },
+
+  async undoCluster(siteId: string) {
+    return request(`/sites/${siteId}/clusters/undo`, { method: "POST" });
+  },
+
+  async getSiteDashboard(siteId: string): Promise<{
+    kpis: Record<string, number>;
+    trend: SiteTrendPoint[];
+    recentSyncs: SyncJobRecord[];
+    topOpportunities: RecommendationRecord[];
+  }> {
+    const raw = await request<{
+      kpis: Record<string, number>;
+      trend: SiteTrendPoint[];
+      recent_syncs: RawSyncJob[];
+      top_opportunities: RawRecommendation[];
+    }>(`/sites/${siteId}/intelligence/dashboard`);
+    return {
+      kpis: raw.kpis,
+      trend: raw.trend,
+      recentSyncs: raw.recent_syncs.map(mapSyncJob),
+      topOpportunities: raw.top_opportunities.map(mapRecommendation),
+    };
+  },
+
+  async runAnalysis(siteId: string) {
+    return request<Record<string, number>>(`/sites/${siteId}/intelligence/analyze`, {
+      method: "POST",
+    });
+  },
+
+  async listAnalysisResults(siteId: string): Promise<AnalysisResultRecord[]> {
+    const rows = await request<RawAnalysisResult[]>(`/sites/${siteId}/intelligence/results`);
+    return rows.map((r) => ({
+      id: r.id,
+      siteId: r.site_id,
+      tenantId: r.tenant_id,
+      analysisType: r.analysis_type,
+      subjectType: r.subject_type,
+      subjectId: r.subject_id,
+      severity: r.severity,
+      score: r.score,
+      title: r.title,
+      summary: r.summary,
+      evidence: r.evidence,
+      sourceBasis: r.source_basis,
+      createdAt: r.created_at,
+    }));
+  },
+
+  async listRecommendations(siteId: string): Promise<RecommendationRecord[]> {
+    const rows = await request<RawRecommendation[]>(
+      `/sites/${siteId}/intelligence/recommendations`,
+    );
+    return rows.map(mapRecommendation);
+  },
+
+  async decideRecommendation(
+    siteId: string,
+    recommendationId: string,
+    decision: "approved" | "rejected",
+    note?: string,
+  ) {
+    const raw = await request<RawRecommendation>(
+      `/sites/${siteId}/intelligence/recommendations/${recommendationId}/decide`,
+      {
+        method: "POST",
+        body: JSON.stringify({ decision, note }),
+      },
+    );
+    return mapRecommendation(raw);
+  },
+
+  async listDomainEvents(siteId: string): Promise<DomainEventRecord[]> {
+    const rows = await request<RawDomainEvent[]>(`/sites/${siteId}/intelligence/events`);
+    return rows.map((e) => ({
+      id: e.id,
+      siteId: e.site_id,
+      tenantId: e.tenant_id,
+      eventType: e.event_type,
+      aggregateType: e.aggregate_type,
+      aggregateId: e.aggregate_id,
+      payload: e.payload,
+      actor: e.actor,
+      occurredAt: e.occurred_at,
+    }));
+  },
+
+  /* ---------- Multi-Provider AI & Decision Intelligence ---------- */
+  async listAiCapabilities(): Promise<AiCapabilityDto[]> {
+    return request<AiCapabilityDto[]>("/ai/capabilities");
+  },
+
+  async listAiProviders(): Promise<AiProviderDto[]> {
+    return request<AiProviderDto[]>("/ai/providers");
+  },
+
+  async createAiProvider(body: {
+    vendor: string;
+    name: string;
+    base_url?: string;
+    api_key?: string;
+    is_enabled?: boolean;
+    capabilities?: string[];
+  }): Promise<AiProviderDto> {
+    return request<AiProviderDto>("/ai/providers", {
+      method: "POST",
+      body: JSON.stringify(body),
+    });
+  },
+
+  async updateAiProvider(
+    providerId: string,
+    patch: {
+      name?: string;
+      base_url?: string;
+      api_key?: string;
+      is_enabled?: boolean;
+    },
+  ): Promise<AiProviderDto> {
+    return request<AiProviderDto>(`/ai/providers/${providerId}`, {
+      method: "PATCH",
+      body: JSON.stringify(patch),
+    });
+  },
+
+  async testAiProvider(providerId: string) {
+    return request<{ ok: boolean; status: string; message: string; latency_ms: number }>(
+      `/ai/providers/${providerId}/test`,
+      { method: "POST" },
+    );
+  },
+
+  async registerAiModel(body: {
+    provider_id: string;
+    model_key: string;
+    display_name: string;
+    capabilities: string[];
+    input_cost_per_1m?: number;
+    output_cost_per_1m?: number;
+    avg_latency_ms?: number;
+    quality_tier?: number;
+  }): Promise<AiModelDto> {
+    return request<AiModelDto>("/ai/models", {
+      method: "POST",
+      body: JSON.stringify(body),
+    });
+  },
+
+  async listAiTaskProfiles(): Promise<AiTaskProfileDto[]> {
+    return request<AiTaskProfileDto[]>("/ai/task-profiles");
+  },
+
+  async updateAiTaskProfile(
+    profileId: string,
+    patch: {
+      routing_preference?: AiTaskProfileDto["routing_preference"];
+      confidence_threshold?: number;
+      max_budget_usd_daily?: number;
+    },
+  ): Promise<AiTaskProfileDto> {
+    return request<AiTaskProfileDto>(`/ai/task-profiles/${profileId}`, {
+      method: "PATCH",
+      body: JSON.stringify(patch),
+    });
+  },
+
+  async addRoutingRule(
+    profileId: string,
+    body: { provider_id: string; model_id?: string; priority?: number; is_default?: boolean },
+  ) {
+    return request(`/ai/task-profiles/${profileId}/routing-rules`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    });
+  },
+
+  async addFallbackRule(
+    profileId: string,
+    body: {
+      from_provider_id?: string;
+      fallback_provider_id: string;
+      fallback_model_id?: string;
+      priority?: number;
+    },
+  ) {
+    return request(`/ai/task-profiles/${profileId}/fallback-rules`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    });
+  },
+
+  async getAiUsage(days = 30): Promise<AiUsageSummaryDto> {
+    return request<AiUsageSummaryDto>(`/ai/usage?days=${days}`);
+  },
+
+  async listAiLogs(limit = 30): Promise<AiRequestLogDto[]> {
+    return request<AiRequestLogDto[]>(`/ai/logs?limit=${limit}`);
+  },
+};

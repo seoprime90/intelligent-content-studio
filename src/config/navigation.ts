@@ -14,6 +14,7 @@ import {
   KeyRound,
   Target,
   Boxes,
+  Sparkles,
   type LucideIcon,
 } from "lucide-react";
 
@@ -72,7 +73,7 @@ export const NAV_ITEMS: NavItem[] = [
   { to: "/settings", label: "تنظیمات", en: "Settings", icon: Settings, group: "system" },
 ];
 
-/** Sub-pages inside Keyword Intelligence (UI-01, UI-02). Not shown in the main sidebar. */
+/** Sub-pages inside Keyword Intelligence. Not shown in the main sidebar. */
 export const KEYWORD_SUBNAV: {
   to:
     | "/keywords"
@@ -80,7 +81,8 @@ export const KEYWORD_SUBNAV: {
     | "/keywords/inventory"
     | "/keywords/database"
     | "/keywords/intent"
-    | "/keywords/clusters";
+    | "/keywords/clusters"
+    | "/keywords/opportunities";
   label: string;
   icon: LucideIcon;
 }[] = [
@@ -90,6 +92,7 @@ export const KEYWORD_SUBNAV: {
   { to: "/keywords/database", label: "کلمات کلیدی", icon: KeyRound },
   { to: "/keywords/intent", label: "هدف جستجو", icon: Target },
   { to: "/keywords/clusters", label: "خوشه‌بندی", icon: Boxes },
+  { to: "/keywords/opportunities", label: "نگاشت و فرصت‌ها", icon: Sparkles },
 ];
 
 export function findNavItem(pathname: string): NavItem | undefined {

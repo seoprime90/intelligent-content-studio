@@ -37,3 +37,5 @@ use the editor.
 - Feature UI goes in `src/features/<name>/`, shared pieces in `src/components/common/`, nav in `src/config/navigation.ts`.
 - Keyword Intelligence routes share active-site state via `SiteProvider` in the `/keywords` layout — one site context for all KI pages; it is UI state, not access control.
 - Keyword Intelligence page data lives in `KiDataProvider`, a reducer store keyed by `siteId` with pure reducers in `src/features/keywords/ki/kiReducers.ts` — edits never cross sites and stay unit-testable.
+- External Python 3.13+ FastAPI backend lives in `backend/` (`src/icpe/`, Alembic migrations in `backend/alembic/`). Never add `supabase/migrations/` or `drizzle/`, and never store secrets or credentials in the frontend.
+- `src/lib/api/icpeClient.ts` connects Keyword Intelligence to FastAPI when `/api/v1/health` is reachable; otherwise `SiteProvider` falls back to `DemoBadge`-labelled mock data.
