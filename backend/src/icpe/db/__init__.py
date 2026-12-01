@@ -40,7 +40,15 @@ from icpe.db.models import (
     Tenant,
     TopicCluster,
 )
-from icpe.db.session import dispose_engine, get_db, get_engine, get_session_factory
+from icpe.db.session import (
+    dispose_engine,
+    get_auth_db,
+    get_auth_engine,
+    get_auth_session_factory,
+    get_db,
+    get_engine,
+    get_session_factory,
+)
 
 __all__ = [
     "AICapability",
@@ -78,6 +86,9 @@ __all__ = [
     "TopicCluster",
     "User",
     "dispose_engine",
+    "get_auth_db",
+    "get_auth_engine",
+    "get_auth_session_factory",
     "get_db",
     "get_engine",
     "get_session_factory",

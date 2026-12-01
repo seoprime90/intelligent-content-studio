@@ -1,5 +1,6 @@
 """Repository package exports."""
 
+from icpe.repositories.auth import AuthRepository
 from icpe.repositories.base import (
     EntityNotFoundError,
     ValidationConflictError,
@@ -12,6 +13,7 @@ from icpe.repositories.keywords import KeywordRepository, normalize_keyword
 from icpe.repositories.sites import SiteRepository
 
 __all__ = [
+    "AuthRepository",
     "ContentPageRepository",
     "DiscoveredPageInput",
     "EntityNotFoundError",

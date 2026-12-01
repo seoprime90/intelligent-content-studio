@@ -16,8 +16,16 @@ from icpe.repositories import EntityNotFoundError, ValidationConflictError
 
 
 @asynccontextmanager
-async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     yield
+    limiter = getattr(app.state, "auth_rate_limiter", None)
+    if limiter is not None:
+        await limiter.aclose()
+        app.state.auth_rate_limiter = None
+    hasher = getattr(app.state, "password_hasher", None)
+    if hasher is not None:
+        await hasher.aclose()
+        app.state.password_hasher = None
     await dispose_engine()
 
 
@@ -37,13 +45,25 @@ def create_app() -> FastAPI:
         if settings.icpe_env in ("development", "test")
         else None
     )
+    allowed_headers = (
+        ["Authorization", "Content-Type", "X-CSRF-Token", "X-Request-Id"]
+        if settings.icpe_env in ("production", "staging")
+        else [
+            "Authorization",
+            "Content-Type",
+            "X-CSRF-Token",
+            "X-Request-Id",
+            "X-Tenant-Id",
+            "X-Dev-User",
+        ]
+    )
     app.add_middleware(
         CORSMiddleware,
         allow_origins=settings.cors_origins_list,
         allow_origin_regex=cors_regex,
         allow_credentials=True,
         allow_methods=["*"],
-        allow_headers=["*"],
+        allow_headers=allowed_headers,
     )
 
     @app.exception_handler(EntityNotFoundError)

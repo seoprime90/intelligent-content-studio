@@ -1,10 +1,21 @@
 """Application settings loaded strictly from environment variables."""
 
+import json
 import os
 from functools import lru_cache
 from typing import Literal, Self
 
 from cryptography.fernet import Fernet
+from cryptography.hazmat.primitives.asymmetric.ed25519 import (
+    Ed25519PrivateKey,
+    Ed25519PublicKey,
+)
+from cryptography.hazmat.primitives.serialization import (
+    Encoding,
+    PublicFormat,
+    load_pem_private_key,
+    load_pem_public_key,
+)
 from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from sqlalchemy.engine import make_url
@@ -19,9 +30,15 @@ _KNOWN_PLACEHOLDER_SECRETS = frozenset(
         "dev-jwt-secret",
         "secret",
         "changeme",
+        "icpe_dev_password",
     }
 )
 _UNSAFE_TEST_DB_MARKERS = ("dev", "prod", "staging", "stage")
+
+
+def normalize_pem(raw: str) -> str:
+    """Normalize escaped newlines in env-supplied PEM strings."""
+    return raw.strip().replace("\\n", "\n")
 
 
 def validate_test_database_url(raw_url: str | None) -> str:
@@ -89,6 +106,34 @@ class Settings(BaseSettings):
     icpe_jwt_algorithm: str = "HS256"
     icpe_credential_encryption_key: str = Field(default="", repr=False)
 
+    # Internal Auth (AUTH-02: Ed25519 + Argon2id + Cookie/CSRF + Auth DB)
+    icpe_auth_database_url: str = Field(default="", repr=False)
+    icpe_auth_db_pool_size: int = 5
+    icpe_auth_db_max_overflow: int = 5
+    icpe_auth_db_pool_timeout: float = 3.0
+    icpe_auth_db_connect_timeout: float = 3.0
+    icpe_auth_db_command_timeout: float = 5.0
+    icpe_auth_db_lock_timeout_ms: int = 2000
+    icpe_auth_db_statement_timeout_ms: int = 3000
+
+    icpe_jwt_issuer: str = "icpe-auth"
+    icpe_jwt_audience: str = "icpe-api"
+    icpe_jwt_access_ttl_seconds: int = 900
+    icpe_jwt_refresh_ttl_seconds: int = 604800
+    icpe_jwt_refresh_absolute_ttl_seconds: int = 2592000
+    icpe_jwt_refresh_grace_seconds: int = 5
+    icpe_jwt_leeway_seconds: int = 10
+    icpe_jwt_active_kid: str = ""
+    icpe_jwt_private_key_pem: str = Field(default="", repr=False)
+    icpe_jwt_verification_keys: str = ""
+
+    icpe_argon2_memory_kib: int = 19456
+    icpe_argon2_time_cost: int = 2
+    icpe_argon2_parallelism: int = 1
+    icpe_password_hash_max_concurrency: int = 4
+    icpe_password_hash_queue_timeout_seconds: float = 2.0
+    icpe_auth_rate_limit_lru_fallback: bool = True
+
     # PostgreSQL & Redis
     database_url: str = "postgresql+asyncpg://icpe:icpe_dev_password@localhost:5433/icpe_dev"
     database_url_sync: str = "postgresql+psycopg://icpe:icpe_dev_password@localhost:5433/icpe_dev"
@@ -115,6 +160,29 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def validate_production_security(self) -> Self:
+        if not (0 <= self.icpe_jwt_leeway_seconds <= 15):
+            raise ValueError(
+                "ICPE_JWT_LEEWAY_SECONDS must be between 0 and 15 seconds (ADR-005 cap)."
+            )
+        if self.icpe_auth_db_pool_size < 1 or self.icpe_auth_db_max_overflow < 0:
+            raise ValueError("Invalid auth database pool configuration.")
+        if self.icpe_auth_db_pool_timeout <= 0 or self.icpe_auth_db_connect_timeout <= 0:
+            raise ValueError("Auth database timeouts must be positive.")
+        if (
+            self.icpe_auth_db_command_timeout <= 0
+            or self.icpe_auth_db_lock_timeout_ms < 100
+            or self.icpe_auth_db_statement_timeout_ms < 100
+        ):
+            raise ValueError("Auth database command/lock/statement timeouts are out of bounds.")
+        if (
+            self.icpe_argon2_memory_kib < 8192
+            or self.icpe_argon2_time_cost < 1
+            or self.icpe_argon2_parallelism < 1
+            or self.icpe_password_hash_max_concurrency < 1
+            or self.icpe_password_hash_queue_timeout_seconds <= 0
+        ):
+            raise ValueError("Invalid Argon2id or concurrency configuration.")
+
         if self.icpe_env != "production":
             return self
 
@@ -149,9 +217,113 @@ class Settings(BaseSettings):
                     "Fernet key when ICPE_ENV=production."
                 )
 
+        auth_db_url = self.icpe_auth_database_url.strip()
+        if not auth_db_url:
+            errors.append("ICPE_AUTH_DATABASE_URL must be explicitly set when ICPE_ENV=production.")
+        else:
+            try:
+                parsed_auth = make_url(auth_db_url)
+                auth_pw = (parsed_auth.password or "").strip()
+                if parsed_auth.drivername != "postgresql+asyncpg":
+                    errors.append(
+                        "ICPE_AUTH_DATABASE_URL must use 'postgresql+asyncpg' in production."
+                    )
+                elif (
+                    not (parsed_auth.username or "").strip()
+                    or not (parsed_auth.database or "").strip()
+                ):
+                    errors.append(
+                        "ICPE_AUTH_DATABASE_URL must specify username and database in production."
+                    )
+                elif (
+                    auth_pw in _KNOWN_PLACEHOLDER_SECRETS
+                    or "change-me" in auth_pw.lower()
+                    or len(auth_pw) < 12
+                ):
+                    errors.append(
+                        "ICPE_AUTH_DATABASE_URL must include a non-placeholder password in "
+                        "production."
+                    )
+            except ArgumentError:
+                errors.append("ICPE_AUTH_DATABASE_URL must be a valid PostgreSQL URL.")
+
+        active_kid = self.icpe_jwt_active_kid.strip()
+        priv_pem = normalize_pem(self.icpe_jwt_private_key_pem)
+        raw_vkeys = self.icpe_jwt_verification_keys.strip()
+        if not active_kid:
+            errors.append("ICPE_JWT_ACTIVE_KID must be set when ICPE_ENV=production.")
+
+        private_key: Ed25519PrivateKey | None = None
+        if not priv_pem:
+            errors.append("ICPE_JWT_PRIVATE_KEY_PEM must be set when ICPE_ENV=production.")
+        else:
+            try:
+                loaded_priv = load_pem_private_key(priv_pem.encode("utf-8"), password=None)
+                if not isinstance(loaded_priv, Ed25519PrivateKey):
+                    errors.append("ICPE_JWT_PRIVATE_KEY_PEM must be an Ed25519 private key.")
+                else:
+                    private_key = loaded_priv
+            except (ValueError, TypeError):
+                errors.append("ICPE_JWT_PRIVATE_KEY_PEM could not be parsed as an Ed25519 key.")
+
+        if not raw_vkeys:
+            errors.append(
+                "ICPE_JWT_VERIFICATION_KEYS must be set as a JSON map when ICPE_ENV=production."
+            )
+        else:
+            try:
+                parsed_vkeys = json.loads(raw_vkeys)
+                if not isinstance(parsed_vkeys, dict) or not parsed_vkeys:
+                    errors.append(
+                        "ICPE_JWT_VERIFICATION_KEYS must be a non-empty JSON object of kid->PEM."
+                    )
+                else:
+                    loaded_pubs: dict[str, Ed25519PublicKey] = {}
+                    for kid, pem in parsed_vkeys.items():
+                        if not isinstance(kid, str) or not kid.strip() or not isinstance(pem, str):
+                            errors.append(
+                                "ICPE_JWT_VERIFICATION_KEYS entries must map non-empty kid to PEM."
+                            )
+                            break
+                        pub = load_pem_public_key(normalize_pem(pem).encode("utf-8"))
+                        if not isinstance(pub, Ed25519PublicKey):
+                            errors.append(
+                                "ICPE_JWT_VERIFICATION_KEYS must contain only Ed25519 public keys."
+                            )
+                            break
+                        loaded_pubs[kid.strip()] = pub
+                    else:
+                        if active_kid and active_kid not in loaded_pubs:
+                            errors.append(
+                                "ICPE_JWT_ACTIVE_KID must be present in ICPE_JWT_VERIFICATION_KEYS."
+                            )
+                        elif private_key is not None and active_kid in loaded_pubs:
+                            expected_bytes = private_key.public_key().public_bytes(
+                                Encoding.Raw, PublicFormat.Raw
+                            )
+                            actual_bytes = loaded_pubs[active_kid].public_bytes(
+                                Encoding.Raw, PublicFormat.Raw
+                            )
+                            if expected_bytes != actual_bytes:
+                                errors.append(
+                                    "ICPE_JWT_PRIVATE_KEY_PEM does not match the active public key "
+                                    "in ICPE_JWT_VERIFICATION_KEYS."
+                                )
+            except (json.JSONDecodeError, ValueError, TypeError):
+                errors.append("ICPE_JWT_VERIFICATION_KEYS must contain valid Ed25519 public PEMs.")
+
         if errors:
             raise ValueError("Invalid production configuration: " + " ".join(errors))
         return self
+
+    @property
+    def effective_auth_database_url(self) -> str:
+        explicit = self.icpe_auth_database_url.strip()
+        if explicit:
+            return explicit
+        if self.icpe_env == "production":
+            raise ValueError("ICPE_AUTH_DATABASE_URL is required in production.")
+        return self.database_url
 
     @property
     def cors_origins_list(self) -> list[str]:
