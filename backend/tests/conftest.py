@@ -24,7 +24,10 @@ from icpe.main import create_app
 
 @pytest.fixture(scope="session")
 def test_db_url() -> str:
-    return "postgresql+asyncpg://icpe:icpe_dev_password@localhost:5433/icpe_test"
+    return os.environ.get(
+        "DATABASE_URL",
+        "postgresql+asyncpg://icpe:icpe_dev_password@localhost:5433/icpe_test",
+    )
 
 
 @pytest.fixture

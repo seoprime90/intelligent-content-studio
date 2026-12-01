@@ -1,0 +1,124 @@
+name: ICPE CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  frontend:
+    name: Frontend Lint, Typecheck, Test & Build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "20"
+
+      - name: Install frontend dependencies
+        run: npm install --legacy-peer-deps --no-package-lock
+
+      - name: Run ESLint
+        run: npm run lint
+
+      - name: Run TypeScript type check
+        run: npx tsc --noEmit
+
+      - name: Run Vitest unit tests
+        run: npm test
+
+      - name: Run production Vite + Nitro build
+        run: npm run build
+
+  backend:
+    name: Backend Lint, Mypy, Migrations & Pytest
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: icpe
+          POSTGRES_PASSWORD: icpe_ci_test_password
+          POSTGRES_DB: icpe_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U icpe -d icpe_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      # Isolated CI-only settings (no repository secrets or production credentials required)
+      ICPE_ENV: test
+      ICPE_AUTH_MODE: dev_header
+      ICPE_JWT_SECRET: ci-test-only-ephemeral-jwt-secret-32chars
+      ICPE_CREDENTIAL_ENCRYPTION_KEY: ""
+      DATABASE_URL: postgresql+asyncpg://icpe:icpe_ci_test_password@localhost:5432/icpe_test
+      DATABASE_URL_SYNC: postgresql+psycopg://icpe:icpe_ci_test_password@localhost:5432/icpe_test
+      REDIS_URL: redis://localhost:6379/0
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Setup uv and Python 3.13
+        uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
+        with:
+          python-version: "3.13"
+
+      - name: Install backend dependencies
+        working-directory: backend
+        run: uv sync --frozen --dev
+
+      - name: Run Ruff lint check
+        working-directory: backend
+        run: uv run ruff check src tests
+
+      - name: Run mypy strict type check
+        working-directory: backend
+        run: uv run mypy src
+
+      - name: Validate Alembic upgrade and downgrade cycle
+        working-directory: backend
+        env:
+          MIG_URL_SYNC: postgresql+psycopg://icpe:icpe_ci_test_password@localhost:5432/icpe_mig_ci
+          MIG_URL_ASYNC: postgresql+asyncpg://icpe:icpe_ci_test_password@localhost:5432/icpe_mig_ci
+        run: |
+          uv run python -c "
+          import os, psycopg
+          with psycopg.connect(os.environ['DATABASE_URL_SYNC'].replace('+psycopg', ''), autocommit=True) as conn:
+              conn.execute('DROP DATABASE IF EXISTS icpe_mig_ci')
+              conn.execute('CREATE DATABASE icpe_mig_ci OWNER icpe')
+          "
+          DATABASE_URL_SYNC="$MIG_URL_SYNC" DATABASE_URL="$MIG_URL_ASYNC" uv run alembic upgrade head
+          DATABASE_URL_SYNC="$MIG_URL_SYNC" DATABASE_URL="$MIG_URL_ASYNC" uv run alembic downgrade base
+          DATABASE_URL_SYNC="$MIG_URL_SYNC" DATABASE_URL="$MIG_URL_ASYNC" uv run alembic upgrade head
+          uv run python -c "
+          import os, psycopg
+          with psycopg.connect(os.environ['DATABASE_URL_SYNC'].replace('+psycopg', ''), autocommit=True) as conn:
+              conn.execute('DROP DATABASE IF EXISTS icpe_mig_ci')
+          "
+
+      - name: Run pytest suite against isolated PostgreSQL
+        working-directory: backend
+        run: uv run pytest -v
