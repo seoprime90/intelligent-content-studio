@@ -1,5 +1,8 @@
 import { Link } from "@tanstack/react-router";
+import { useQuery } from "@tanstack/react-query";
 import { NAV_ITEMS } from "@/config/navigation";
+import { useHydrated } from "@/hooks/use-hydrated";
+import { icpeClient } from "@/lib/api/icpeClient";
 
 const groups = [
   { id: "main", label: "چرخه محتوا" },
@@ -56,10 +59,20 @@ export function SidebarBrand() {
 }
 
 export function SidebarFooter() {
+  const hydrated = useHydrated();
+  const healthQ = useQuery({
+    queryKey: ["icpe", "health"],
+    queryFn: () => icpeClient.health(),
+    enabled: hydrated,
+    retry: false,
+    staleTime: 20_000,
+    refetchOnWindowFocus: false,
+  });
+  const isLive = hydrated && healthQ.isSuccess && healthQ.data?.database === "ok";
   return (
     <div className="border-t border-sidebar-border p-4 text-[11px] leading-6 text-sidebar-muted">
-      <p>نسخه پایه · فاز M0</p>
-      <p>بک‌اند متصل نیست</p>
+      <p>هوشمندی سئو · پایه FastAPI</p>
+      <p>{isLive ? "متصل به FastAPI (زنده)" : "حالت نمایشی (آفلاین)"}</p>
     </div>
   );
 }

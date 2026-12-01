@@ -1,0 +1,28 @@
+"""Version 1 API router aggregation."""
+
+from fastapi import APIRouter
+
+from icpe.api.v1 import (
+    ai,
+    clusters,
+    health,
+    intelligence,
+    intent,
+    inventory,
+    keywords,
+    mappings,
+    sites,
+    sync,
+)
+
+api_v1_router = APIRouter(prefix="/api/v1")
+api_v1_router.include_router(health.router)
+api_v1_router.include_router(ai.router)
+api_v1_router.include_router(sites.router)
+api_v1_router.include_router(sync.router)
+api_v1_router.include_router(inventory.router)
+api_v1_router.include_router(keywords.router)
+api_v1_router.include_router(mappings.router)
+api_v1_router.include_router(intent.router)
+api_v1_router.include_router(clusters.router)
+api_v1_router.include_router(intelligence.router)

@@ -1,0 +1,24 @@
+{
+  "mcpServers": {
+    "context7": {
+      "serverUrl": "https://mcp.context7.com/mcp"
+    },
+    "playwright": {
+      "command": "npx",
+      "args": [
+        "-y",
+        "@playwright/mcp@latest",
+        "--browser",
+        "chromium",
+        "--headless"
+      ]
+    },
+    "postgres": {
+      "command": "bash",
+      "args": [
+        "-c",
+        "set -a; [ -f .env ] && . ./.env; set +a; export DB_URL=\"${ICPE_MCP_DB_URL:?Set ICPE_MCP_DB_URL in .env}\"; exec uvx --python /usr/bin/python3.13 --with psycopg2-binary mcp-alchemy"
+      ]
+    }
+  }
+}

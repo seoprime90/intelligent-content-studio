@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { Link } from "@tanstack/react-router";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   Boxes,
   FileSearch,
@@ -10,6 +11,7 @@ import {
   RefreshCw,
   RefreshCcwDot,
   Globe,
+  Sparkles,
   type LucideIcon,
 } from "lucide-react";
 import { CartesianGrid, Line, LineChart, XAxis, YAxis } from "recharts";
@@ -33,10 +35,11 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
+import { icpeClient } from "@/lib/api/icpeClient";
 import { DEMO_SITE_DASHBOARDS } from "@/mocks/keywordSites";
 import { faDate, faNumber } from "@/lib/format";
 import type { KeywordKpiKey, SiteOpportunity, SiteTrendPoint } from "@/types/domain";
-import { useSites } from "./SiteContext";
+import { SiteHydrationGate, useSites } from "./SiteContext";
 import { SiteSelector } from "./SiteSelector";
 import { ConnectionIndicators } from "./ConnectionIndicators";
 import { getSiteDashboard } from "./siteState";
@@ -45,7 +48,7 @@ const KPI_META: Record<KeywordKpiKey, { label: string; icon: LucideIcon; hint: s
   indexed_pages: {
     label: "صفحات ایندکس‌شده",
     icon: FileSearch,
-    hint: "صفحاتی که در نتایج جستجو حضور دارند.",
+    hint: "صفحاتی که در سایت منتشر و همگام‌سازی شده‌اند.",
   },
   keywords: { label: "کلمات کلیدی", icon: KeyRound, hint: "کلمات کلیدی ردیابی‌شده برای این سایت." },
   clusters: { label: "خوشه‌ها", icon: Boxes, hint: "گروه‌بندی موضوعی کلمات کلیدی." },
@@ -60,9 +63,9 @@ const KPI_META: Record<KeywordKpiKey, { label: string; icon: LucideIcon; hint: s
     hint: "صفحاتی با افت رتبه یا CTR پایین.",
   },
   internal_links: {
-    label: "پیشنهاد پیوند داخلی",
+    label: "هم‌پوشانی / کانبالیزیشن",
     icon: Link2,
-    hint: "پیوندهای داخلی در انتظار بررسی.",
+    hint: "موارد رقابت چند صفحه روی یک کلمه کلیدی.",
   },
 };
 
@@ -86,39 +89,117 @@ const IMPACT = {
 } as const;
 
 export function KeywordDashboard() {
-  const { activeSite, markSynced } = useSites();
-  const data = getSiteDashboard(DEMO_SITE_DASHBOARDS, activeSite?.siteId ?? null);
+  return (
+    <SiteHydrationGate>
+      <KeywordDashboardContent />
+    </SiteHydrationGate>
+  );
+}
+
+function KeywordDashboardContent() {
+  const { mode, activeSite, markSynced, refreshSites } = useSites();
+  const queryClient = useQueryClient();
+  const demoData = getSiteDashboard(DEMO_SITE_DASHBOARDS, activeSite?.siteId ?? null);
+
+  const liveDashQ = useQuery({
+    queryKey: ["icpe", "dashboard", activeSite?.siteId],
+    queryFn: () => icpeClient.getSiteDashboard(activeSite!.siteId),
+    enabled: mode === "live" && Boolean(activeSite?.siteId),
+  });
+
   const [kpiOpen, setKpiOpen] = useState<KeywordKpiKey | null>(null);
-  const [sync, setSync] = useState<{ siteId: string; state: "running" | "done" } | null>(null);
+  const [sync, setSync] = useState<{ siteId: string; state: "running" | "done" | "error" } | null>(
+    null,
+  );
+  const [analyzing, setAnalyzing] = useState(false);
   const timer = useRef<ReturnType<typeof setTimeout>>(undefined);
   useEffect(() => () => clearTimeout(timer.current), []);
 
-  const runSync = () => {
+  const runSync = async () => {
     if (!activeSite) return;
     const id = activeSite.siteId;
     setSync({ siteId: id, state: "running" });
+
+    if (mode === "live") {
+      try {
+        await icpeClient.triggerSync(id, "full_sync");
+        await refreshSites();
+        await queryClient.invalidateQueries({ queryKey: ["icpe"] });
+        setSync({ siteId: id, state: "done" });
+      } catch {
+        setSync({ siteId: id, state: "error" });
+      }
+      return;
+    }
+
     timer.current = setTimeout(() => {
       markSynced(id, new Date().toISOString());
       setSync({ siteId: id, state: "done" });
     }, 1200);
   };
+
+  const runAnalysis = async () => {
+    if (!activeSite || mode !== "live") return;
+    setAnalyzing(true);
+    try {
+      await icpeClient.classifyIntents(activeSite.siteId);
+      await icpeClient.autoCluster(activeSite.siteId);
+      await icpeClient.runAnalysis(activeSite.siteId);
+      await queryClient.invalidateQueries({ queryKey: ["icpe"] });
+    } finally {
+      setAnalyzing(false);
+    }
+  };
+
   const siteSync = sync && sync.siteId === activeSite?.siteId ? sync.state : null;
+
+  const kpis: Record<KeywordKpiKey, number> | null =
+    mode === "live"
+      ? liveDashQ.data
+        ? {
+            indexed_pages: liveDashQ.data.kpis["indexed_pages"] ?? 0,
+            keywords: liveDashQ.data.kpis["keywords"] ?? 0,
+            clusters: liveDashQ.data.kpis["clusters"] ?? 0,
+            content_opportunities: liveDashQ.data.kpis["content_opportunities"] ?? 0,
+            update_opportunities: liveDashQ.data.kpis["update_opportunities"] ?? 0,
+            internal_links: liveDashQ.data.kpis["cannibalization_issues"] ?? 0,
+          }
+        : null
+      : (demoData?.kpis ?? null);
+
+  const trend = mode === "live" ? (liveDashQ.data?.trend ?? []) : (demoData?.trend ?? []);
 
   return (
     <>
       <PageHeader
         title="هوشمندی کلمات کلیدی"
         description="نمای کلی سایت فعال: وضعیت اتصال، روند جستجو و مهم‌ترین فرصت‌ها."
-        meta={<DemoBadge />}
+        meta={
+          mode === "live" ? (
+            <StatusBadge tone="success">متصل به FastAPI</StatusBadge>
+          ) : (
+            <DemoBadge />
+          )
+        }
       />
 
-      <div className="mb-6 flex flex-col gap-3 rounded-xl border border-demo/30 bg-demo-soft p-4 sm:flex-row sm:items-center sm:justify-between">
-        <p className="text-sm leading-7 text-demo">
-          همه اعداد، اتصال‌ها و همگام‌سازی در این صفحه نمایشی‌اند و از هیچ سیستم واقعی بارگذاری
-          نمی‌شوند.
-        </p>
-        <SiteSelector />
-      </div>
+      {mode === "live" ? (
+        <div className="mb-6 flex flex-col gap-3 rounded-xl border border-success/30 bg-success-soft p-4 sm:flex-row sm:items-center sm:justify-between">
+          <p className="text-sm leading-7 text-foreground">
+            متصل به بک‌اند FastAPI و پایگاه داده PostgreSQL. همگام‌سازی و تحلیل‌های سئو روی داده‌های
+            واقعی سایت انجام می‌شوند.
+          </p>
+          <SiteSelector />
+        </div>
+      ) : (
+        <div className="mb-6 flex flex-col gap-3 rounded-xl border border-demo/30 bg-demo-soft p-4 sm:flex-row sm:items-center sm:justify-between">
+          <p className="text-sm leading-7 text-demo">
+            همه اعداد، اتصال‌ها و همگام‌سازی در این صفحه نمایشی‌اند و از هیچ سیستم واقعی بارگذاری
+            نمی‌شوند.
+          </p>
+          <SiteSelector />
+        </div>
+      )}
 
       {!activeSite ? (
         <EmptyState
@@ -137,11 +218,26 @@ export function KeywordDashboard() {
             description={activeSite.domain}
             actions={
               <>
-                <DemoBadge />
+                {mode === "demo" && <DemoBadge />}
+                {mode === "live" && (
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    onClick={() => void runAnalysis()}
+                    disabled={analyzing}
+                  >
+                    {analyzing ? (
+                      <Loader2 className="size-4 animate-spin" />
+                    ) : (
+                      <Sparkles className="size-4" />
+                    )}
+                    تحلیل هوشمندی سئو
+                  </Button>
+                )}
                 <Button
                   size="sm"
                   variant="outline"
-                  onClick={runSync}
+                  onClick={() => void runSync()}
                   disabled={siteSync === "running"}
                 >
                   {siteSync === "running" ? (
@@ -149,32 +245,45 @@ export function KeywordDashboard() {
                   ) : (
                     <RefreshCw className="size-4" />
                   )}
-                  همگام‌سازی دستی (شبیه‌سازی)
+                  {mode === "live" ? "همگام‌سازی سایت" : "همگام‌سازی دستی (شبیه‌سازی)"}
                 </Button>
               </>
             }
           >
-            <ConnectionIndicators site={activeSite} />
+            <ConnectionIndicators site={activeSite} mode={mode} />
             <div className="mt-3 flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
               <span>
                 آخرین همگام‌سازی: {activeSite.lastSyncAt ? faDate(activeSite.lastSyncAt) : "هرگز"}
               </span>
               <span role="status" aria-live="polite">
-                {siteSync === "running" && <StatusBadge tone="info">در حال شبیه‌سازی…</StatusBadge>}
+                {siteSync === "running" && (
+                  <StatusBadge tone="info">
+                    {mode === "live" ? "در حال همگام‌سازی…" : "در حال شبیه‌سازی…"}
+                  </StatusBadge>
+                )}
                 {siteSync === "done" && (
                   <StatusBadge tone="success">
-                    شبیه‌سازی کامل شد — هیچ داده واقعی دریافت نشد
+                    {mode === "live"
+                      ? "همگام‌سازی با موفقیت کامل شد"
+                      : "شبیه‌سازی کامل شد — هیچ داده واقعی دریافت نشد"}
                   </StatusBadge>
+                )}
+                {siteSync === "error" && (
+                  <StatusBadge tone="danger">خطا در همگام‌سازی با سرور</StatusBadge>
                 )}
               </span>
             </div>
           </SectionCard>
 
-          {!data ? (
+          {!kpis ? (
             <EmptyState
               icon={FileSearch}
               title="هنوز داده‌ای برای این سایت وجود ندارد"
-              description="برای این سایت داده نمایشی تعریف نشده است. پس از اتصال واقعی به بک‌اند، داده‌ها اینجا نمایش داده می‌شوند."
+              description={
+                mode === "live"
+                  ? "اتصال‌های سایت را تنظیم کرده و «همگام‌سازی سایت» را اجرا کنید."
+                  : "برای این سایت داده نمایشی تعریف نشده است. پس از اتصال واقعی به بک‌اند، داده‌ها اینجا نمایش داده می‌شوند."
+              }
             />
           ) : (
             <>
@@ -192,26 +301,64 @@ export function KeywordDashboard() {
                         <span className="grid size-9 place-items-center rounded-lg bg-primary-soft text-primary">
                           <m.icon className="size-4" aria-hidden />
                         </span>
-                        <DemoBadge label="نمایشی" />
+                        {mode === "demo" && <DemoBadge label="نمایشی" />}
                       </div>
                       <p className="mt-4 text-sm text-muted-foreground">{m.label}</p>
-                      <p className="mt-1 text-2xl font-bold">{faNumber(data.kpis[k])}</p>
+                      <p className="mt-1 text-2xl font-bold">{faNumber(kpis[k])}</p>
                     </button>
                   );
                 })}
               </div>
 
-              <TrendCard trend={data.trend} />
+              {trend.length > 0 && <TrendCard trend={trend} isDemo={mode === "demo"} />}
 
               <div className="grid gap-5 lg:grid-cols-2">
-                <SectionCard title="فرصت‌های مهم" actions={<DemoBadge />}>
-                  {data.opportunities.length === 0 ? (
+                <SectionCard
+                  title="فرصت‌های مهم"
+                  actions={mode === "demo" ? <DemoBadge /> : undefined}
+                >
+                  {mode === "live" ? (
+                    (liveDashQ.data?.topOpportunities.length ?? 0) === 0 ? (
+                      <p className="text-sm text-muted-foreground">
+                        فرصتی ثبت نشده است. «تحلیل هوشمندی سئو» را اجرا کنید.
+                      </p>
+                    ) : (
+                      <ul className="divide-y">
+                        {liveDashQ.data!.topOpportunities.map((o) => (
+                          <li
+                            key={o.id}
+                            className="flex items-start justify-between gap-3 py-3 first:pt-0 last:pb-0"
+                          >
+                            <div>
+                              <p className="text-sm font-medium">{o.title}</p>
+                              <p className="mt-0.5 text-xs text-muted-foreground">{o.rationale}</p>
+                            </div>
+                            <StatusBadge
+                              tone={
+                                o.approvalStatus === "approved"
+                                  ? "success"
+                                  : o.approvalStatus === "rejected"
+                                    ? "danger"
+                                    : "warning"
+                              }
+                            >
+                              {o.approvalStatus === "approved"
+                                ? "تأییدشده"
+                                : o.approvalStatus === "rejected"
+                                  ? "ردشده"
+                                  : "در انتظار تأیید"}
+                            </StatusBadge>
+                          </li>
+                        ))}
+                      </ul>
+                    )
+                  ) : !demoData || demoData.opportunities.length === 0 ? (
                     <p className="text-sm text-muted-foreground">
                       فرصتی برای این سایت ثبت نشده است.
                     </p>
                   ) : (
                     <ul className="divide-y">
-                      {data.opportunities.map((o) => (
+                      {demoData.opportunities.map((o) => (
                         <li
                           key={o.id}
                           className="flex items-start justify-between gap-3 py-3 first:pt-0 last:pb-0"
@@ -230,14 +377,43 @@ export function KeywordDashboard() {
                     </ul>
                   )}
                 </SectionCard>
-                <SectionCard title="فعالیت‌های اخیر سایت" actions={<DemoBadge />}>
-                  {data.activity.length === 0 ? (
+
+                <SectionCard
+                  title={mode === "live" ? "تاریخچه همگام‌سازی‌های اخیر" : "فعالیت‌های اخیر سایت"}
+                  actions={mode === "demo" ? <DemoBadge /> : undefined}
+                >
+                  {mode === "live" ? (
+                    (liveDashQ.data?.recentSyncs.length ?? 0) === 0 ? (
+                      <p className="text-sm text-muted-foreground">
+                        هنوز همگام‌سازی انجام نشده است.
+                      </p>
+                    ) : (
+                      <ul className="space-y-3">
+                        {liveDashQ.data!.recentSyncs.map((j) => (
+                          <li key={j.id} className="flex items-start justify-between gap-3">
+                            <div>
+                              <p className="text-sm font-medium">
+                                {j.jobType} ({faNumber(j.itemsUpserted)} مورد)
+                              </p>
+                              <p className="text-xs text-muted-foreground">{j.status}</p>
+                            </div>
+                            <time
+                              className="shrink-0 text-xs text-muted-foreground"
+                              dateTime={j.createdAt}
+                            >
+                              {faDate(j.createdAt)}
+                            </time>
+                          </li>
+                        ))}
+                      </ul>
+                    )
+                  ) : !demoData || demoData.activity.length === 0 ? (
                     <p className="text-sm text-muted-foreground">
                       فعالیتی برای این سایت ثبت نشده است.
                     </p>
                   ) : (
                     <ul className="space-y-3">
-                      {data.activity.map((a) => (
+                      {demoData.activity.map((a) => (
                         <li key={a.id} className="flex items-start justify-between gap-3">
                           <p className="text-sm">
                             {a.action}: <span className="font-medium">{a.target}</span>
@@ -260,11 +436,9 @@ export function KeywordDashboard() {
                         <DialogTitle>{KPI_META[kpiOpen].label}</DialogTitle>
                         <DialogDescription>{KPI_META[kpiOpen].hint}</DialogDescription>
                       </DialogHeader>
-                      <p className="text-3xl font-bold">{faNumber(data.kpis[kpiOpen])}</p>
-                      <p className="text-sm text-muted-foreground">
-                        {activeSite.name} · صفحه جزئیات این بخش هنوز ساخته نشده است.
-                      </p>
-                      <DemoBadge className="w-fit" />
+                      <p className="text-3xl font-bold">{faNumber(kpis[kpiOpen])}</p>
+                      <p className="text-sm text-muted-foreground">{activeSite.name}</p>
+                      {mode === "demo" && <DemoBadge className="w-fit" />}
                     </>
                   )}
                 </DialogContent>
@@ -277,14 +451,14 @@ export function KeywordDashboard() {
   );
 }
 
-function TrendCard({ trend }: { trend: SiteTrendPoint[] }) {
+function TrendCard({ trend, isDemo }: { trend: SiteTrendPoint[]; isDemo: boolean }) {
   const [metric, setMetric] = useState<Metric>("clicks");
   const m = METRICS[metric];
   const config = { [metric]: { label: m.label, color: m.color } } satisfies ChartConfig;
   return (
     <SectionCard
-      title="روند جستجو (۱۲ هفته)"
-      description={metric === "position" ? "عدد کمتر یعنی رتبه بهتر" : "داده هفتگی"}
+      title="روند جستجو"
+      description={metric === "position" ? "عدد کمتر یعنی رتبه بهتر" : "داده Search Console"}
       actions={
         <>
           <ToggleGroup
@@ -301,7 +475,7 @@ function TrendCard({ trend }: { trend: SiteTrendPoint[] }) {
               </ToggleGroupItem>
             ))}
           </ToggleGroup>
-          <DemoBadge />
+          {isDemo && <DemoBadge />}
         </>
       }
     >

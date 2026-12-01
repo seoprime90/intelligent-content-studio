@@ -1,24 +1,39 @@
 import { StatusBadge } from "@/components/common/StatusBadge";
-import type { IntegrationIndicator, Site, SiteIntegration } from "@/types/domain";
+import type { DataSourceMode, IntegrationIndicator, Site, SiteIntegration } from "@/types/domain";
 import type { StatusTone } from "@/config/lifecycle";
 
-export const INTEGRATION_LABELS: Record<SiteIntegration, string> = {
+const INTEGRATION_LABELS: Record<SiteIntegration, string> = {
   wordpress: "WordPress",
   rankmath: "Rank Math",
   gsc: "Search Console",
 };
 
-export const INDICATOR_META: Record<IntegrationIndicator, { label: string; tone: StatusTone }> = {
+const DEMO_INDICATOR_META: Record<IntegrationIndicator, { label: string; tone: StatusTone }> = {
   demo_connected: { label: "متصل (نمایشی)", tone: "success" },
   not_connected: { label: "متصل نیست", tone: "neutral" },
   error: { label: "خطا (نمایشی)", tone: "danger" },
 };
 
-export function ConnectionIndicators({ site, compact }: { site: Site; compact?: boolean }) {
+const LIVE_INDICATOR_META: Record<IntegrationIndicator, { label: string; tone: StatusTone }> = {
+  demo_connected: { label: "متصل", tone: "success" },
+  not_connected: { label: "متصل نیست", tone: "neutral" },
+  error: { label: "خطای اتصال", tone: "danger" },
+};
+
+export function ConnectionIndicators({
+  site,
+  compact,
+  mode = "demo",
+}: {
+  site: Site;
+  compact?: boolean;
+  mode?: DataSourceMode;
+}) {
+  const meta = mode === "live" ? LIVE_INDICATOR_META : DEMO_INDICATOR_META;
   return (
     <ul className={compact ? "flex flex-wrap gap-1.5" : "grid gap-2 sm:grid-cols-3"}>
       {(Object.keys(INTEGRATION_LABELS) as SiteIntegration[]).map((k) => {
-        const m = INDICATOR_META[site.connections[k]];
+        const m = meta[site.connections[k]];
         return (
           <li
             key={k}

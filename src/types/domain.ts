@@ -189,7 +189,105 @@ export interface ClusterHistoryEntry {
   version: number;
   siteId: SiteId;
   tenantId: TenantId;
-  action: "create" | "edit" | "move" | "merge" | "split" | "status";
+  action: "create" | "edit" | "move" | "merge" | "split" | "status" | "auto_cluster";
   summary: string;
   at: string;
+}
+
+/* ---------- Live FastAPI SEO Intelligence Contracts (ICPE-FOUNDATION-001) ---------- */
+export type DataSourceMode = "live" | "demo";
+export type KeywordRole = "primary" | "secondary";
+export type MappingReviewStatus = "suggested" | "approved" | "rejected";
+
+export interface PageKeywordMapping {
+  id: string;
+  siteId: SiteId;
+  tenantId: TenantId;
+  pageId: string;
+  pageTitle: string;
+  pageUrl: string;
+  keywordId: string;
+  keyword: string;
+  role: KeywordRole;
+  source: string;
+  confidence: number;
+  reviewStatus: MappingReviewStatus;
+  reviewedBy: string | null;
+  reviewedAt: string | null;
+}
+
+export interface SyncHistoryEntry {
+  id: string;
+  provider: string;
+  action: string;
+  status: string;
+  recordsRead: number;
+  recordsWritten: number;
+  details: Record<string, unknown>;
+  recordedAt: string;
+}
+
+export interface SyncJobRecord {
+  id: string;
+  siteId: SiteId;
+  tenantId: TenantId;
+  jobType: string;
+  status: string;
+  periodStart: string | null;
+  periodEnd: string | null;
+  triggeredBy: string;
+  itemsDiscovered: number;
+  itemsUpserted: number;
+  errorMessage: string | null;
+  startedAt: string | null;
+  finishedAt: string | null;
+  createdAt: string;
+  history: SyncHistoryEntry[];
+}
+
+export interface AnalysisResultRecord {
+  id: string;
+  siteId: SiteId;
+  tenantId: TenantId;
+  analysisType: "cannibalization" | "content_gap" | "weak_page" | "opportunity" | string;
+  subjectType: string;
+  subjectId: string;
+  severity: "high" | "medium" | "low" | string;
+  score: number;
+  title: string;
+  summary: string;
+  evidence: Record<string, unknown>;
+  sourceBasis: string;
+  createdAt: string;
+}
+
+export interface RecommendationRecord {
+  id: string;
+  siteId: SiteId;
+  tenantId: TenantId;
+  recType: string;
+  targetKeywordId: string | null;
+  targetPageId: string | null;
+  title: string;
+  rationale: string;
+  suggestedAction: Record<string, unknown>;
+  origin: "rule_engine" | "ai_generated" | string;
+  confidence: number;
+  approvalStatus: "pending" | "approved" | "rejected" | "applied" | string;
+  approvedBy: string | null;
+  approvedAt: string | null;
+  decisionNote: string | null;
+  createdAt: string;
+}
+
+export interface DomainEventRecord {
+  id: string;
+  siteId: SiteId | null;
+  tenantId: TenantId;
+  eventType: string;
+  aggregateType: string;
+  aggregateId: string;
+  payload: Record<string, unknown>;
+  actor: string;
+  occurredAt: string;
 }

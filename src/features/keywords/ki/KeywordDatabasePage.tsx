@@ -74,7 +74,7 @@ export function KeywordDatabasePage() {
 }
 
 /** Joins keyword rows with final intent, cluster name and page title (same site only). */
-export function keywordRows(ws: SiteWorkspace): Row[] {
+function keywordRows(ws: SiteWorkspace): Row[] {
   return ws.keywords.map((k) => ({
     ...k,
     intent:

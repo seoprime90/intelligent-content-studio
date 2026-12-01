@@ -1,0 +1,178 @@
+"""API tests for AI Providers, Credential Redaction, Tenant Isolation, and Usage Endpoints."""
+
+from __future__ import annotations
+
+import httpx
+import pytest
+import respx
+from httpx import AsyncClient
+
+
+@pytest.mark.asyncio
+async def test_ai_providers_api_redacts_secrets_and_isolates_tenants(
+    api_client: AsyncClient,
+) -> None:
+    headers_a = {"X-Tenant-Id": "tenant-ai-a"}
+    headers_b = {"X-Tenant-Id": "tenant-ai-b"}
+
+    # Tenant A lists seeded defaults
+    caps = await api_client.get("/api/v1/ai/capabilities", headers=headers_a)
+    assert caps.status_code == 200
+    assert any(c["id"] == "decision_making" for c in caps.json())
+
+    # Tenant A creates custom Jev provider with secret API key
+    created = await api_client.post(
+        "/api/v1/ai/providers",
+        json={
+            "vendor": "jev",
+            "name": "Custom Jev A",
+            "base_url": "https://api.typesafe.ai/v1",
+            "api_key": "JEV-TOP-SECRET-999",
+            "is_enabled": True,
+        },
+        headers=headers_a,
+    )
+    assert created.status_code == 201
+    assert created.json()["has_credentials"] is True
+    assert "JEV-TOP-SECRET-999" not in created.text
+
+    prov_id = created.json()["id"]
+
+    # Tenant A tests connection using mocked Jev endpoint
+    with respx.mock() as mock:
+        mock.post("https://api.typesafe.ai/v1/systemone").mock(
+            return_value=httpx.Response(
+                200,
+                json={"model": "jev-latest", "nouls": {"alive": {"noul": 0.99}}},
+            )
+        )
+        test_res = await api_client.post(f"/api/v1/ai/providers/{prov_id}/test", headers=headers_a)
+        assert test_res.status_code == 200
+        assert test_res.json()["ok"] is True
+        assert test_res.json()["status"] == "healthy"
+
+    # Tenant B cannot see or mutate Tenant A's provider
+    list_b = await api_client.get("/api/v1/ai/providers", headers=headers_b)
+    assert all(p["id"] != prov_id for p in list_b.json())
+
+    cross_patch = await api_client.patch(
+        f"/api/v1/ai/providers/{prov_id}",
+        json={"is_enabled": False},
+        headers=headers_b,
+    )
+    assert cross_patch.status_code == 404
+
+    # Task profiles, usage, logs, and evaluations work cleanly
+    profiles = await api_client.get("/api/v1/ai/task-profiles", headers=headers_a)
+    assert profiles.status_code == 200
+    assert any(tp["task_key"] == "intent_classification" for tp in profiles.json())
+
+    eval_res = await api_client.post(
+        "/api/v1/ai/evaluations",
+        json={
+            "task_key": "intent_classification",
+            "dataset_name": "persian-seo-gold-50",
+            "provider_name": "Custom Jev A",
+            "model_key": "jev-latest",
+            "sample_count": 50,
+            "accuracy_score": 0.92,
+            "avg_confidence": 0.88,
+            "avg_latency_ms": 175.0,
+            "total_cost_usd": 0.004,
+        },
+        headers=headers_a,
+    )
+    assert eval_res.status_code == 201
+    assert eval_res.json()["accuracy_score"] == 0.92
+
+    usage = await api_client.get("/api/v1/ai/usage", headers=headers_a)
+    assert usage.status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_dynamic_ai_model_config_capability_validation_and_audit(
+    api_client: AsyncClient,
+) -> None:
+    headers = {"X-Tenant-Id": "tenant-dyn-cfg"}
+    provs_res = await api_client.get("/api/v1/ai/providers", headers=headers)
+    assert provs_res.status_code == 200
+    provs = {p["vendor"]: p for p in provs_res.json()}
+
+    nr = provs["9router"]
+    jev = provs["jev"]
+    nr_models = {m["model_key"]: m for m in nr["models"]}
+    assert "Claude-Gemini" in nr_models
+    assert "Claude-GPT" in nr_models
+    assert len(jev["models"]) >= 1
+    jev_model = jev["models"][0]
+
+    profiles_res = await api_client.get("/api/v1/ai/task-profiles", headers=headers)
+    assert profiles_res.status_code == 200
+    by_key = {tp["task_key"]: tp for tp in profiles_res.json()}
+    for required_task in (
+        "content_generation",
+        "structured_generation",
+        "keyword_research",
+        "intent_classification",
+        "keyword_mapping_eval",
+        "internal_link_scoring",
+        "content_quality_eval",
+    ):
+        assert required_task in by_key
+
+    # Structured generation defaults to 9Router primary + Claude-Gemini fallback
+    sg = by_key["structured_generation"]
+    assert sg["routing_rules"][0]["provider_id"] == nr["id"]
+    assert sg["fallback_rules"][0]["fallback_model_id"] == nr_models["Claude-Gemini"]["id"]
+
+    # Incompatible capability rejection: Jev does not support text_generation
+    bad = await api_client.patch(
+        f"/api/v1/ai/task-profiles/{by_key['content_generation']['id']}",
+        json={"primary_provider_id": jev["id"], "primary_model_id": jev_model["id"]},
+        headers=headers,
+    )
+    assert bad.status_code == 409
+
+    # Valid dynamic reassignment + fallback toggle persisted & audited
+    upd = await api_client.patch(
+        f"/api/v1/ai/task-profiles/{by_key['content_generation']['id']}",
+        json={
+            "primary_provider_id": nr["id"],
+            "primary_model_id": nr_models["Claude-GPT"]["id"],
+            "fallback_enabled": False,
+        },
+        headers=headers,
+    )
+    assert upd.status_code == 200
+    assert upd.json()["routing_rules"][0]["model_id"] == nr_models["Claude-GPT"]["id"]
+    assert upd.json()["fallback_rules"][0]["is_enabled"] is False
+
+    # Model-level health test without leaking secrets
+    await api_client.patch(
+        f"/api/v1/ai/providers/{nr['id']}",
+        json={"base_url": "https://router.example/v1", "api_key": "nr-secret", "is_enabled": True},
+        headers=headers,
+    )
+    with respx.mock() as mock:
+        mock.post("https://router.example/v1/chat/completions").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "model": "Claude-GPT",
+                    "choices": [{"message": {"role": "assistant", "content": "OK"}}],
+                    "usage": {"prompt_tokens": 5, "completion_tokens": 1},
+                },
+            )
+        )
+        mtest = await api_client.post(
+            f"/api/v1/ai/models/{nr_models['Claude-GPT']['id']}/test", headers=headers
+        )
+        assert mtest.status_code == 200
+        assert mtest.json()["ok"] is True
+
+    audits = await api_client.get("/api/v1/ai/audit-logs", headers=headers)
+    assert audits.status_code == 200
+    actions = [a["payload"].get("action") for a in audits.json()]
+    assert "task_profile_updated" in actions
+    assert "provider_updated" in actions
+    assert "nr-secret" not in audits.text

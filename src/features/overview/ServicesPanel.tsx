@@ -3,11 +3,10 @@ import { SectionCard } from "@/components/common/SectionCard";
 import { StatusBadge } from "@/components/common/StatusBadge";
 import type { ExternalService, ServiceStatus } from "@/types/domain";
 
-export const SERVICE_STATUS: Record<ServiceStatus, { label: string; tone: "danger" | "neutral" }> =
-  {
-    not_connected: { label: "متصل نیست", tone: "danger" },
-    planned: { label: "برنامه‌ریزی‌شده", tone: "neutral" },
-  };
+const SERVICE_STATUS: Record<ServiceStatus, { label: string; tone: "danger" | "neutral" }> = {
+  not_connected: { label: "متصل نیست", tone: "danger" },
+  planned: { label: "برنامه‌ریزی‌شده", tone: "neutral" },
+};
 
 export function ServicesPanel({
   services,

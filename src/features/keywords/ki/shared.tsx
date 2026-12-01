@@ -25,7 +25,7 @@ import {
 import type { StatusTone } from "@/config/lifecycle";
 import { faNumber } from "@/lib/format";
 import type { SearchIntent } from "@/types/domain";
-import { useSites } from "../SiteContext";
+import { SiteHydrationGate, useSites } from "../SiteContext";
 import { SiteSelector } from "../SiteSelector";
 import { useKiWorkspace } from "./KiDataContext";
 import type { SiteWorkspace } from "./kiReducers";
@@ -67,7 +67,7 @@ export function UnavailableValue({ reason }: { reason: string }) {
   );
 }
 
-/** Header + site picker + demo notice + empty states shared by every UI-02 page. */
+/** Header + site picker + live/demo notice + empty states shared by every KI page. */
 export function KiPage({
   title,
   description,
@@ -77,33 +77,81 @@ export function KiPage({
   description: string;
   children: (ws: SiteWorkspace) => ReactNode;
 }) {
-  const { activeSite } = useSites();
-  const { ws } = useKiWorkspace();
+  return (
+    <SiteHydrationGate>
+      <KiPageContent title={title} description={description}>
+        {children}
+      </KiPageContent>
+    </SiteHydrationGate>
+  );
+}
+
+function KiPageContent({
+  title,
+  description,
+  children,
+}: {
+  title: string;
+  description: string;
+  children: (ws: SiteWorkspace) => ReactNode;
+}) {
+  const { mode, activeSite } = useSites();
+  const { ws, isLoading } = useKiWorkspace();
   return (
     <>
-      <PageHeader title={title} description={description} meta={<DemoBadge />} />
-      <div className="mb-6 flex flex-col gap-3 rounded-xl border border-demo/30 bg-demo-soft p-4 sm:flex-row sm:items-center sm:justify-between">
-        <p className="text-sm leading-7 text-demo">
-          داده‌ها و تغییرات این صفحه نمایشی‌اند، فقط در همین نشست نگه داشته می‌شوند و از هیچ سیستم
-          واقعی بارگذاری نمی‌شوند.
-        </p>
-        <SiteSelector />
-      </div>
+      <PageHeader
+        title={title}
+        description={description}
+        meta={
+          mode === "live" ? (
+            <StatusBadge tone="success">متصل به FastAPI</StatusBadge>
+          ) : (
+            <DemoBadge />
+          )
+        }
+      />
+      {mode === "live" ? (
+        <div className="mb-6 flex flex-col gap-3 rounded-xl border border-success/30 bg-success-soft p-4 sm:flex-row sm:items-center sm:justify-between">
+          <p className="text-sm leading-7 text-foreground">
+            داده‌ها و تغییرات این صفحه به‌صورت زنده در بک‌اند FastAPI و پایگاه داده PostgreSQL ذخیره
+            می‌شوند.
+          </p>
+          <SiteSelector />
+        </div>
+      ) : (
+        <div className="mb-6 flex flex-col gap-3 rounded-xl border border-demo/30 bg-demo-soft p-4 sm:flex-row sm:items-center sm:justify-between">
+          <p className="text-sm leading-7 text-demo">
+            بک‌اند FastAPI در دسترس نیست؛ داده‌ها و تغییرات این صفحه نمایشی‌اند و فقط در همین نشست
+            نگه داشته می‌شوند.
+          </p>
+          <SiteSelector />
+        </div>
+      )}
       {!activeSite ? (
         <EmptyState
           icon={Globe}
           title="هیچ سایت فعالی وجود ندارد"
-          description="برای دیدن این بخش، یک سایت را در مدیریت سایت‌ها فعال کنید."
+          description="برای دیدن این بخش، یک سایت را در مدیریت سایت‌ها فعال یا اضافه کنید."
         >
           <Button asChild>
             <Link to="/keywords/sites">مدیریت سایت‌ها</Link>
           </Button>
         </EmptyState>
+      ) : isLoading ? (
+        <EmptyState
+          icon={Database}
+          title="در حال بارگذاری داده‌های سایت…"
+          description="در حال دریافت اطلاعات از بک‌اند FastAPI."
+        />
       ) : !ws ? (
         <EmptyState
           icon={Database}
           title="هنوز داده‌ای برای این سایت وجود ندارد"
-          description="برای این سایت داده نمایشی تعریف نشده است."
+          description={
+            mode === "live"
+              ? "برای دریافت صفحات و کلمات کلیدی، اتصال‌های سایت را تنظیم و همگام‌سازی را اجرا کنید."
+              : "برای این سایت داده نمایشی تعریف نشده است."
+          }
         />
       ) : (
         <div key={ws.siteId}>{children(ws)}</div>

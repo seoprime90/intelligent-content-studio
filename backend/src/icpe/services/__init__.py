@@ -1,0 +1,22 @@
+"""Service layer exports."""
+
+from icpe.services.analysis_service import AnalysisService, compute_opportunity_score
+from icpe.services.approval_service import ApprovalService
+from icpe.services.clustering_service import ClusteringService
+from icpe.services.decision_service import DecisionIntelligenceService, MappingDecisionOutcome
+from icpe.services.intent_service import IntentService, classify_text_intent
+from icpe.services.mapping_service import MappingService
+from icpe.services.sync_service import SyncService
+
+__all__ = [
+    "AnalysisService",
+    "ApprovalService",
+    "ClusteringService",
+    "DecisionIntelligenceService",
+    "IntentService",
+    "MappingDecisionOutcome",
+    "MappingService",
+    "SyncService",
+    "classify_text_intent",
+    "compute_opportunity_score",
+]
