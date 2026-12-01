@@ -18,33 +18,38 @@ jobs:
   frontend:
     name: Frontend Lint, Typecheck, Test & Build
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - name: Setup Node.js 20
+      - name: Setup Node.js 22
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
-          node-version: "20"
+          node-version: "22"
 
-      - name: Install frontend dependencies
-        run: npm install --legacy-peer-deps --no-package-lock
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+
+      - name: Install frontend dependencies from frozen lockfile
+        run: bun install --frozen-lockfile
 
       - name: Run ESLint
-        run: npm run lint
+        run: bun run lint
 
       - name: Run TypeScript type check
-        run: npx tsc --noEmit
+        run: bunx tsc --noEmit
 
       - name: Run Vitest unit tests
-        run: npm test
+        run: bun run test
 
       - name: Run production Vite + Nitro build
-        run: npm run build
+        run: bun run build
 
   backend:
     name: Backend Lint, Mypy, Migrations & Pytest
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     services:
       postgres:
         image: postgres:17-alpine
@@ -74,8 +79,7 @@ jobs:
       ICPE_AUTH_MODE: dev_header
       ICPE_JWT_SECRET: ci-test-only-ephemeral-jwt-secret-32chars
       ICPE_CREDENTIAL_ENCRYPTION_KEY: ""
-      DATABASE_URL: postgresql+asyncpg://icpe:icpe_ci_test_password@localhost:5432/icpe_test
-      DATABASE_URL_SYNC: postgresql+psycopg://icpe:icpe_ci_test_password@localhost:5432/icpe_test
+      ICPE_TEST_DATABASE_URL: postgresql+asyncpg://icpe:icpe_ci_test_password@localhost:5432/icpe_test
       REDIS_URL: redis://localhost:6379/0
     steps:
       - name: Checkout repository
@@ -90,6 +94,10 @@ jobs:
         working-directory: backend
         run: uv sync --frozen --dev
 
+      - name: Run Ruff format check
+        working-directory: backend
+        run: uv run ruff format --check src tests
+
       - name: Run Ruff lint check
         working-directory: backend
         run: uv run ruff check src tests
@@ -101,22 +109,30 @@ jobs:
       - name: Validate Alembic upgrade and downgrade cycle
         working-directory: backend
         env:
-          MIG_URL_SYNC: postgresql+psycopg://icpe:icpe_ci_test_password@localhost:5432/icpe_mig_ci
-          MIG_URL_ASYNC: postgresql+asyncpg://icpe:icpe_ci_test_password@localhost:5432/icpe_mig_ci
+          MIG_ADMIN_URL: postgresql://icpe:icpe_ci_test_password@localhost:5432/icpe_test
+          DATABASE_URL_SYNC: postgresql+psycopg://icpe:icpe_ci_test_password@localhost:5432/icpe_mig_ci
+          DATABASE_URL: postgresql+asyncpg://icpe:icpe_ci_test_password@localhost:5432/icpe_mig_ci
         run: |
           uv run python -c "
           import os, psycopg
-          with psycopg.connect(os.environ['DATABASE_URL_SYNC'].replace('+psycopg', ''), autocommit=True) as conn:
+          with psycopg.connect(os.environ['MIG_ADMIN_URL'], autocommit=True) as conn:
               conn.execute('DROP DATABASE IF EXISTS icpe_mig_ci')
               conn.execute('CREATE DATABASE icpe_mig_ci OWNER icpe')
           "
-          DATABASE_URL_SYNC="$MIG_URL_SYNC" DATABASE_URL="$MIG_URL_ASYNC" uv run alembic upgrade head
-          DATABASE_URL_SYNC="$MIG_URL_SYNC" DATABASE_URL="$MIG_URL_ASYNC" uv run alembic downgrade base
-          DATABASE_URL_SYNC="$MIG_URL_SYNC" DATABASE_URL="$MIG_URL_ASYNC" uv run alembic upgrade head
+          uv run alembic upgrade head
+          uv run alembic downgrade base
+          uv run alembic upgrade head
+
+      - name: Drop temporary Alembic validation database
+        if: always()
+        working-directory: backend
+        env:
+          MIG_ADMIN_URL: postgresql://icpe:icpe_ci_test_password@localhost:5432/icpe_test
+        run: |
           uv run python -c "
           import os, psycopg
-          with psycopg.connect(os.environ['DATABASE_URL_SYNC'].replace('+psycopg', ''), autocommit=True) as conn:
-              conn.execute('DROP DATABASE IF EXISTS icpe_mig_ci')
+          with psycopg.connect(os.environ['MIG_ADMIN_URL'], autocommit=True) as conn:
+              conn.execute('DROP DATABASE IF EXISTS icpe_mig_ci WITH (FORCE)')
           "
 
       - name: Run pytest suite against isolated PostgreSQL

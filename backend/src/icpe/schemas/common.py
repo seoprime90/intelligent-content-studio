@@ -22,6 +22,13 @@ class SearchVolumeRead(BaseModel):
     source: str
 
 
+class LivenessResponse(BaseModel):
+    status: str = "alive"
+    service: str = "icpe-api"
+    version: str = "0.1.0"
+    timestamp: datetime = Field(...)
+
+
 class HealthResponse(BaseModel):
     status: str
     service: str = "icpe-api"

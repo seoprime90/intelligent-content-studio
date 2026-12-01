@@ -9,30 +9,50 @@ import pytest
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
-os.environ.setdefault(
-    "DATABASE_URL", "postgresql+asyncpg://icpe:icpe_dev_password@localhost:5433/icpe_test"
-)
-os.environ.setdefault(
-    "DATABASE_URL_SYNC", "postgresql+psycopg://icpe:icpe_dev_password@localhost:5433/icpe_test"
-)
+from icpe.config import derive_sync_database_url, get_settings, validate_test_database_url
 
-from icpe.config import get_settings
-from icpe.db.base import Base
-from icpe.db.session import get_db
-from icpe.main import create_app
+# Enforce isolated test environment before importing app/DB helpers so local ../.env
+# files and developer shell credentials never bleed into pytest runs.
+os.environ["ICPE_ENV"] = "test"
+for _isolated_env_var in (
+    "DATABASE_URL",
+    "DATABASE_URL_SYNC",
+    "NINE_ROUTER_BASE_URL",
+    "NINE_ROUTER_API_KEY",
+    "JEV_API_KEY",
+    "OPENAI_API_KEY",
+    "ANTHROPIC_API_KEY",
+    "GOOGLE_AI_API_KEY",
+    "WP_TEST_SITE_URL",
+    "WP_TEST_USERNAME",
+    "WP_TEST_APP_PASSWORD",
+    "GSC_SERVICE_ACCOUNT_JSON_PATH",
+):
+    os.environ.pop(_isolated_env_var, None)
+
+if os.environ.get("ICPE_TEST_DATABASE_URL"):
+    _initial_test_url = validate_test_database_url(os.environ.get("ICPE_TEST_DATABASE_URL"))
+    os.environ["DATABASE_URL"] = _initial_test_url
+    os.environ["DATABASE_URL_SYNC"] = derive_sync_database_url(_initial_test_url)
+
+from icpe.db.base import Base  # noqa: E402
+from icpe.db.session import get_db  # noqa: E402
+from icpe.main import create_app  # noqa: E402
 
 
 @pytest.fixture(scope="session")
 def test_db_url() -> str:
-    return os.environ.get(
-        "DATABASE_URL",
-        "postgresql+asyncpg://icpe:icpe_dev_password@localhost:5433/icpe_test",
-    )
+    validated_url = validate_test_database_url(os.environ.get("ICPE_TEST_DATABASE_URL"))
+    os.environ["DATABASE_URL"] = validated_url
+    os.environ["DATABASE_URL_SYNC"] = derive_sync_database_url(validated_url)
+    get_settings.cache_clear()
+    return validated_url
 
 
 @pytest.fixture
 async def db_session(test_db_url: str) -> AsyncIterator[AsyncSession]:
-    engine = create_async_engine(test_db_url, future=True)
+    safe_url = validate_test_database_url(test_db_url)
+    engine = create_async_engine(safe_url, future=True)
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.drop_all)
         await conn.run_sync(Base.metadata.create_all)

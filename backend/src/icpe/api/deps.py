@@ -37,9 +37,11 @@ from icpe.services import (
 
 
 def get_vault(settings: Annotated[Settings, Depends(get_settings)]) -> CredentialVault:
+    allow_ephemeral = settings.icpe_env != "production"
     return CredentialVault(
         key=settings.icpe_credential_encryption_key,
-        fallback_seed=settings.icpe_jwt_secret,
+        fallback_seed=settings.icpe_jwt_secret if allow_ephemeral else "",
+        allow_ephemeral=allow_ephemeral,
     )
 
 
