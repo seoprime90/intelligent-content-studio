@@ -1,7 +1,7 @@
 # ADR-005: Internal Authentication & Authorization Architecture
 
-- **Status:** Proposed (Architecture Approved in Principle; Open Product Decisions Listed in Section 16)
-- **Revision:** v2 (2026-12-01 — Post-Architecture & Security Review Hardening)
+- **Status:** Accepted (Product Owner Approved)
+- **Revision:** v3 (2026-12-01 — Product Owner Approval Recorded)
 - **Date:** 2026-12-01
 - **Deciders:** Product Owner, Engineering Manager / Chief Architect
 - **Scope:** V1 Internal Authentication (`AuthN`), Role-Based Access Control (`AuthZ`), TanStack Start Session Boundary, PostgreSQL RLS Enforcement, Key Management
@@ -11,6 +11,7 @@
 
 ## Revision History
 
+- **v3 (2026-12-01):** Recorded formal Product Owner approval of all 11 V1 authentication, session, RBAC, recovery, onboarding, cache, and proxy topology decisions (`Section 1` and `Section 16.2`). Finalized `EdDSA`/`Ed25519` signing (`Section 6` & `Section 13`), `15m`/`7d`/`30d` token & session lifetimes (`Section 6` & `Section 7`), bounded `30s` standard-read cache vs authoritative DB verification on sensitive actions (`Section 6.2`), operator CLI-only V1 password recovery & disabled public signup (`Section 5.2` & `Section 8`), approved 4-role RBAC matrix (`Section 9`), single HTTPS origin topology (`Section 12`), and cleared unresolved PO blockers in the implementation backlog (`Section 16.1`).
 - **v2 (2026-12-01):** Incorporated independent architecture and security review findings:
   1. Explicitly separated TanStack Start browser SPA requests, SSR loaders, `createServerFn`, and reverse-proxy/BFF boundaries, defining a client-hydrated session model that never expects browser-memory tokens during SSR.
   2. Defined mandatory `get_tenant_db` (`SET LOCAL app.current_tenant_id`) vs pre-tenant `get_auth_db` isolation, 4 separated PostgreSQL DB privilege roles, fail-closed semantics, and real `NOBYPASSRLS` runtime integration tests.
@@ -31,10 +32,10 @@ To prevent treating recommendations or assumptions as settled policy, ADR-005 cl
 
 | Classification | Items Covered in This ADR |
 | --- | --- |
-| **Approved Decisions (Fixed)** | Internal FastAPI authentication in V1; no Keycloak/external OIDC server in V1; retain TanStack Start frontend (no Next.js); zero `localStorage`/`sessionStorage` refresh tokens; never trust client-supplied `tenant_id` in production; fail-closed production config. |
-| **Architectural Recommendations (Proposed Blueprint)** | Client-hydrated in-memory access JWT + `HttpOnly` refresh cookie (`Path=/api/v1/auth`); `Origin` + `X-CSRF-Token`; Argon2id with bounded semaphore; `navigator.locks` + `5s` rotated-grace `409`; `icpe_app_runtime` + `icpe_auth_lookup` DB role separation; `PasswordResetNotifier` feature flag. |
-| **Deployment Assumptions (Must Hold in Production)** | Single HTTPS origin routing `/` to TanStack Start Nitro and `/api/*` to FastAPI (`SameSite=Lax` cookie compatibility); trusted reverse proxy CIDR pinned in Uvicorn `--forwarded-allow-ips`; target container Argon2id memory/CPU benchmarked prior to sizing. |
-| **Unresolved Product Owner Decisions** | JWT signing algorithm (`EdDSA` vs `HS256`); exact token lifetimes; V1 CLI-only reset vs SMTP priority; invite-only onboarding confirmation; final RBAC permission matrix sign-off (`Section 10` & `Section 16.2`). |
+| **Approved Product Decisions (Fixed)** | Internal FastAPI authentication in V1 (no Keycloak/external OIDC server); retain TanStack Start frontend (no Next.js); `EdDSA` (`Ed25519`) JWT signing; `15m` access token lifetime; `7d` refresh token lifetime; `30d` max absolute session lifetime; `<= 30s` standard auth cache staleness with authoritative DB checks (no stale cache) on sensitive/privilege-changing actions; operator CLI-only V1 password recovery; admin-provisioned or invitation-based onboarding with public registration disabled; single HTTPS origin production topology routing frontend and `/api/*` to FastAPI; 4 approved RBAC roles (`Owner`, `Admin`, `Editor`, `Viewer`); zero `localStorage`/`sessionStorage` refresh tokens; never trust client-supplied `tenant_id` in production; fail-closed production config. |
+| **Engineering Architecture Specifications** | Client-hydrated in-memory access JWT + `HttpOnly` refresh cookie (`Path=/api/v1/auth`); `Origin` + `X-CSRF-Token`; Argon2id (`19 MiB` / `time_cost=2` constrained-container baseline) with `asyncio.Semaphore` + pre-hash rate limits; `navigator.locks` + `BroadcastChannel` + `5s` rotated-grace `409`; `get_tenant_db` (`set_config`) vs `get_auth_db` (`icpe_auth_lookup`) + non-owner `icpe_app_runtime` `FOR ALL` RLS. |
+| **Deployment Verification Requirements** | Trusted reverse proxy CIDR pinned via Uvicorn `--forwarded-allow-ips`; target container Argon2id latency/RSS benchmark measured prior to launch; `icpe_app_runtime` `NOBYPASSRLS` runtime integration tests implemented in `AUTH-01`/`AUTH-05`. |
+| **Unresolved Product Owner Decisions** | **None.** All 11 open V1 product decisions were approved in v3 (`Section 16.2`). |
 
 ---
 
@@ -44,11 +45,11 @@ The table below separates what exists in the repository at `6d9c86d` (`origin/ma
 
 | Area | Current Implementation (`origin/main`) | Security / Completeness Gap Today | Proposed ADR-005 Target |
 | --- | --- | --- | --- |
-| **User & Membership Schema** | Only `tenants` exists ([`models.py`](../../backend/src/icpe/db/models.py#L32-L40)). | No user identities, password hashes, tenant memberships, or sessions. | `users`, `tenant_memberships`, `refresh_tokens`, `password_reset_tokens`, `auth_security_events`, `external_identities`. |
-| **JWT & Auth Dependency** | [`get_tenant_context`](../../backend/src/icpe/security/auth.py#L23-L82) decodes HS256 JWT or accepts `X-Tenant-Id` in `dev_header`. | Missing `iss`, `aud`, `nbf`, `tv`, `jti`, required `exp` validation, pinned alg allowlist, active user check, and active DB membership verification. | Full claim validation + `token_version` + authoritative `User`/`Tenant`/`TenantMembership` check; `dev_header` blocked in `production`. |
+| **User & Membership Schema** | Only `tenants` exists ([`models.py`](../../backend/src/icpe/db/models.py#L32-L40)). | No user identities, password hashes, tenant memberships, or sessions. | `users`, `tenant_memberships`, `refresh_tokens`, `tenant_invitations`, `auth_security_events`, `external_identities`. |
+| **JWT & Auth Dependency** | [`get_tenant_context`](../../backend/src/icpe/security/auth.py#L23-L82) decodes HS256 JWT or accepts `X-Tenant-Id` in `dev_header`. | Missing `iss`, `aud`, `nbf`, `tv`, `jti`, required `exp` validation, pinned alg allowlist, active user check, and active DB membership verification. | `EdDSA` (`Ed25519`) claim validation (`15m` TTL) + `token_version` + authoritative `User`/`Tenant`/`TenantMembership` check; `dev_header` blocked in `production`. |
 | **Password Security** | Not implemented (no Argon2 dependency in [`pyproject.toml`](../../backend/pyproject.toml)). | No native credential login or lockout protection. | OWASP `Argon2id` + `asyncio.Semaphore` concurrency cap + rate limiting + lockout backoff. |
 | **Session & Token Rotation** | No `/auth/*` endpoints; static tokens cannot be revoked. | Compromised or logged-out tokens stay valid until expiry; no refresh flow. | `15m` access JWT + opaque single-use rotating refresh cookie with family replay revocation + multi-tab lock. |
-| **RBAC Enforcement** | `TenantContext.role` exists ([`auth.py`](../../backend/src/icpe/security/auth.py#L20)) but **zero routes check `ctx.role`**. | Any tenant token has unrestricted write/credential-update permissions. | Server-side `require_roles(...)` dependency on every endpoint (matrix pending PO sign-off). |
+| **RBAC Enforcement** | `TenantContext.role` exists ([`auth.py`](../../backend/src/icpe/security/auth.py#L20)) but **zero routes check `ctx.role`**. | Any tenant token has unrestricted write/credential-update permissions. | Server-side `require_roles(...)` dependency across all endpoints using the approved 4-role RBAC matrix (`Owner`, `Admin`, `Editor`, `Viewer`). |
 | **Frontend Session & SSR** | [`router.tsx`](../../src/router.tsx) creates per-request `QueryClient`; no SSR loaders (`NO_SSR_LOADERS_YET`); [`SiteContext.tsx`](../../src/features/keywords/SiteContext.tsx#L44-L54) gates queries on `useHydrated()`; [`icpeClient.ts`](../../src/lib/api/icpeClient.ts#L44-L63) sends no `Authorization`. | All domain calls receive `401` when `ICPE_AUTH_MODE=bearer_jwt`; `401` is not separated from health fallback. | Client-hydrated auth flow (`AuthProvider` + in-memory access token + `HttpOnly` refresh cookie + CSRF + `401` sign-in boundary). |
 | **PostgreSQL RLS** | [`0003_rls_and_mcp_hardening.py`](../../backend/alembic/versions/0003_rls_and_mcp_hardening.py) enables `FOR SELECT` RLS on `app.current_tenant_id`; [`session.py`](../../backend/src/icpe/db/session.py#L51-L54) never sets `SET LOCAL`. | Table-owner connections bypass RLS; non-owner runtime connections would get `0` rows; writes lack `WITH CHECK`; `test_postgres_rls_and_mcp.py` uses an ad-hoc `icpe_test_ro` role on `sites` only. | Mandatory `get_tenant_db` (`set_config(..., true)`), separated DB roles (`icpe_migrator`, `icpe_app_runtime`, `icpe_auth_lookup`, `icpe_mcp_readonly`), `FOR ALL` RLS in migration `0004`. |
 
@@ -118,7 +119,8 @@ erDiagram
     users ||--o{ tenant_memberships : "belongs to"
     users ||--o{ refresh_tokens : "owns sessions"
     tenants ||--o{ refresh_tokens : "scopes session"
-    users ||--o{ password_reset_tokens : "recovery tokens"
+    users ||--o{ tenant_invitations : "invited accounts"
+    tenants ||--o{ tenant_invitations : "tenant invites"
     users ||--o{ external_identities : "future IdP links"
     refresh_tokens ||--o| refresh_tokens : "parent_token_id"
 
@@ -166,12 +168,16 @@ erDiagram
         string ip_prefix
         string user_agent_hash
     }
-    password_reset_tokens {
+    tenant_invitations {
         string id PK
-        string user_id FK
-        string token_hash UK
+        string tenant_id FK
+        string user_id FK "nullable until redeemed by new user"
+        string email
+        string role
+        string token_hash UK "nullable when inviting existing user"
+        string invited_by
         datetime expires_at
-        datetime used_at
+        datetime accepted_at
     }
     auth_security_events {
         string id PK
@@ -195,6 +201,7 @@ erDiagram
 - **`users.email`:** Trimmed + lowercased (`CREATE UNIQUE INDEX uq_users_email_lower ON users (lower(email))`). `password_hash` (`Text`, nullable strictly for future external-IdP-only links) is never serialized in Pydantic read schemas.
 - **`tenant_memberships`:** `UniqueConstraint("user_id", "tenant_id")`; `role IN ('owner', 'admin', 'editor', 'viewer')`; `status IN ('active', 'invited', 'suspended')`. Only `active` memberships can resolve `TenantContext`.
 - **`refresh_tokens`:** Stores only `token_hash` (`SHA-256` hex digest of the opaque secret), `family_id`, `family_created_at` (for hard absolute session cap), `parent_token_id`, `replaced_by_token_id`, `revoked_at`, `revoke_reason` (`rotated | logout | logout_all | password_reset | reuse_detected | membership_revoked`), and `grace_used_at` (prevents repeating a concurrency grace response).
+- **`tenant_invitations`:** Supports both existing-user and new-user administrator/owner invitations. `user_id` is **nullable** (`NULL` when creating an invite for a brand-new user before redemption; populated atomically at `POST /api/v1/auth/invitations/accept`, or populated immediately when inviting an existing `users.email`). `token_hash` stores a unique `SHA-256` hex digest (`24h` TTL, `NULL` only for existing-user in-app invites accepted via `POST /api/v1/tenants/invitations/{invitation_id}/accept`), with partial unique index enforcing at most one open invitation per `(tenant_id, lower(email)) WHERE accepted_at IS NULL`. Public self-registration does not exist. *(Note: `password_reset_tokens` is omitted in V1 because V1 password recovery is operator CLI only.)*
 - **`auth_security_events`:** Records pre-tenant or cross-tenant security telemetry (failed logins, account lockouts, operator password resets, refresh reuse detection) with hashed email (`email_hash`) and truncated IP prefix, without fabricating a `tenant_id` when authentication failed before tenant resolution.
 
 ---
@@ -211,36 +218,35 @@ erDiagram
   2. **Input Length Limit:** Validate `12 <= len(password) <= 128` **before** invoking Argon2id to block multi-kilobyte hashing DoS.
   3. **Fast Pre-Hash Rate Limiting & Progressive Lockout:** Enforce per-IP + per-normalized-email rate limits (`429 Too Many Requests`) **before** invoking Argon2id, plus progressive DB account lockout (`failed_login_attempts` / `locked_until`, e.g., `5` failures -> `5m`, `10` -> `30m`). When email is unknown, perform one dummy Argon2id verify (still respecting rate limit & semaphore) to reduce timing user-enumeration while bounded by rate limits.
 
-### 5.2 Password Recovery Policy (Public Self-Service Disabled in V1)
-- **No Unbacked Public Reset Flow:** Because ICPE V1 does not yet configure an SMTP or transactional email delivery provider, **public self-service password recovery endpoints (`/api/v1/auth/password/forgot` and `/api/v1/auth/password/reset`) MUST remain disabled by default** (`ICPE_PASSWORD_RECOVERY_ENABLED=false` returning `501 Not Implemented`, with no "Forgot password?" self-reset trigger in UI) until a real `PasswordResetNotifier` transport is wired, configured, and tested.
+### 5.2 Password Recovery Policy *(Approved: Operator CLI Only in V1)*
+- **No Public Self-Service Recovery in V1:** Per Product Owner approval, **V1 password recovery is strictly operator CLI only**. Public self-service reset endpoints (`/api/v1/auth/password/forgot` and `/api/v1/auth/password/reset`) are **not implemented in V1** and no public reset trigger exists in the UI. Introducing email-based self-service recovery in a post-V1 phase will require a separate Product Owner decision and ADR amendment.
 - **Operator CLI Password Reset Procedure (`icpe auth reset-password`):**
   1. Authorized infrastructure operator runs `uv run python -m icpe.cli auth reset-password --email <user_email> --operator <admin_id> --reason <ticket_ref>`.
   2. Prompts for password interactively via `getpass` (or `--password-file` / masked stdin — **never** `--password` CLI argument so secrets do not leak into shell history or `ps`).
   3. Enforces password policy (`>= 12` chars), hashes via Argon2id, updates `users.password_hash` and `password_changed_at`, optionally sets `must_change_password=True`, **increments `users.token_version`**, and **revokes all active `refresh_tokens`** for that user in one transaction.
   4. Writes a redacted audit record (`event_type="auth.password.operator_reset"`, storing `operator`, `target_user_id`, `reason`, `timestamp` — never passwords or hashes) to `auth_security_events`.
-- **Authenticated Self-Service Password Change (`POST /api/v1/auth/password/change`):** Enabled for logged-in users; verifies `current_password`, enforces `new_password != current_password`, updates hash, bumps `token_version`, revokes all refresh tokens for `user_id`, and rotates current session if requested or requires fresh login.
-- **Future Email-Backed Reset (`PasswordResetNotifier`):** Once an email provider is added and enabled, `/forgot` stores only `sha256(secrets.token_urlsafe(32))` with `15m` TTL in `password_reset_tokens`, returns uniform `202 Accepted` (anti-enumeration), never echoes tokens in HTTP/logs, and sends via `PasswordResetNotifier`.
+- **Authenticated Self-Service Password Change (`POST /api/v1/auth/password/change`):** Enabled for logged-in users (and required after admin-provisioned first login when `must_change_password=True`); verifies `current_password`, enforces `new_password != current_password`, updates `password_hash` and `password_changed_at`, clears `must_change_password`, **increments `users.token_version`**, and **revokes all active `refresh_tokens`** for `user_id`. Returns `204 No Content` and clears `icpe_refresh`/`icpe_csrf` cookies so both the current session and all other sessions are immediately invalidated and the frontend navigates to `/login` for fresh authentication.
 
 ---
 
 ## 6. JWT Access-Token Lifecycle, Validation & Revocation Staleness
 
 ### 6.1 Access Token Claims & Validation Rules
-Required claims: `iss`, `aud`, `sub` (`user.id`), `tenant_id`, `role`, `tv` (`users.token_version`), `jti`, `iat`, `nbf`, `exp` (`15m` proposed TTL), `idp` (`"internal"`).
+Required claims: `iss`, `aud`, `sub` (`user.id`), `tenant_id`, `role`, `tv` (`users.token_version`), `jti`, `iat`, `nbf`, `exp` (`15 minutes`, approved TTL), `idp` (`"internal"`).
 
 Every `bearer_jwt` request MUST validate:
-1. Header has pinned `alg` matching `settings.icpe_jwt_algorithm` (`EdDSA` or `HS256` — **never** `"none"`, never mixing asymmetric/symmetric keys) and resolves signing/verification key via `kid`.
+1. Header has pinned `alg` matching `EdDSA` (`Ed25519`, approved V1 signing algorithm — **never** `"none"`, never mixing asymmetric/symmetric keys; `settings.icpe_jwt_algorithm="EdDSA"` in production) and resolves verification public key via `kid`.
 2. Signature, `exp`, `nbf`, `iat`, `iss == settings.icpe_jwt_issuer`, `aud == settings.icpe_jwt_audience` (`leeway <= 15s`), and non-empty `sub`, `tenant_id`, `tv`, `jti`.
 3. Client-supplied `X-Tenant-Id` and body `tenant_id` are **completely ignored** in `bearer_jwt` mode.
 
 ### 6.2 Revocation & Cache Consistency Boundary
-ADR-005 explicitly rejects claiming "instant revocation" if an un-invalidated cache permits stale reads. The exact consistency contract is:
+ADR-005 explicitly rejects claiming "instant revocation" across cached reads. Per approved policy, authorization lookup enforces a strict split between sensitive operations and standard reads:
 
 1. **Authoritative Lookup vs. Bounded Cache Staleness:**
    - Every authenticated request resolves `(user.status, user.token_version, tenant.status, membership.status, membership.role)`.
-   - **High-Privilege / Security Endpoints (`owner`/`admin` mutations, `/sites/*/integrations/*`, `/ai/providers*`, `/tenants/members*`, `/auth/password/change`, `/auth/logout-all`, `/auth/switch-tenant`):** MUST **bypass Redis cache and query PostgreSQL authoritatively** inside the request (`0s` staleness on revocation, suspension, password reset, or role downgrade).
-   - **Standard Read/Editor Endpoints:** May optionally read from a Redis authorization cache (`authz:<user_id>:<tenant_id>`) with a strict hard TTL cap of **`<= 30 seconds`** (or `0s` / no cache initially in low-QPS V1 if PostgreSQL pool headroom allows).
-   - **Explicit Staleness Disclosure:** When Redis caching (`<= 30s` TTL) is enabled on standard endpoints, a role downgrade or account disable can remain accepted on cached standard read/editor requests for **at most `30 seconds`** if explicit Redis cache invalidation fails or races. When zero-staleness revocation is required across all endpoints, disable the positive auth cache (`ICPE_AUTH_CACHE_TTL_SECONDS=0`) and verify `(user_id, tenant_id, tv)` directly against indexed PostgreSQL PK/unique constraints.
+   - **Sensitive Operations & Privilege-Changing Actions (`owner`/`admin` mutations, `/sites/*/integrations/*`, `/ai/providers*`, `/ai/task-profiles*`, `/ai/routing-rules*`, `/ai/fallback-rules*`, `/tenants/members*`, `/auth/password/change`, `/auth/logout-all`, `/auth/switch-tenant`):** MUST **bypass Redis cache and query PostgreSQL authoritatively** inside the request (`0s` staleness on revocation, suspension, password reset, or role downgrade).
+   - **Standard Read/Editor Endpoints:** May read from Redis authorization cache (`authz:<user_id>:<tenant_id>`) with an approved hard TTL ceiling of **maximum `30 seconds` (`<= 30s`)**.
+   - **Explicit Staleness Disclosure:** On standard read/editor endpoints using the `30s` cache, a role downgrade or account disable can remain effective for **at most `30 seconds`** if explicit Redis cache invalidation fails or races, whereas all sensitive and privilege-changing actions always see immediate database state (`0s`).
 2. **Cache Invalidation & Redis Failure Behavior:**
    - Any revocation action (logout-all, password change/reset, user suspend/disable, membership role change/removal, refresh reuse detection) **writes first to PostgreSQL** (`token_version += 1` / `membership.status` / `revoked_at`), commits, and then attempts `DEL authz:<user_id>:*` in Redis.
    - **If Redis is unreachable or `DEL` fails:**
@@ -251,6 +257,8 @@ ADR-005 explicitly rejects claiming "instant revocation" if an un-invalidated ca
 ---
 
 ## 7. Refresh-Token Rotation & Multi-Tab Concurrency
+
+*Approved Lifetimes:* Each refresh token carries a **`7-day` (`604,800s`) sliding expiration**, bounded by an **approved `30-day` maximum absolute session lifetime** measured from `family_created_at` (forcing fresh authentication after `30 days`).
 
 ### 7.1 Frontend Coordination (Zero `localStorage`)
 Simultaneous API `401`s or multiple open browser tabs loading concurrently must not trigger duplicate competing refresh calls:
@@ -295,46 +303,54 @@ sequenceDiagram
 
 ## 8. Authentication API Contracts (`/api/v1/auth` & `/api/v1/tenants`)
 
+*Onboarding & Recovery Policy (Approved):* **Public self-registration is disabled** (no `/api/v1/auth/register` endpoint) and **V1 password recovery is operator CLI only** (no `/api/v1/auth/password/forgot` or `/reset` endpoints). Users join tenants via:
+- **Administrator Provisioning (`POST /api/v1/tenants/members` or CLI):** `Owner`/`Admin` provisions an account with `{ email, display_name, role, initial_password }` (delivered securely out-of-band; `initial_password` is never returned in API responses or logs), setting `must_change_password=True` and `TenantMembership(status="active")`. On first login, the user changes their password via `POST /api/v1/auth/password/change`.
+- **Invitation-Based Onboarding (`POST /api/v1/tenants/invitations`):**
+  - *Existing user* (matching `users.email`): creates `TenantMembership(status="invited")` + `tenant_invitations(user_id=user.id, token_hash=NULL)` accepted by the authenticated user via `POST /api/v1/tenants/invitations/{invitation_id}/accept`.
+  - *New user*: creates `tenant_invitations(user_id=NULL, token_hash=sha256(raw_token), expires_at=now+24h)` and returns `{ invitation, one_time_invite_token }` **once** in the TLS `201` response to the inviting `Owner`/`Admin` for secure out-of-band delivery (never logged or re-read). The user redeems it at `POST /api/v1/auth/invitations/accept`, atomically creating `users` + `TenantMembership(status="active")`, then authenticates via `/api/v1/auth/login`.
+
 | Method & Path | Auth & CSRF Controls | Request | Success Response & Cookies | Failure Responses |
 | --- | --- | --- | --- | --- |
-| `POST /api/v1/auth/login` | Anonymous; rate-limited + Origin check recommended | `{ email, password, tenant_id?: str }` | `200 OK`: `{ access_token, expires_in, csrf_token, user, active_tenant, memberships[] }` + `Set-Cookie: icpe_refresh` | `401` generic invalid creds, `403` disabled/locked/no membership, `429` rate limit |
+| `POST /api/v1/auth/login` | Anonymous; rate-limited + Origin check recommended | `{ email, password, tenant_id?: str }` | `200 OK`: `{ access_token, expires_in, csrf_token, user, active_tenant, memberships[] }` (`includes must_change_password`) + `Set-Cookie: icpe_refresh` | `401` generic invalid creds, `403` disabled/locked/no membership, `429` rate limit |
 | `POST /api/v1/auth/refresh` | `icpe_refresh` Cookie + `X-CSRF-Token` + `Origin`/`Referer` | Empty body | `200 OK`: `{ access_token, expires_in, csrf_token }` + rotated `icpe_refresh` cookie | `401` invalid/expired/replayed, `403` CSRF/Origin mismatch, `409` bounded concurrent race retry |
 | `POST /api/v1/auth/logout` | `icpe_refresh` Cookie + `X-CSRF-Token` + `Origin`/`Referer` | Empty body | `204 No Content` + expire cookies | `403` CSRF/Origin mismatch |
 | `POST /api/v1/auth/logout-all` | Bearer JWT (+ optional cookie clear) | Empty body | `204 No Content` (revokes all user refresh families & increments `token_version`) | `401` |
-| `GET /api/v1/auth/me` | Bearer JWT | — | `200 OK`: `{ user, active_tenant, memberships[] }` | `401` |
+| `GET /api/v1/auth/me` | Bearer JWT | — | `200 OK`: `{ user, active_tenant, memberships[] }` (`includes must_change_password`) | `401` |
 | `POST /api/v1/auth/switch-tenant` | Bearer JWT + `icpe_refresh` Cookie + `X-CSRF-Token` + DB check | `{ tenant_id }` | `200 OK`: new scoped `{ access_token, active_tenant, csrf_token }` + rotated `icpe_refresh` | `401`, `403` no active membership in `tenant_id` |
-| `POST /api/v1/auth/password/change` | Bearer JWT (authoritative DB check) | `{ current_password, new_password }` | `204 No Content` (bumps `token_version`, revokes all refresh families) | `401`, `422` weak password |
-| `POST /api/v1/auth/password/forgot` | Anonymous (Feature-flagged; **Disabled in V1** unless email transport set) | `{ email }` | `501 Not Implemented` when disabled (`202` anti-enumeration when enabled) | `429`, `501` |
-| `POST /api/v1/auth/password/reset` | Anonymous (Feature-flagged; **Disabled in V1**) | `{ token, new_password }` | `501 Not Implemented` when disabled (`204` when enabled) | `400`/`422`, `501` |
-| `GET/POST/PATCH/DELETE /api/v1/tenants/members` | Bearer JWT (`owner` / `admin`, DB check) | Invite/create, role update, revoke | `200`/`201`/`204` scoped to `ctx.tenant_id` | `401`, `403`, `409` last-owner protection |
+| `POST /api/v1/auth/password/change` | Bearer JWT (authoritative DB check) | `{ current_password, new_password }` | `204 No Content` + expire cookies (clears `must_change_password`, bumps `token_version`, revokes all refresh families -> client clears memory token and re-authenticates via `/login`) | `401`, `422` weak password |
+| `POST /api/v1/auth/invitations/accept` | Anonymous + single-use invite token (rate-limited) | `{ token, display_name, password }` | `201 Created`: creates `users` (links `tenant_invitations.user_id`), sets `TenantMembership(status="active")`, sets `accepted_at`; user signs in via `/auth/login` | `400`/`404` invalid/expired invite, `422` weak password, `429` rate limit |
+| `GET/POST/PATCH/DELETE /api/v1/tenants/members` | Bearer JWT (`Owner` / `Admin`, DB check) | `POST` provisions `{ email, display_name, role, initial_password }`; `PATCH` updates `role`/`status` | `200`/`201`/`204` (`MemberRead` scoped to `ctx.tenant_id`, never exposes `initial_password`) | `401`, `403` (`Admin` cannot target `owner`), `409` duplicate / last-owner protection |
+| `GET/POST/DELETE /api/v1/tenants/invitations` | Bearer JWT (`Owner` / `Admin`, DB check) | `POST` invites `{ email, role }` | `200`/`201`/`204` scoped to `ctx.tenant_id` (`201` includes `one_time_invite_token` only for new-user out-of-band delivery) | `401`, `403` (`Admin` cannot invite `owner`), `409` duplicate active member/invite |
+| `POST /api/v1/tenants/invitations/{invitation_id}/accept` | Bearer JWT (authoritative DB check) | Empty body | `200 OK`: promotes authenticated user's own `invited` membership (`user_id == ctx.user_id`) to `active` | `401`, `403`/`404` if invite belongs to another user or expired |
 
 ---
 
-## 9. Authorization & Server-Side RBAC Permission Matrix *(PROPOSED — PENDING PO APPROVAL)*
+## 9. Authorization & Server-Side RBAC Permission Matrix *(Approved)*
 
-> [!IMPORTANT]
-> **Approval Boundary:** The four-role model and endpoint permission assignments below are **proposed engineering recommendations**, NOT yet an approved product decision. Product Owner review and approval are required (`Section 16.2`) before implementing `AUTH-04`.
+> [!NOTE]
+> **Approved Decision (`Owner`, `Admin`, `Editor`, `Viewer`):** The four-role hierarchy (`owner`, `admin`, `editor`, `viewer` in DB/claims) and endpoint permission assignments below have been **explicitly approved by the Product Owner** for V1 implementation (`AUTH-04`).
 
-### Proposed Roles
-- **`owner`:** Full tenant administration, member & `owner`/`admin` role governance (cannot remove/demote last active `owner`), credentials, AI provider budgets, SEO operations.
-- **`admin`:** Manages sites, integration credentials, AI providers/models/routing rules, sync/analysis, SEO workflows, and `editor`/`viewer` memberships.
-- **`editor`:** Day-to-day SEO operations (`sync`, `inventory`, `keywords`, `mappings`, `intent`, `clusters`, `intelligence/analyze`, `recommendations/decide`, `ai/evaluations`).
-- **`viewer`:** Read-only access across SEO dashboards/data (`GET` only; denied credential/AI config reads and denied mutating/costly triggers).
+### Approved Roles
+- **`Owner` (`owner`):** Full tenant administration, member & `owner`/`admin` role governance (cannot remove/demote last active `owner`), credentials, AI provider budgets, SEO operations.
+- **`Admin` (`admin`):** Manages sites, integration credentials, AI providers/models/routing rules, sync/analysis, SEO workflows, and `editor`/`viewer` memberships.
+- **`Editor` (`editor`):** Day-to-day SEO operations (`sync`, `inventory`, `keywords`, `mappings`, `intent`, `clusters`, `intelligence/analyze`, `recommendations/decide`, `ai/evaluations`).
+- **`Viewer` (`viewer`):** Read-only access across SEO dashboards/data and read-only AI model catalog (`GET` only; denied credential/AI config reads and denied mutating/costly triggers).
 
-### Proposed Permission Matrix (`require_roles(...)`)
+### Approved Permission Matrix (`require_roles(...)`)
 
-| Endpoint Group | `owner` | `admin` | `editor` | `viewer` | Unauthenticated |
+| Endpoint Group | `Owner` (`owner`) | `Admin` (`admin`) | `Editor` (`editor`) | `Viewer` (`viewer`) | Unauthenticated |
 | --- | --- | --- | --- | --- | --- |
 | `/api/v1/health`, `/health/live`, `/health/ready` | Allow | Allow | Allow | Allow | Allow |
 | `/api/v1/auth/me`, `/logout-all`, `/switch-tenant`, `/password/change` | Allow | Allow | Allow | Allow | Deny (`401`) |
-| `GET/POST/PATCH/DELETE /api/v1/tenants/members` (non-owner edits) | Allow | Allow | Deny (`403`) | Deny (`403`) | Deny (`401`) |
-| Promote/Demote/Remove `owner` role | Allow | Deny (`403`) | Deny (`403`) | Deny (`403`) | Deny (`401`) |
+| `GET/POST/PATCH/DELETE /api/v1/tenants/members`, `GET/POST/DELETE /api/v1/tenants/invitations` (non-owner roles) | Allow | Allow | Deny (`403`) | Deny (`403`) | Deny (`401`) |
+| `POST /api/v1/tenants/invitations/{invitation_id}/accept` (authenticated invitee matching `ctx.user_id`) | Allow | Allow | Allow | Allow | Deny (`401`) |
+| Provision/Invite/Promote/Demote/Remove `owner` role | Allow | Deny (`403`) | Deny (`403`) | Deny (`403`) | Deny (`401`) |
 | `GET /api/v1/sites`, `/sites/{id}` | Allow | Allow | Allow | Allow | Deny (`401`) |
 | `POST/PATCH /sites*`, `PUT /sites/{id}/integrations/{wordpress\|rankmath\|gsc}` | Allow | Allow | Deny (`403`) | Deny (`403`) | Deny (`401`) |
-| `POST /sites/{id}/sync` / `POST .../intelligence/analyze` | Allow | Allow | Allow *(PO confirm)* | Deny (`403`) | Deny (`401`) |
+| `POST /sites/{id}/sync` / `POST .../intelligence/analyze` | Allow | Allow | Allow | Deny (`403`) | Deny (`401`) |
 | `GET` inventory, keywords, mappings, intent, clusters, intelligence, sync history | Allow | Allow | Allow | Allow | Deny (`401`) |
 | `POST/PATCH` keywords, mappings, intent overrides, clusters, recommendations | Allow | Allow | Allow | Deny (`403`) | Deny (`401`) |
-| `GET /api/v1/ai/capabilities`, `/ai/models` | Allow | Allow | Allow | Allow *(PO confirm)* | Deny (`401`) |
+| `GET /api/v1/ai/capabilities`, `/ai/models` | Allow | Allow | Allow | Allow | Deny (`401`) |
 | `GET/POST/PATCH /api/v1/ai/{providers\|task-profiles\|routing-rules\|fallback-rules\|logs\|audit-logs\|usage}` | Allow | Allow | Deny (`403`) | Deny (`403`) | Deny (`401`) |
 | `POST /api/v1/ai/evaluations` | Allow | Allow | Allow | Deny (`403`) | Deny (`401`) |
 
@@ -350,7 +366,7 @@ sequenceDiagram
 ## 11. Tenant Isolation & PostgreSQL RLS Enforcement
 
 ### 11.1 Session & Dependency Design (Closing the `0003` Gap)
-1. **Auth Lookup Session (`get_auth_db`):** Used exclusively by `/api/v1/auth/*`, `/api/v1/tenants/members*` lookup, and `get_tenant_context` **before** a verified `tenant_id` exists. Connects with **`icpe_auth_lookup`**, which holds strictly scoped grants on `users`, `tenants`, `tenant_memberships`, `refresh_tokens`, `password_reset_tokens`, and `auth_security_events` — **no grants on `sites`, `site_integrations`, `ai_providers`, `keywords`, `content_pages`, or other domain tables**.
+1. **Auth Lookup Session (`get_auth_db`):** Used exclusively by `/api/v1/auth/*`, `/api/v1/tenants/members*` lookup, and `get_tenant_context` **before** a verified `tenant_id` exists. Connects with **`icpe_auth_lookup`**, which holds strictly scoped grants on `users`, `tenants`, `tenant_memberships`, `refresh_tokens`, `tenant_invitations`, and `auth_security_events` — **no grants on `sites`, `site_integrations`, `ai_providers`, `keywords`, `content_pages`, or other domain tables**.
 2. **Tenant-Scoped Domain Session (`get_tenant_db`):** Mandatory dependency on **every** tenant-owned repository/router after `get_tenant_context` (or `require_roles`) completes. Connects with **`icpe_app_runtime`** and immediately sets transaction-local tenant scope:
    ```sql
    SELECT set_config('app.current_tenant_id', :tenant_id, true);
@@ -363,9 +379,9 @@ sequenceDiagram
 | DB Role | Attributes | Purpose | Table / Column Scope |
 | --- | --- | --- | --- |
 | **`icpe_migrator`** | Schema / table owner | Operationally scoped to `alembic upgrade/downgrade` DDL migrations | Table-owner privileges bypass PostgreSQL RLS (`ENABLE ROW LEVEL SECURITY`); therefore its credentials must **never** be used by FastAPI HTTP workers or routine data-access paths. |
-| **`icpe_app_runtime`** | Non-owner, `NOSUPERUSER NOBYPASSRLS` | FastAPI domain queries via `get_tenant_db` | `SELECT, INSERT, UPDATE, DELETE` on tenant domain tables (strictly gated by `FOR ALL` RLS on `app.current_tenant_id`); **no** DDL, **no** access to `password_hash` / `password_reset_tokens`. |
-| **`icpe_auth_lookup`** | Non-owner, `NOSUPERUSER NOBYPASSRLS` | AuthN, membership validation & CLI admin ops via `get_auth_db` | Scoped DML on `users`, `tenants`, `tenant_memberships`, `refresh_tokens`, `password_reset_tokens`, `auth_security_events` (and optional `tenant_memberships` RLS keyed on `app.current_user_id` during `/me`/`switch-tenant`); **zero access to `sites`, `site_integrations`, `ai_providers`, or SEO tables**. |
-| **`icpe_mcp_readonly`** | Non-owner, `NOSUPERUSER NOBYPASSRLS`, `default_transaction_read_only = on` | Local Antigravity PG MCP diagnostics | Read-only non-credential columns on SEO/AI tables; `encrypted_credentials`, `users`, `refresh_tokens`, `password_reset_tokens`, `auth_security_events` completely revoked. |
+| **`icpe_app_runtime`** | Non-owner, `NOSUPERUSER NOBYPASSRLS` | FastAPI domain queries via `get_tenant_db` | `SELECT, INSERT, UPDATE, DELETE` on tenant domain tables (strictly gated by `FOR ALL` RLS on `app.current_tenant_id`); **no** DDL, **no** access to `password_hash` / `tenant_invitations`. |
+| **`icpe_auth_lookup`** | Non-owner, `NOSUPERUSER NOBYPASSRLS` | AuthN, membership validation & CLI admin ops via `get_auth_db` | Scoped DML on `users`, `tenants`, `tenant_memberships`, `refresh_tokens`, `tenant_invitations`, `auth_security_events` (and optional `tenant_memberships` RLS keyed on `app.current_user_id` during `/me`/`switch-tenant`); **zero access to `sites`, `site_integrations`, `ai_providers`, or SEO tables**. |
+| **`icpe_mcp_readonly`** | Non-owner, `NOSUPERUSER NOBYPASSRLS`, `default_transaction_read_only = on` | Local Antigravity PG MCP diagnostics | Read-only non-credential columns on SEO/AI tables; `encrypted_credentials`, `users`, `refresh_tokens`, `tenant_invitations`, `auth_security_events` completely revoked. |
 
 ### 11.3 Required `NOBYPASSRLS` Runtime Integration Tests *(Pending Implementation in `AUTH-01`/`AUTH-05`)*
 Alembic migration `0004` upgrades all `0003` policies to **`FOR ALL`** (`USING` + `WITH CHECK`). Because `backend/tests/test_postgres_rls_and_mcp.py` currently covers only an ad-hoc `icpe_test_ro` role on `sites`, upgrading the test suite to execute against the **actual `icpe_app_runtime` role** is a mandatory gate in `AUTH-01`/`AUTH-05` (not yet implemented):
@@ -378,8 +394,8 @@ Alembic migration `0004` upgrades all `0003` policies to **`FOR ALL`** (`USING` 
 
 ## 12. Production Proxy Topology & Cookie Security
 
-### Explicit Deployment Assumptions (Production)
-1. **Same-Origin HTTPS Termination:** Production serves TanStack Start Nitro (`/`) and FastAPI (`/api/*`) behind a single HTTPS origin (e.g. `https://studio.example.com`, TLS 1.2+), with `VITE_ICPE_API_URL=/api/v1`. This avoids cross-site cookie restrictions and eliminates needing `SameSite=None`. *(If a split API subdomain is ever forced later, it requires revisiting `SameSite` + CORS + BFF routing in a dedicated ADR update.)*
+### Approved Production Topology & Infrastructure Security Requirements
+1. **Same-Origin HTTPS Termination (Approved Topology):** Production serves the TanStack Start frontend (`/`) and FastAPI API (`/api/*`) under a **single HTTPS origin** (e.g. `https://studio.example.com`, TLS 1.2+), with `VITE_ICPE_API_URL=/api/v1`. This avoids cross-site cookie restrictions and eliminates needing `SameSite=None`. *(If a split API subdomain is ever requested in a future phase, it requires a separate architectural amendment for CORS and cookie boundaries.)*
 2. **Trusted Proxy Headers:** FastAPI (`uvicorn`) accepts `ProxyHeadersMiddleware` / `--proxy-headers` **only** with `--forwarded-allow-ips` pinned strictly to the reverse proxy's private IP/CIDR (never `*`), preventing external spoofing of `X-Forwarded-For` (rate-limit bypass) or `X-Forwarded-Proto`.
 3. **CORS & Allowed Origins:** `ICPE_CORS_ORIGINS` lists exact HTTPS origin(s) only (`allow_credentials=True`, explicit `allow_headers=["Authorization", "Content-Type", "X-CSRF-Token", "X-Request-Id"]`).
 4. **Cookie Flags:** `icpe_refresh` sets `HttpOnly; Secure; SameSite=Lax; Path=/api/v1/auth` (`Secure` disabled only on explicit local `development`/`test` HTTP). `Path=/api/v1/auth` guarantees browsers never send the refresh cookie on SSR page loads or domain API requests.
@@ -388,8 +404,9 @@ Alembic migration `0004` upgrades all `0003` policies to **`FOR ALL`** (`USING` 
 
 ## 13. Credential & Signing-Key Management
 
-- **Strict Secret Isolation:** `ICPE_CREDENTIAL_ENCRYPTION_KEY` (Fernet) and JWT signing keys (`ICPE_JWT_SIGNING_KEY` / `ICPE_JWT_VERIFICATION_KEYS`) must be independent secrets. Production startup fails closed (`Settings.validate_production_security`) if weak, missing, default, or identical.
-- **Key Rotation (`kid`):** Access JWTs include `kid` header referencing `ICPE_JWT_ACTIVE_KID`. `ICPE_JWT_VERIFICATION_KEYS` supports multiple active/retiring public keys (or HMAC keys) concurrently so `15m` access tokens rotate cleanly with zero downtime.
+- **Approved V1 Signing Algorithm (`EdDSA` / `Ed25519`):** Access JWTs are signed asymmetrically using `EdDSA` (`Ed25519`) private keys and verified with corresponding public keys via `kid` header lookup.
+- **Strict Secret Isolation:** `ICPE_CREDENTIAL_ENCRYPTION_KEY` (Fernet) and JWT signing keys (`ICPE_JWT_SIGNING_KEY` / `ICPE_JWT_VERIFICATION_KEYS`) must be independent secrets. Production startup fails closed (`Settings.validate_production_security`) if weak, missing, default, or invalid.
+- **Key Rotation (`kid`):** Access JWTs include a `kid` header referencing `ICPE_JWT_ACTIVE_KID`. `ICPE_JWT_VERIFICATION_KEYS` supports multiple active/retiring `Ed25519` public keys concurrently so `15-minute` access tokens rotate cleanly with zero downtime.
 - **No Secret Leakage:** `hide_input_in_errors=True` and `repr=False` prevent secret values from appearing in Pydantic `ValidationError` outputs, HTTP error payloads, audit tables, or logs.
 
 ---
@@ -403,7 +420,7 @@ Alembic migration `0004` upgrades all `0003` policies to **`FOR ALL`** (`USING` 
 | Stale permission / disabled user after token issue | Authoritative PostgreSQL verification on sensitive routes; `<= 30s` max cache TTL on standard reads; instant Redis invalidation on write | Tests verifying disabled user, password reset, and role downgrade block admin mutations immediately (`0s`) and revoke refresh sessions |
 | Concurrent multi-tab refresh race vs replay attack | `navigator.locks` + `BroadcastChannel` + `SELECT ... FOR UPDATE` + single-use `5s` rotated grace (`409`) + full `family_id` revocation on reuse | Pytest simulating concurrent rotated refresh (`409`, child survives) vs delayed/duplicate replay (`401`, entire `family_id` revoked) |
 | Argon2id OOM / CPU DoS | Bounded `19 MiB` baseline (benchmarked before prod), `asyncio.Semaphore`, `128`-char cap, pre-hash rate limits | Pytest rejecting `> 128` char password fast (`422`), triggering `429` before hash, and verifying semaphore concurrency cap |
-| Public reset token abuse before email setup | `/password/forgot` & `/reset` disabled (`501`) in V1; audited CLI reset only | Pytest verifying `/forgot` returns `501` while disabled and `icpe auth reset-password` audits + revokes refresh tokens |
+| Public password reset / signup / invitation abuse | No public `/register`, `/password/forgot`, or `/password/reset` endpoints exist in V1; CLI reset (`icpe auth reset-password`) audited + revokes sessions; invitations enforce `Owner`/`Admin` RBAC (`Admin` blocked from inviting `owner`), tenant scoping, `24h` expiry, SHA-256 single-use `token_hash` (never logged/persisted in plaintext or `domain_events`), and rate-limited `/auth/invitations/accept` | Pytest verifying `/register` & `/password/forgot` return `404`, `Admin` cannot provision/invite `owner` (`403`), cross-tenant invite acceptance fails, expired/replayed invite tokens fail, plaintext invite tokens & initial passwords never appear in logs/`domain_events`, and CLI reset revokes sessions |
 | CSRF on `/auth/refresh` & `/auth/logout` | `SameSite=Lax` + `Origin`/`Referer` check + `X-CSRF-Token` | Pytest rejecting missing/mismatched `Origin` or `X-CSRF-Token` (`403`) |
 | XSS token theft from storage | Refresh token in `HttpOnly` cookie only; access token in volatile JS memory | Vitest & Playwright E2E asserting `localStorage` & `sessionStorage` remain empty of tokens |
 | RLS bypass or pooled connection bleed | `get_tenant_db` `set_config(..., true)` + `icpe_app_runtime` (`NOBYPASSRLS`) + `FOR ALL` RLS | Integration test against actual `icpe_app_runtime` role testing CRUD isolation and pool reuse |
@@ -419,25 +436,34 @@ ICPE decouples **authentication (`TokenVerifier` protocol)** from **authorizatio
 
 ---
 
-## 16. Implementation Backlog & Decisions Requiring Product Owner Approval
+## 16. Implementation Backlog & Product Owner Decision Record
 
-### 16.1 Implementation Roadmap (Blocked Until PR #4 & Open Decisions Approved)
+### 16.1 Implementation Roadmap *(Unblocked Pending PR #4 Merge Authorization)*
 
 | Task ID | Deliverable | Suggested Owner | Dependencies | Acceptance Criteria & Verification |
 | --- | --- | --- | --- | --- |
-| `AUTH-01` | Add auth models (`users`, `tenant_memberships`, `refresh_tokens`, `password_reset_tokens`, `auth_security_events`, `external_identities`) + Alembic migration `0004` (`FOR ALL` RLS + DB role separation grants/revokes) | Backend / DB Lead | PO open decisions | Migration `upgrade -> downgrade -> upgrade` passes; `icpe_app_runtime`, `icpe_auth_lookup`, and `icpe_mcp_readonly` privilege tests pass |
-| `AUTH-02` | Implement `Argon2id` + `asyncio.Semaphore` + rate limits, `/api/v1/auth/{login,refresh,logout,logout-all,me,switch-tenant,password/change}` + concurrent race (`409`) vs family reuse revocation, feature-flagged `/forgot`/`reset` (`501` in V1) | Backend Security Lead | `AUTH-01` | Unit/API tests pass for rotation, `5s` concurrency `409`, family replay revocation, `Origin`/`X-CSRF-Token`, rate limits, and Argon2id concurrency cap |
-| `AUTH-03` | Harden `get_tenant_context` (`iss`, `aud`, `exp`, `nbf`, `tv`, `kid`, pinned `alg`, authoritative membership lookup, Redis fallback-to-DB) + `icpe_jwt_*` fail-closed settings | Backend Security Lead | `AUTH-01` | Pytest covers invalid claims, `alg=none`, header spoof rejection, `token_version` invalidation, and Redis-down DB fallback |
-| `AUTH-04` | Enforce `require_roles(...)` RBAC dependencies across all `/api/v1/*` routes + `/api/v1/tenants/members` management APIs | Backend Lead | `AUTH-03`, **PO RBAC sign-off** | Exhaustive parameterized RBAC test matrix across `owner`/`admin`/`editor`/`viewer` passes |
+| `AUTH-01` | Add auth models (`users`, `tenant_memberships`, `refresh_tokens`, `tenant_invitations` with nullable `user_id`/`token_hash` and partial unique open-invite index, `auth_security_events`, `external_identities`) + Alembic migration `0004` (`FOR ALL` RLS + DB role separation grants/revokes) | Backend / DB Lead | PR #4 merge | Migration `upgrade -> downgrade -> upgrade` passes; `tenant_invitations` constraints handle existing-user & new-user (`user_id IS NULL`) invites; `icpe_app_runtime`, `icpe_auth_lookup`, and `icpe_mcp_readonly` privilege tests pass |
+| `AUTH-02` | Implement `Argon2id` + `asyncio.Semaphore` + rate limits, `/api/v1/auth/{login,refresh,logout,logout-all,me,switch-tenant,password/change,invitations/accept}` + deterministic `204` re-login on password change + concurrent race (`409`) vs family reuse revocation (no `/register` or `/password/forgot`) | Backend Security Lead | `AUTH-01` | Unit/API tests pass for `7d`/`30d` lifetimes, rotation, `5s` concurrency `409`, family replay revocation, password-change cookie/session revocation (`204`), new-user invite redemption, `Origin`/`X-CSRF-Token`, rate limits, and Argon2id concurrency cap |
+| `AUTH-03` | Harden `get_tenant_context` (`EdDSA`/`Ed25519`, `iss`, `aud`, `exp` `15m`, `nbf`, `tv`, `kid`, authoritative DB check on sensitive paths, `<= 30s` standard cache + Redis fallback-to-DB) + `icpe_jwt_*` fail-closed settings | Backend Security Lead | `AUTH-01` | Pytest covers invalid claims, `alg=none`/HS fallback rejection, header spoof rejection, `token_version` invalidation, `<= 30s` cache behavior, and Redis-down DB fallback |
+| `AUTH-04` | Enforce `require_roles(...)` approved RBAC matrix (`Owner`, `Admin`, `Editor`, `Viewer`) across all `/api/v1/*` routes + `/api/v1/tenants/members` (provisioning) and `/api/v1/tenants/invitations` (existing-user & new-user invites + `/accept`) | Backend Lead | `AUTH-03` | Exhaustive parameterized RBAC test matrix passes including `Admin` blocked from provisioning/inviting `owner`, cross-tenant isolation, single-use invite token redaction, and member/invite lifecycles |
 | `AUTH-05` | Replace `get_db` with `get_tenant_db` (`set_config('app.current_tenant_id', ..., true)`) vs `get_auth_db` (`icpe_auth_lookup`) + fix `app.tenant_id` in `production-readiness-checklist.md` | Backend / DevOps Lead | `AUTH-01`, `AUTH-03` | Full FastAPI integration tests run under non-owner `icpe_app_runtime` verifying CRUD RLS and zero pool bleed |
 | `AUTH-06` | Implement `icpe auth bootstrap-admin` and `icpe auth reset-password` CLIs with masked input and `auth_security_events` audit logs | Backend / DevOps Lead | `AUTH-01`, `AUTH-02` | CLI tests confirm atomic owner creation, password validation, refresh revocation, and zero secret output |
 | `AUTH-07` | Implement TanStack Start `AuthProvider`, `/login` UI, `navigator.locks` + `BroadcastChannel` refresh coordination, Bearer header + CSRF attachment in `icpeClient.ts`, explicit `401` sign-in gating in `SiteContext.tsx` | Frontend Lead | `AUTH-02`, `AUTH-04` | Vitest + Playwright E2E confirm login, multi-tab reload refresh, `401` gate, zero `localStorage` tokens, and RTL layout |
 | `AUTH-08` | Argon2id container hardware benchmark, proxy header validation test (`forwarded-allow-ips`), security regression suite, and CI gates | QA / Security Reviewer | `AUTH-01`..`AUTH-07` | Documented Argon2id benchmark on target container + full CI green |
 
-### 16.2 Decisions Still Requiring Product Owner Approval
+### 16.2 Product Owner Approved Decisions & Unresolved Decisions
 
-1. **RBAC Permission Matrix (Section 9):** Approve or adjust the proposed 4-role hierarchy (`owner`, `admin`, `editor`, `viewer`), specifically whether `editor` may trigger external sync/AI analysis jobs and whether `viewer` may list configured AI models.
-2. **JWT Signing Algorithm (`EdDSA` vs `HS256`):** Approve `EdDSA` (`Ed25519` asymmetric keys + `kid`, recommended for worker/JWKS readiness) or `HS256` symmetric secret for V1.
-3. **Token & Session Lifetimes:** Approve `15 minutes` access JWT, `7 days` sliding refresh TTL, `30 days` absolute session ceiling, and `0s` vs `<= 30s` standard-read auth cache staleness budget.
-4. **V1 Password Recovery Scope:** Confirm keeping `/api/v1/auth/password/forgot` and `/reset` disabled (`501`) with operator CLI reset only for V1, OR prioritize adding an SMTP/email integration in `AUTH-02`.
-5. **User Onboarding Policy & Production Proxy Topology:** Confirm invite-only onboarding (no public signup in V1) and single HTTPS origin (`/api/*` proxied to FastAPI behind trusted proxy IPs).
+**Product Owner Approved Decisions (2026-12-01 — Do Not Alter Without New PO Approval):**
+1. **JWT Signing:** `EdDSA` / `Ed25519` asymmetric signing with `kid` verification.
+2. **Access Token Lifetime:** `15 minutes`.
+3. **Refresh Token Lifetime:** `7 days` (sliding expiration).
+4. **Maximum Absolute Session Lifetime:** `30 days` (hard cap from `family_created_at`).
+5. **Standard Authorization Cache Staleness:** Maximum `30 seconds`.
+6. **Sensitive Operations & Privilege-Changing Actions:** Authoritative database verification without stale cache (`0s`).
+7. **V1 Password Recovery:** Operator CLI only (`icpe auth reset-password`; public `/forgot` & `/reset` disabled).
+8. **User Onboarding:** Administrator-provisioned (`POST /api/v1/tenants/members` / `bootstrap-admin`) or invitation-based (`POST /api/v1/tenants/invitations`).
+9. **Public Registration:** Disabled (no public signup endpoint).
+10. **Production Topology:** Single HTTPS origin routing frontend (`/`) and `/api/*` to FastAPI.
+11. **RBAC Roles & Matrix:** `Owner`, `Admin`, `Editor`, `Viewer` (`Section 9`).
+
+**Unresolved Decisions:** **None.** All V1 decisions from ADR-005 v2 have been approved by the Product Owner.
