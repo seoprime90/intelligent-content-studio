@@ -2,20 +2,85 @@
 
 from __future__ import annotations
 
+from collections.abc import AsyncIterator
+
 import jwt
 import pytest
-from httpx import AsyncClient
+from httpx import ASGITransport, AsyncClient
 
 from icpe.config import get_settings
+from icpe.db.session import get_db
+from icpe.main import create_app
+
+
+@pytest.mark.asyncio
+async def test_liveness_endpoint(api_client: AsyncClient) -> None:
+    resp = await api_client.get("/api/v1/health/live")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["status"] == "alive"
+    assert body["service"] == "icpe-api"
 
 
 @pytest.mark.asyncio
 async def test_health_endpoint(api_client: AsyncClient) -> None:
-    resp = await api_client.get("/api/v1/health")
-    assert resp.status_code == 200
-    body = resp.json()
-    assert body["database"] == "ok"
-    assert body["service"] == "icpe-api"
+    for path in ("/api/v1/health", "/api/v1/health/ready"):
+        resp = await api_client.get(path)
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["status"] == "ok"
+        assert body["database"] == "ok"
+        assert body["redis"] == "ok"
+        assert body["service"] == "icpe-api"
+
+
+@pytest.mark.asyncio
+async def test_readiness_returns_503_when_redis_unavailable(
+    api_client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("REDIS_URL", "redis://127.0.0.1:1/0")
+    get_settings.cache_clear()
+    try:
+        live = await api_client.get("/api/v1/health/live")
+        assert live.status_code == 200
+
+        for path in ("/api/v1/health", "/api/v1/health/ready"):
+            resp = await api_client.get(path)
+            assert resp.status_code == 503
+            body = resp.json()
+            assert body["status"] == "degraded"
+            assert body["database"] == "ok"
+            assert body["redis"] == "unavailable"
+    finally:
+        monkeypatch.delenv("REDIS_URL", raising=False)
+        get_settings.cache_clear()
+
+
+@pytest.mark.asyncio
+async def test_readiness_returns_503_when_database_unavailable() -> None:
+    class _BrokenSession:
+        async def execute(self, *_args: object, **_kwargs: object) -> None:
+            raise RuntimeError("database connection lost")
+
+    async def _broken_db() -> AsyncIterator[_BrokenSession]:
+        yield _BrokenSession()
+
+    get_settings.cache_clear()
+    app = create_app()
+    app.dependency_overrides[get_db] = _broken_db
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://testserver") as client:
+        live = await client.get("/api/v1/health/live")
+        assert live.status_code == 200
+
+        for path in ("/api/v1/health", "/api/v1/health/ready"):
+            resp = await client.get(path)
+            assert resp.status_code == 503
+            body = resp.json()
+            assert body["status"] == "degraded"
+            assert body["database"] == "error"
+            assert body["redis"] == "ok"
+    app.dependency_overrides.clear()
 
 
 @pytest.mark.asyncio

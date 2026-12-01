@@ -18,13 +18,28 @@ from cryptography.fernet import Fernet, InvalidToken
 class CredentialVault:
     """Encrypts and decrypts JSON credential payloads for site integrations."""
 
-    def __init__(self, key: str = "", fallback_seed: str = "") -> None:
+    def __init__(
+        self,
+        key: str = "",
+        fallback_seed: str = "",
+        *,
+        allow_ephemeral: bool = True,
+    ) -> None:
         raw_key = key.strip()
         if raw_key:
-            self._fernet = Fernet(raw_key.encode("utf-8"))
+            try:
+                self._fernet = Fernet(raw_key.encode("utf-8"))
+            except (ValueError, TypeError) as exc:
+                raise ValueError(
+                    "Invalid credential encryption key; expected 32 url-safe base64 bytes."
+                ) from exc
             self._ephemeral = False
+        elif not allow_ephemeral:
+            raise ValueError(
+                "ICPE_CREDENTIAL_ENCRYPTION_KEY must be set when ephemeral keys are disallowed."
+            )
         else:
-            # Deterministic dev-only derivation from JWT secret when no Fernet key is set.
+            # Deterministic dev-only derivation when no Fernet key is set.
             # Production deployments MUST set ICPE_CREDENTIAL_ENCRYPTION_KEY explicitly.
             digest = hashlib.sha256(
                 (fallback_seed or "icpe-dev-ephemeral-key").encode("utf-8")
