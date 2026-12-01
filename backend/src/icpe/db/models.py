@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import uuid
 from datetime import date, datetime
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import (
     Boolean,
@@ -23,6 +23,9 @@ from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from icpe.db.base import Base, JSONVariant, TenantScopedMixin, TimestampMixin, utcnow
 
+if TYPE_CHECKING:
+    from icpe.db.auth_models import RefreshToken, TenantInvitation, TenantMembership
+
 
 def new_id(prefix: str = "") -> str:
     uid = uuid.uuid4().hex[:16]
@@ -37,6 +40,15 @@ class Tenant(Base, TimestampMixin):
     status: Mapped[str] = mapped_column(String(32), default="active", nullable=False)
 
     sites: Mapped[list[Site]] = relationship(back_populates="tenant", cascade="all, delete-orphan")
+    memberships: Mapped[list[TenantMembership]] = relationship(
+        back_populates="tenant", cascade="all, delete-orphan"
+    )
+    refresh_tokens: Mapped[list[RefreshToken]] = relationship(
+        back_populates="tenant", cascade="all, delete-orphan", passive_deletes=True
+    )
+    invitations: Mapped[list[TenantInvitation]] = relationship(
+        back_populates="tenant", cascade="all, delete-orphan"
+    )
 
 
 class Site(Base, TimestampMixin, TenantScopedMixin):
@@ -484,3 +496,6 @@ class DomainEvent(Base, TenantScopedMixin):
     occurred_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utcnow, nullable=False
     )
+
+
+import icpe.db.auth_models  # noqa: E402, F401
