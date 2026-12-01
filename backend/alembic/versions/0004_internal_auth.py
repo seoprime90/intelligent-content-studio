@@ -541,6 +541,17 @@ def downgrade() -> None:
             END IF;
             IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'icpe_mcp_readonly') THEN
                 REVOKE ALL ON {auth_table_list} FROM icpe_mcp_readonly;
+                REVOKE ALL ON tenants, ai_capabilities, {all_tenant_table_list}
+                    FROM icpe_mcp_readonly;
+                GRANT SELECT (
+                    id, tenant_id, site_id, provider, status, config_json,
+                    last_checked_at, last_error, created_at, updated_at
+                ) ON site_integrations TO icpe_mcp_readonly;
+                GRANT SELECT (
+                    id, tenant_id, vendor, name, adapter_type, base_url, is_enabled,
+                    health_status, failure_count, circuit_open_until, last_checked_at,
+                    last_error, config_json, created_at, updated_at
+                ) ON ai_providers TO icpe_mcp_readonly;
             END IF;
         END $$;
         """

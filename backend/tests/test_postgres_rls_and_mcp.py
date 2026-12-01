@@ -537,3 +537,189 @@ async def _verify_mcp_readonly_isolation(session: AsyncSession) -> None:
         await session.execute(text("ROLLBACK TO SAVEPOINT sp_mcp_denied"))
 
     await session.rollback()
+
+
+@pytest.mark.asyncio
+async def test_downgrade_0004_to_0003_restores_exact_mcp_privileges(
+    test_db_url: str,
+) -> None:
+    parsed = make_url(test_db_url)
+    admin_sync_url = parsed.set(drivername="postgresql").render_as_string(hide_password=False)
+
+    def _ensure_mcp_role() -> None:
+        with psycopg.connect(admin_sync_url, autocommit=True) as conn:
+            conn.execute(
+                """
+                DO $$
+                BEGIN
+                    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'icpe_mcp_readonly') THEN
+                        CREATE ROLE icpe_mcp_readonly
+                            NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS;
+                    END IF;
+                END $$;
+                """
+            )
+
+    await asyncio.to_thread(_ensure_mcp_role)
+
+    async with _isolated_alembic_db(
+        test_db_url,
+        "downgrade_privs",
+        target_revision="0003_rls_and_mcp",
+    ) as (
+        _db_name,
+        mig_async_url,
+        mig_sync_url,
+    ):
+        engine = create_async_engine(mig_async_url, future=True)
+        factory = async_sessionmaker(bind=engine, expire_on_commit=False, autoflush=False)
+        try:
+            async with factory() as session:
+                baseline_tbl_privs = (
+                    await session.execute(
+                        text(
+                            "SELECT table_name, privilege_type "
+                            "FROM information_schema.table_privileges "
+                            "WHERE table_schema = 'public' AND grantee = 'icpe_mcp_readonly' "
+                            "ORDER BY table_name, privilege_type"
+                        )
+                    )
+                ).all()
+                baseline_col_privs = (
+                    await session.execute(
+                        text(
+                            "SELECT table_name, column_name, privilege_type "
+                            "FROM information_schema.column_privileges "
+                            "WHERE table_schema = 'public' AND grantee = 'icpe_mcp_readonly' "
+                            "ORDER BY table_name, column_name, privilege_type"
+                        )
+                    )
+                ).all()
+                assert baseline_tbl_privs == []
+                assert len(baseline_col_privs) == 25
+                assert (
+                    "site_integrations",
+                    "encrypted_credentials",
+                    "SELECT",
+                ) not in baseline_col_privs
+                assert ("ai_providers", "encrypted_credentials", "SELECT") not in baseline_col_privs
+
+            # Upgrade to 0004 and confirm table-level SELECT grants were added
+            await asyncio.to_thread(_run_alembic, mig_async_url, mig_sync_url, "upgrade", "head")
+            async with factory() as session:
+                upgraded_tbl_privs = (
+                    await session.execute(
+                        text(
+                            "SELECT table_name, privilege_type "
+                            "FROM information_schema.table_privileges "
+                            "WHERE table_schema = 'public' AND grantee = 'icpe_mcp_readonly' "
+                            "ORDER BY table_name, privilege_type"
+                        )
+                    )
+                ).all()
+                assert ("tenants", "SELECT") in upgraded_tbl_privs
+                assert ("sites", "SELECT") in upgraded_tbl_privs
+                assert ("ai_capabilities", "SELECT") in upgraded_tbl_privs
+
+            # Downgrade back to 0003 and verify exact privilege restoration
+            await asyncio.to_thread(
+                _run_alembic, mig_async_url, mig_sync_url, "downgrade", "0003_rls_and_mcp"
+            )
+            async with factory() as session:
+                downgraded_tbl_privs = (
+                    await session.execute(
+                        text(
+                            "SELECT grantee, table_name, privilege_type "
+                            "FROM information_schema.table_privileges "
+                            "WHERE table_schema = 'public' "
+                            "AND grantee IN "
+                            "('icpe_mcp_readonly', 'icpe_app_runtime', 'icpe_auth_lookup') "
+                            "ORDER BY grantee, table_name, privilege_type"
+                        )
+                    )
+                ).all()
+                assert downgraded_tbl_privs == []
+
+                downgraded_col_privs = (
+                    await session.execute(
+                        text(
+                            "SELECT table_name, column_name, privilege_type "
+                            "FROM information_schema.column_privileges "
+                            "WHERE table_schema = 'public' AND grantee = 'icpe_mcp_readonly' "
+                            "ORDER BY table_name, column_name, privilege_type"
+                        )
+                    )
+                ).all()
+                assert downgraded_col_privs == baseline_col_privs
+
+                # Seed data and verify effective runtime permissions under 0003
+                await session.execute(
+                    text("INSERT INTO tenants (id, name, status) VALUES ('t-dg-1', 'DG', 'active')")
+                )
+                await session.execute(
+                    text(
+                        "INSERT INTO sites "
+                        "(id, tenant_id, name, domain, base_url, cms_type, language, status) "
+                        "VALUES ('s-dg-1', 't-dg-1', 'DG Site', 'dg.example', "
+                        "'https://dg.example', 'wordpress', 'fa', 'active')"
+                    )
+                )
+                await session.execute(
+                    text(
+                        "INSERT INTO site_integrations "
+                        "(id, tenant_id, site_id, provider, status, config_json, "
+                        "encrypted_credentials) VALUES "
+                        "('si-dg-1', 't-dg-1', 's-dg-1', 'wordpress', 'connected', "
+                        "'{}'::jsonb, 'gAAAAAB-dg-secret')"
+                    )
+                )
+                await session.execute(
+                    text(
+                        "INSERT INTO ai_providers "
+                        "(id, tenant_id, vendor, name, adapter_type, base_url, is_enabled, "
+                        "health_status, failure_count, config_json, encrypted_credentials) VALUES "
+                        "('ap-dg-1', 't-dg-1', 'openai', 'OpenAI', 'openai', "
+                        "'https://api.openai.com/v1', true, 'healthy', 0, '{}'::jsonb, "
+                        "'gAAAAAB-dg-ai-secret')"
+                    )
+                )
+                await session.commit()
+
+                await session.execute(text("SET LOCAL ROLE icpe_mcp_readonly"))
+                await session.execute(
+                    text("SELECT set_config('app.current_tenant_id', 't-dg-1', true)")
+                )
+
+                # 0003 column-level SELECT on site_integrations & ai_providers remains intact
+                assert (
+                    await session.execute(text("SELECT id FROM site_integrations"))
+                ).scalars().all() == ["si-dg-1"]
+                assert (
+                    await session.execute(text("SELECT id FROM ai_providers"))
+                ).scalars().all() == ["ap-dg-1"]
+
+                # All 0004-added table-level reads, credential columns, and writes must fail
+                for denied_sql in (
+                    "SELECT id FROM tenants",
+                    "SELECT id FROM ai_capabilities",
+                    "SELECT id FROM sites",
+                    "SELECT id FROM keywords",
+                    "SELECT id FROM content_pages",
+                    "SELECT encrypted_credentials FROM site_integrations",
+                    "SELECT encrypted_credentials FROM ai_providers",
+                    "DELETE FROM site_integrations",
+                    "UPDATE ai_providers SET name = 'x'",
+                ):
+                    await session.execute(text("SAVEPOINT sp_dg_mcp"))
+                    with pytest.raises(DBAPIError):
+                        await session.execute(text(denied_sql))
+                    await session.execute(text("ROLLBACK TO SAVEPOINT sp_dg_mcp"))
+
+                await session.rollback()
+
+                await session.execute(text("SET LOCAL ROLE icpe_app_runtime"))
+                with pytest.raises(DBAPIError):
+                    await session.execute(text("SELECT id FROM sites"))
+                await session.rollback()
+        finally:
+            await engine.dispose()
