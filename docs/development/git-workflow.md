@@ -13,7 +13,7 @@ While `main` lacks server-enforced GitHub branch protection, every human contrib
 
 1. **No direct pushes to `main`.** Never run `git push origin main` or commit directly onto `main`.
 2. **Dedicated branches and Pull Requests are mandatory.** All code, configuration, CI, and documentation changes MUST be developed on a dedicated feature branch (e.g., `feature/<topic>`, `fix/<topic>`, `docs/<topic>`, `chore/<topic>`) branched from `origin/main` and submitted via a Pull Request targeting `main`.
-3. **CI checks must pass before merge.** Both required jobs in [`.github/workflows/ci.yml`](../../.github/workflows/ci.yml) — `Frontend Lint, Typecheck, Test & Build` and `Backend Lint, Mypy, Migrations & Pytest` — MUST succeed on the exact PR head commit prior to merge.
+3. **CI checks must pass before merge.** Both CI jobs defined in [`.github/workflows/ci.yml`](../../.github/workflows/ci.yml) — `Frontend Lint, Typecheck, Test & Build` and `Backend Lint, Mypy, Migrations & Pytest` — MUST succeed on the exact PR head commit prior to merge.
 4. **Independent technical review is required.** Every Pull Request requires an explicit independent technical review covering security, architecture, and verification evidence before merge.
 5. **Product Owner approval is mandatory before every merge.** No agent or automated workflow may merge a Pull Request without explicit Product Owner approval.
 6. **Force pushes and history rewriting are strictly prohibited.** Never run `git push --force`, `git push --force-with-lease` against `main` or shared branches, never delete `main`, and never `rebase`, `amend`, or `squash` commits that have already been pushed (also required to preserve Lovable sync history per [`AGENTS.md`](../../AGENTS.md)).
