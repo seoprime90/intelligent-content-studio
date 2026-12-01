@@ -39,3 +39,7 @@ use the editor.
 - Keyword Intelligence page data lives in `KiDataProvider`, a reducer store keyed by `siteId` with pure reducers in `src/features/keywords/ki/kiReducers.ts` — edits never cross sites and stay unit-testable.
 - External Python 3.13+ FastAPI backend lives in `backend/` (`src/icpe/`, Alembic migrations in `backend/alembic/`). Never add `supabase/migrations/` or `drizzle/`, and never store secrets or credentials in the frontend.
 - `src/lib/api/icpeClient.ts` connects Keyword Intelligence to FastAPI when `/api/v1/health` is reachable; otherwise `SiteProvider` falls back to `DemoBadge`-labelled mock data.
+
+## Git governance (compensating controls — `RISK-GIT-001`)
+- Follow the mandatory temporary Git workflow in `docs/development/git-workflow.md` (`RISK-GIT-001` in `docs/operations/risk-register.md`): use dedicated branches and Pull Requests for all changes, require passing CI and independent technical review, obtain explicit Product Owner approval before every merge, and never push directly to `main`, force-push, rewrite published history, or deploy to production without separate explicit authorization.
+- **Limitation:** These instructions, operational workflows, and any local Git hooks are compensating controls only and do not technically enforce remote GitHub branch protection on `main`.
