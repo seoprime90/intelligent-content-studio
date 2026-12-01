@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Literal, Protocol
+from typing import Any, Literal, Protocol, runtime_checkable
 
 from icpe.ai.capabilities import AICapabilityType
 
@@ -134,6 +134,7 @@ class BaseProviderAdapter(Protocol):
     async def health_check(self, model_key: str | None = None) -> ProviderHealthResult: ...
 
 
+@runtime_checkable
 class LLMProvider(BaseProviderAdapter, Protocol):
     async def generate_text(
         self,
@@ -147,6 +148,7 @@ class LLMProvider(BaseProviderAdapter, Protocol):
     ) -> LLMTextResponse: ...
 
 
+@runtime_checkable
 class DecisionProvider(BaseProviderAdapter, Protocol):
     async def decide(
         self,

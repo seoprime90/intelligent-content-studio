@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Query, status
@@ -9,13 +10,16 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from icpe.ai import (
+    AIProviderError,
     CapabilityRegistry,
     ModelRegistry,
+    NoulQuestion,
     ProviderHealthMonitor,
     ProviderRegistry,
     TaskProfileRegistry,
     UsageTracker,
 )
+from icpe.ai.contracts import DecisionProvider, LLMProvider
 from icpe.api.deps import (
     get_capability_registry,
     get_decision_service,
@@ -31,10 +35,13 @@ from icpe.db import (
     AIProvider,
     AIRequestLog,
     AITaskProfile,
+    DomainEvent,
     get_db,
 )
+from icpe.events import DomainEventType, event_bus
 from icpe.repositories import EntityNotFoundError
 from icpe.schemas.ai import (
+    AIAuditLogRead,
     AICapabilityRead,
     AIEvaluationCreate,
     AIEvaluationRead,
@@ -178,6 +185,22 @@ async def create_provider(
         capabilities=body.capabilities,
         config_json=body.config,
     )
+    await event_bus.publish(
+        db,
+        tenant_id=ctx.tenant_id,
+        site_id=None,
+        event_type=DomainEventType.AI_CONFIG_UPDATED,
+        aggregate_type="ai_provider",
+        aggregate_id=p.id,
+        payload={
+            "action": "provider_created",
+            "vendor": p.vendor,
+            "name": p.name,
+            "is_enabled": p.is_enabled,
+            "credentials_updated": bool(body.api_key),
+        },
+        actor=ctx.actor,
+    )
     await db.commit()
     return _to_provider_read(p)
 
@@ -200,6 +223,23 @@ async def update_provider(
         is_enabled=body.is_enabled,
         config_json=body.config,
     )
+    await event_bus.publish(
+        db,
+        tenant_id=ctx.tenant_id,
+        site_id=None,
+        event_type=DomainEventType.AI_CONFIG_UPDATED,
+        aggregate_type="ai_provider",
+        aggregate_id=p.id,
+        payload={
+            "action": "provider_updated",
+            "vendor": p.vendor,
+            "name": p.name,
+            "is_enabled": p.is_enabled,
+            "credentials_updated": body.api_key is not None,
+            "default_model": (body.config or {}).get("default_model"),
+        },
+        actor=ctx.actor,
+    )
     await db.commit()
     return _to_provider_read(p)
 
@@ -211,11 +251,16 @@ async def test_provider(
     db: Annotated[AsyncSession, Depends(get_db)],
     reg: Annotated[ProviderRegistry, Depends(get_provider_registry)],
     health: Annotated[ProviderHealthMonitor, Depends(get_health_monitor)],
+    model_id: str | None = None,
 ) -> ProviderTestResultRead:
     provider = await reg.get_provider(db, ctx.tenant_id, provider_id)
     adapter = reg.build_adapter(provider)
-    first_model = provider.models[0].model_key if provider.models else None
-    res = await health.probe(db, provider, adapter, model_key=first_model)
+    selected_model = (
+        next((m.model_key for m in provider.models if m.id == model_id), None)
+        if model_id
+        else (provider.models[0].model_key if provider.models else None)
+    )
+    res = await health.probe(db, provider, adapter, model_key=selected_model)
     await db.commit()
     return ProviderTestResultRead(
         ok=res.ok,
@@ -223,6 +268,69 @@ async def test_provider(
         message=res.message,
         latency_ms=res.latency_ms,
     )
+
+
+@router.post("/models/{model_id}/test", response_model=ProviderTestResultRead)
+async def test_model(
+    model_id: str,
+    ctx: Annotated[TenantContext, Depends(get_tenant_context)],
+    db: Annotated[AsyncSession, Depends(get_db)],
+    reg: Annotated[ProviderRegistry, Depends(get_provider_registry)],
+    model_reg: Annotated[ModelRegistry, Depends(get_model_registry)],
+) -> ProviderTestResultRead:
+    model = await model_reg.get_model(db, ctx.tenant_id, model_id)
+    provider = await reg.get_provider(db, ctx.tenant_id, model.provider_id)
+    if not provider.encrypted_credentials:
+        return ProviderTestResultRead(
+            ok=False,
+            status="not_configured",
+            message=f"{provider.name} credentials are not configured",
+            latency_ms=0,
+        )
+    adapter = reg.build_adapter(provider)
+    t0 = time.monotonic()
+    try:
+        caps = set(model.capabilities_json or [])
+        if "text_generation" in caps and isinstance(adapter, LLMProvider):
+            await adapter.generate_text(
+                model_key=model.model_key,
+                system_prompt="You are a health check responder.",
+                user_prompt="Reply with OK only.",
+                temperature=0.0,
+                timeout_seconds=25.0,
+            )
+        elif isinstance(adapter, DecisionProvider):
+            await adapter.decide(
+                model_key=model.model_key,
+                state="healthcheck",
+                questions={"alive": NoulQuestion(instructions="Is this a valid healthcheck ping?")},
+                timeout_seconds=12.0,
+            )
+        else:
+            res = await adapter.health_check(model_key=model.model_key)
+            return ProviderTestResultRead(
+                ok=res.ok,
+                status=res.status,
+                message=res.message,
+                latency_ms=res.latency_ms,
+            )
+        latency_ms = int((time.monotonic() - t0) * 1000)
+        model.avg_latency_ms = latency_ms
+        await db.commit()
+        return ProviderTestResultRead(
+            ok=True,
+            status="healthy",
+            message=f"Model '{model.model_key}' responded cleanly",
+            latency_ms=latency_ms,
+        )
+    except AIProviderError as exc:
+        latency_ms = int((time.monotonic() - t0) * 1000)
+        return ProviderTestResultRead(
+            ok=False,
+            status="error",
+            message=str(exc),
+            latency_ms=latency_ms,
+        )
 
 
 @router.get("/models", response_model=list[AIModelRead])
@@ -259,6 +367,21 @@ async def register_model(
         avg_latency_ms=body.avg_latency_ms,
         quality_tier=body.quality_tier,
         is_enabled=body.is_enabled,
+    )
+    await event_bus.publish(
+        db,
+        tenant_id=ctx.tenant_id,
+        site_id=None,
+        event_type=DomainEventType.AI_CONFIG_UPDATED,
+        aggregate_type="ai_model",
+        aggregate_id=m.id,
+        payload={
+            "action": "model_registered",
+            "provider_id": m.provider_id,
+            "model_key": m.model_key,
+            "capabilities": m.capabilities_json or [],
+        },
+        actor=ctx.actor,
     )
     await db.commit()
     return _to_model_read(m)
@@ -299,6 +422,40 @@ async def update_task_profile(
         tp.confidence_threshold = body.confidence_threshold
     if body.max_budget_usd_daily is not None:
         tp.max_budget_usd_daily = body.max_budget_usd_daily
+    if (
+        body.primary_provider_id is not None
+        or body.fallback_provider_id is not None
+        or body.fallback_enabled is not None
+    ):
+        tp = await profiles.configure_task_routing(
+            db,
+            tenant_id=ctx.tenant_id,
+            task_profile_id=profile_id,
+            primary_provider_id=body.primary_provider_id,
+            primary_model_id=body.primary_model_id,
+            fallback_enabled=body.fallback_enabled,
+            fallback_provider_id=body.fallback_provider_id,
+            fallback_model_id=body.fallback_model_id,
+        )
+    await event_bus.publish(
+        db,
+        tenant_id=ctx.tenant_id,
+        site_id=None,
+        event_type=DomainEventType.AI_CONFIG_UPDATED,
+        aggregate_type="ai_task_profile",
+        aggregate_id=tp.id,
+        payload={
+            "action": "task_profile_updated",
+            "task_key": tp.task_key,
+            "routing_preference": tp.routing_preference,
+            "primary_provider_id": body.primary_provider_id,
+            "primary_model_id": body.primary_model_id,
+            "fallback_enabled": body.fallback_enabled,
+            "fallback_provider_id": body.fallback_provider_id,
+            "fallback_model_id": body.fallback_model_id,
+        },
+        actor=ctx.actor,
+    )
     await db.commit()
     all_p = await profiles.list_profiles(db, ctx.tenant_id)
     hydrated = next(p for p in all_p if p.id == profile_id)
@@ -322,6 +479,21 @@ async def add_routing_rule(
         priority=body.priority,
         is_default=body.is_default,
         is_enabled=body.is_enabled,
+    )
+    await event_bus.publish(
+        db,
+        tenant_id=ctx.tenant_id,
+        site_id=None,
+        event_type=DomainEventType.AI_CONFIG_UPDATED,
+        aggregate_type="ai_routing_rule",
+        aggregate_id=rule.id,
+        payload={
+            "action": "routing_rule_added",
+            "task_profile_id": profile_id,
+            "provider_id": body.provider_id,
+            "model_id": body.model_id,
+        },
+        actor=ctx.actor,
     )
     await db.commit()
     return RoutingRuleRead(
@@ -351,6 +523,22 @@ async def add_fallback_rule(
         fallback_model_id=body.fallback_model_id,
         priority=body.priority,
         is_enabled=body.is_enabled,
+    )
+    await event_bus.publish(
+        db,
+        tenant_id=ctx.tenant_id,
+        site_id=None,
+        event_type=DomainEventType.AI_CONFIG_UPDATED,
+        aggregate_type="ai_fallback_rule",
+        aggregate_id=rule.id,
+        payload={
+            "action": "fallback_rule_added",
+            "task_profile_id": profile_id,
+            "fallback_provider_id": body.fallback_provider_id,
+            "fallback_model_id": body.fallback_model_id,
+            "is_enabled": body.is_enabled,
+        },
+        actor=ctx.actor,
     )
     await db.commit()
     return FallbackRuleRead(
@@ -473,3 +661,32 @@ async def create_evaluation(
         notes=rec.notes,
         evaluated_at=rec.evaluated_at,
     )
+
+
+@router.get("/audit-logs", response_model=list[AIAuditLogRead])
+async def list_ai_audit_logs(
+    ctx: Annotated[TenantContext, Depends(get_tenant_context)],
+    db: Annotated[AsyncSession, Depends(get_db)],
+    limit: int = Query(default=30, ge=1, le=200),
+) -> list[AIAuditLogRead]:
+    res = await db.execute(
+        select(DomainEvent)
+        .where(
+            DomainEvent.tenant_id == ctx.tenant_id,
+            DomainEvent.event_type == DomainEventType.AI_CONFIG_UPDATED.value,
+        )
+        .order_by(DomainEvent.occurred_at.desc())
+        .limit(limit)
+    )
+    return [
+        AIAuditLogRead(
+            id=ev.id,
+            event_type=ev.event_type,
+            aggregate_type=ev.aggregate_type,
+            aggregate_id=ev.aggregate_id,
+            actor=ev.actor,
+            payload=ev.payload_json or {},
+            occurred_at=ev.occurred_at,
+        )
+        for ev in res.scalars().all()
+    ]

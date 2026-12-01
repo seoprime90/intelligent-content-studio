@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { Activity, Cpu, Plus, RefreshCw, ShieldCheck, Zap } from "lucide-react";
+import { Activity, Cpu, Plus, RefreshCw, Settings2, ShieldCheck, Zap } from "lucide-react";
 import { useHydrated } from "@/hooks/use-hydrated";
 import { DemoBadge } from "@/components/common/DemoBadge";
 import { SectionCard } from "@/components/common/SectionCard";
@@ -33,7 +33,12 @@ import {
   TableRow,
 } from "@/components/ui/table";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { icpeClient, type AiProviderDto, type AiTaskProfileDto } from "@/lib/api/icpeClient";
+import {
+  icpeClient,
+  type AiModelDto,
+  type AiProviderDto,
+  type AiTaskProfileDto,
+} from "@/lib/api/icpeClient";
 import { faDate, faNumber } from "@/lib/format";
 import { DEMO_AI_PROVIDERS, DEMO_AI_TASK_PROFILES, DEMO_AI_USAGE } from "@/mocks/aiProviders";
 
@@ -92,15 +97,23 @@ export function AiProvidersPanel() {
     queryFn: () => icpeClient.listAiLogs(30),
     enabled: isLive,
   });
+  const auditQ = useQuery({
+    queryKey: ["icpe", "ai", "audit-logs"],
+    queryFn: () => icpeClient.listAiAuditLogs(30),
+    enabled: isLive,
+  });
 
   const providers = isLive ? (providersQ.data ?? []) : DEMO_AI_PROVIDERS;
   const profiles = isLive ? (profilesQ.data ?? []) : DEMO_AI_TASK_PROFILES;
   const usage = isLive ? (usageQ.data ?? DEMO_AI_USAGE) : DEMO_AI_USAGE;
   const logs = isLive ? (logsQ.data ?? []) : [];
+  const auditLogs = isLive ? (auditQ.data ?? []) : [];
 
   const [addingProvider, setAddingProvider] = useState(false);
   const [editingProvider, setEditingProvider] = useState<AiProviderDto | null>(null);
+  const [editingProfile, setEditingProfile] = useState<AiTaskProfileDto | null>(null);
   const [testingId, setTestingId] = useState<string | null>(null);
+  const [testingModelId, setTestingModelId] = useState<string | null>(null);
   const [testFeedback, setTestFeedback] = useState<string | null>(null);
 
   const refresh = async () => {
@@ -123,6 +136,19 @@ export function AiProvidersPanel() {
       await refresh();
     } finally {
       setTestingId(null);
+    }
+  };
+
+  const handleTestModel = async (m: AiModelDto) => {
+    if (!isLive) return;
+    setTestingModelId(m.id);
+    setTestFeedback(null);
+    try {
+      const res = await icpeClient.testAiModel(m.id);
+      setTestFeedback(`${m.model_key}: ${res.status} (${res.latency_ms}ms) — ${res.message}`);
+      await refresh();
+    } finally {
+      setTestingModelId(null);
     }
   };
 
@@ -227,10 +253,23 @@ export function AiProvidersPanel() {
                             <span className="font-medium" dir="ltr">
                               {m.model_key}
                             </span>
-                            <span className="text-muted-foreground">
-                              کیفیت: {faNumber(m.quality_tier)}/۵
-                              {m.avg_latency_ms ? ` · ${faNumber(m.avg_latency_ms)}ms` : ""}
-                            </span>
+                            <div className="flex items-center gap-2">
+                              <span className="text-muted-foreground">
+                                کیفیت: {faNumber(m.quality_tier)}/۵
+                                {m.avg_latency_ms ? ` · ${faNumber(m.avg_latency_ms)}ms` : ""}
+                              </span>
+                              {isLive && (
+                                <Button
+                                  size="sm"
+                                  variant="ghost"
+                                  className="h-6 px-2 text-[11px]"
+                                  disabled={testingModelId === m.id}
+                                  onClick={() => void handleTestModel(m)}
+                                >
+                                  تست مدل
+                                </Button>
+                              )}
+                            </div>
                           </li>
                         ))}
                       </ul>
@@ -264,7 +303,9 @@ export function AiProvidersPanel() {
                   const defRule = tp.routing_rules[0];
                   const fbRule = tp.fallback_rules[0];
                   const defProv = providers.find((p) => p.id === defRule?.provider_id);
+                  const defModel = defProv?.models.find((m) => m.id === defRule?.model_id);
                   const fbProv = providers.find((p) => p.id === fbRule?.fallback_provider_id);
+                  const fbModel = fbProv?.models.find((m) => m.id === fbRule?.fallback_model_id);
                   return (
                     <TableRow key={tp.id}>
                       <TableCell>
@@ -305,8 +346,37 @@ export function AiProvidersPanel() {
                         {faNumber(Math.round(tp.confidence_threshold * 100))}٪
                       </TableCell>
                       <TableCell className="text-xs">
-                        <p>اصلی: {defProv?.name ?? "—"}</p>
-                        <p className="text-muted-foreground">جایگزین: {fbProv?.name ?? "ندارد"}</p>
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="space-y-0.5">
+                            <p>
+                              اصلی: {defProv?.name ?? "—"}{" "}
+                              {defModel ? (
+                                <span className="font-mono text-[11px]" dir="ltr">
+                                  ({defModel.model_key})
+                                </span>
+                              ) : null}
+                            </p>
+                            <p className="text-muted-foreground">
+                              جایگزین: {fbProv?.name ?? "ندارد"}{" "}
+                              {fbModel ? (
+                                <span className="font-mono text-[11px]" dir="ltr">
+                                  ({fbModel.model_key})
+                                </span>
+                              ) : null}{" "}
+                              {fbRule && !fbRule.is_enabled ? "· غیرفعال" : ""}
+                            </p>
+                          </div>
+                          {isLive && (
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              className="h-7 px-2 text-xs"
+                              onClick={() => setEditingProfile(tp)}
+                            >
+                              <Settings2 className="size-3.5" /> تنظیم مدل
+                            </Button>
+                          )}
+                        </div>
                       </TableCell>
                     </TableRow>
                   );
@@ -374,6 +444,39 @@ export function AiProvidersPanel() {
               </Table>
             )}
           </SectionCard>
+
+          <SectionCard title="لاگ ممیزی تغییرات پیکربندی (Audit Log)" bodyClassName="p-0">
+            {auditLogs.length === 0 ? (
+              <p className="p-6 text-sm text-muted-foreground">هنوز تغییری ثبت نشده است.</p>
+            ) : (
+              <Table>
+                <TableHeader>
+                  <TableRow>
+                    <TableHead>رویداد</TableHead>
+                    <TableHead>بخش</TableHead>
+                    <TableHead>جزئیات</TableHead>
+                    <TableHead>عامل</TableHead>
+                    <TableHead>زمان</TableHead>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {auditLogs.map((ev) => (
+                    <TableRow key={ev.id}>
+                      <TableCell className="font-mono text-xs" dir="ltr">
+                        {String(ev.payload["action"] ?? ev.event_type)}
+                      </TableCell>
+                      <TableCell className="text-xs">{ev.aggregate_type}</TableCell>
+                      <TableCell className="font-mono text-xs text-muted-foreground" dir="ltr">
+                        {JSON.stringify(ev.payload)}
+                      </TableCell>
+                      <TableCell className="text-xs">{ev.actor}</TableCell>
+                      <TableCell className="text-xs">{faDate(ev.occurred_at)}</TableCell>
+                    </TableRow>
+                  ))}
+                </TableBody>
+              </Table>
+            )}
+          </SectionCard>
         </TabsContent>
       </Tabs>
 
@@ -388,6 +491,18 @@ export function AiProvidersPanel() {
             await refresh();
             setAddingProvider(false);
             setEditingProvider(null);
+          }}
+        />
+      )}
+
+      {editingProfile && (
+        <TaskRoutingDialog
+          profile={editingProfile}
+          providers={providers}
+          onClose={() => setEditingProfile(null)}
+          onSaved={async () => {
+            await refresh();
+            setEditingProfile(null);
           }}
         />
       )}
@@ -494,6 +609,194 @@ function ProviderDialog({
             </Button>
             <Button type="submit" disabled={saving}>
               {saving ? "در حال ذخیره…" : "ذخیره"}
+            </Button>
+          </DialogFooter>
+        </form>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+function TaskRoutingDialog({
+  profile,
+  providers,
+  onClose,
+  onSaved,
+}: {
+  profile: AiTaskProfileDto;
+  providers: AiProviderDto[];
+  onClose: () => void;
+  onSaved: () => Promise<void>;
+}) {
+  const defRule = profile.routing_rules[0];
+  const fbRule = profile.fallback_rules[0];
+
+  const [primaryProvId, setPrimaryProvId] = useState(
+    defRule?.provider_id ?? providers[0]?.id ?? "",
+  );
+  const [primaryModelId, setPrimaryModelId] = useState(
+    defRule?.model_id ?? providers.find((p) => p.id === defRule?.provider_id)?.models[0]?.id ?? "",
+  );
+  const [fallbackEnabled, setFallbackEnabled] = useState(fbRule?.is_enabled ?? false);
+  const [fallbackProvId, setFallbackProvId] = useState(
+    fbRule?.fallback_provider_id ?? providers[0]?.id ?? "",
+  );
+  const [fallbackModelId, setFallbackModelId] = useState(
+    fbRule?.fallback_model_id ??
+      providers.find((p) => p.id === fbRule?.fallback_provider_id)?.models[0]?.id ??
+      "",
+  );
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const primaryModels = providers.find((p) => p.id === primaryProvId)?.models ?? [];
+  const fallbackModels = providers.find((p) => p.id === fallbackProvId)?.models ?? [];
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSaving(true);
+    setError(null);
+    try {
+      await icpeClient.updateAiTaskProfile(profile.id, {
+        primary_provider_id: primaryProvId,
+        primary_model_id: primaryModelId || null,
+        fallback_enabled: fallbackEnabled,
+        ...(fallbackEnabled && fallbackProvId
+          ? {
+              fallback_provider_id: fallbackProvId,
+              fallback_model_id: fallbackModelId || null,
+            }
+          : {}),
+      });
+      await onSaved();
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : "خطا در ذخیره مسیریابی؛ سازگاری قابلیت را بررسی کنید",
+      );
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <Dialog open onOpenChange={(o) => !o && onClose()}>
+      <DialogContent dir="rtl">
+        <DialogHeader className="text-start">
+          <DialogTitle>تنظیم مدل و Fallback — {profile.name}</DialogTitle>
+          <DialogDescription>
+            قابلیت الزامی:{" "}
+            <span className="font-medium">
+              {CAPABILITY_LABELS[profile.required_capability] ?? profile.required_capability}
+            </span>
+            . مدل یا ارائه‌دهنده ناسازگار توسط سرور رد می‌شود.
+          </DialogDescription>
+        </DialogHeader>
+        <form onSubmit={handleSubmit} className="space-y-4">
+          <div className="space-y-1.5">
+            <Label>ارائه‌دهنده اصلی</Label>
+            <Select
+              dir="rtl"
+              value={primaryProvId}
+              onValueChange={(pid) => {
+                setPrimaryProvId(pid);
+                const firstM = providers.find((p) => p.id === pid)?.models[0]?.id ?? "";
+                setPrimaryModelId(firstM);
+              }}
+            >
+              <SelectTrigger>
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                {providers.map((p) => (
+                  <SelectItem key={p.id} value={p.id}>
+                    {p.name}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          </div>
+
+          <div className="space-y-1.5">
+            <Label>مدل اصلی</Label>
+            <Select dir="rtl" value={primaryModelId} onValueChange={setPrimaryModelId}>
+              <SelectTrigger>
+                <SelectValue placeholder="انتخاب مدل…" />
+              </SelectTrigger>
+              <SelectContent>
+                {primaryModels.map((m) => (
+                  <SelectItem key={m.id} value={m.id}>
+                    {m.model_key}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          </div>
+
+          <div className="flex items-center justify-between rounded-lg border p-3">
+            <div>
+              <p className="text-sm font-medium">فعال‌سازی Fallback</p>
+              <p className="text-xs text-muted-foreground">
+                در صورت خطای مدل اصلی، درخواست به مدل جایگزین هدایت شود.
+              </p>
+            </div>
+            <Switch
+              checked={fallbackEnabled}
+              onCheckedChange={setFallbackEnabled}
+              aria-label="فعال‌سازی Fallback"
+            />
+          </div>
+
+          {fallbackEnabled && (
+            <div className="grid gap-3 sm:grid-cols-2">
+              <div className="space-y-1.5">
+                <Label>ارائه‌دهنده جایگزین</Label>
+                <Select
+                  dir="rtl"
+                  value={fallbackProvId}
+                  onValueChange={(pid) => {
+                    setFallbackProvId(pid);
+                    const firstM = providers.find((p) => p.id === pid)?.models[0]?.id ?? "";
+                    setFallbackModelId(firstM);
+                  }}
+                >
+                  <SelectTrigger>
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {providers.map((p) => (
+                      <SelectItem key={p.id} value={p.id}>
+                        {p.name}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </div>
+              <div className="space-y-1.5">
+                <Label>مدل جایگزین</Label>
+                <Select dir="rtl" value={fallbackModelId} onValueChange={setFallbackModelId}>
+                  <SelectTrigger>
+                    <SelectValue placeholder="انتخاب مدل…" />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {fallbackModels.map((m) => (
+                      <SelectItem key={m.id} value={m.id}>
+                        {m.model_key}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </div>
+            </div>
+          )}
+
+          {error && <p className="text-xs text-destructive">{error}</p>}
+
+          <DialogFooter>
+            <Button type="button" variant="outline" onClick={onClose}>
+              انصراف
+            </Button>
+            <Button type="submit" disabled={saving}>
+              {saving ? "در حال ذخیره…" : "ذخیره پیکربندی"}
             </Button>
           </DialogFooter>
         </form>

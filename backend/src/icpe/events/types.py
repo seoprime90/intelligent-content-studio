@@ -17,3 +17,4 @@ class DomainEventType(StrEnum):
     CANNIBALIZATION_DETECTED = "cannibalization.detected"
     CONTENT_GAP_DETECTED = "content.gap.detected"
     CONTENT_BRIEF_CREATED = "content.brief.created"
+    AI_CONFIG_UPDATED = "ai.config.updated"

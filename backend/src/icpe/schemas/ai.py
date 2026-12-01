@@ -129,6 +129,11 @@ class TaskProfileUpdate(BaseModel):
     routing_preference: RoutingPreference | None = None
     confidence_threshold: float | None = Field(default=None, ge=0.0, le=1.0)
     max_budget_usd_daily: float | None = Field(default=None, ge=0.0)
+    primary_provider_id: str | None = None
+    primary_model_id: str | None = None
+    fallback_enabled: bool | None = None
+    fallback_provider_id: str | None = None
+    fallback_model_id: str | None = None
 
 
 class TaskProfileRead(BaseModel):
@@ -199,3 +204,13 @@ class AIEvaluationRead(BaseModel):
     total_cost_usd: float | None = None
     notes: str | None = None
     evaluated_at: datetime
+
+
+class AIAuditLogRead(BaseModel):
+    id: str
+    event_type: str
+    aggregate_type: str
+    aggregate_id: str
+    actor: str
+    payload: dict[str, Any] = Field(default_factory=dict)
+    occurred_at: datetime

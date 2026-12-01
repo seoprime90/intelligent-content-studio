@@ -83,6 +83,27 @@ DEFAULT_TASK_PROFILES: list[dict[str, Any]] = [
         "confidence_threshold": 0.80,
     },
     {
+        "task_key": "content_generation",
+        "name": "Content Generation",
+        "required_capability": AICapabilityType.TEXT_GENERATION.value,
+        "routing_preference": "quality_first",
+        "confidence_threshold": 0.70,
+    },
+    {
+        "task_key": "structured_generation",
+        "name": "Structured JSON Generation",
+        "required_capability": AICapabilityType.STRUCTURED_EXTRACTION.value,
+        "routing_preference": "quality_first",
+        "confidence_threshold": 0.75,
+    },
+    {
+        "task_key": "keyword_research",
+        "name": "Keyword Research & Expansion",
+        "required_capability": AICapabilityType.REASONING.value,
+        "routing_preference": "balanced",
+        "confidence_threshold": 0.70,
+    },
+    {
         "task_key": "persian_article_generation",
         "name": "Persian Article Generation",
         "required_capability": AICapabilityType.TEXT_GENERATION.value,
@@ -268,6 +289,7 @@ class ProviderRegistry:
             p.encrypted_credentials = (
                 self._vault.encrypt_dict({"api_key": api_key}) if api_key else ""
             )
+            p.health_status = "unknown" if api_key else "not_configured"
         if is_enabled is not None:
             p.is_enabled = is_enabled
         if config_json is not None:
@@ -341,12 +363,15 @@ class ProviderRegistry:
                             avg_latency_ms=180,
                             quality_tier=5,
                         )
+                        nr_default_key = (
+                            (s.nine_router_default_model or "").strip() if s else ""
+                        ) or "glm-5.3-abliterated"
                         nr_model = await model_reg.register_model(
                             session,
                             tenant_id=tenant_id,
                             provider_id=nine_router.id,
-                            model_key=s.nine_router_default_model if s else "gpt-4o-mini",
-                            display_name="9Router Default LLM",
+                            model_key=nr_default_key,
+                            display_name=f"9Router Default ({nr_default_key})",
                             capabilities=[
                                 "text_generation",
                                 "reasoning",
@@ -356,7 +381,41 @@ class ProviderRegistry:
                                 "scoring_ranking",
                                 "embeddings",
                             ],
-                            avg_latency_ms=650,
+                            avg_latency_ms=1200,
+                            quality_tier=4,
+                        )
+                        nr_gemini_model = await model_reg.register_model(
+                            session,
+                            tenant_id=tenant_id,
+                            provider_id=nine_router.id,
+                            model_key="Claude-Gemini",
+                            display_name="9Router Claude-Gemini (Structured JSON)",
+                            capabilities=[
+                                "text_generation",
+                                "reasoning",
+                                "structured_extraction",
+                                "classification",
+                                "decision_making",
+                                "scoring_ranking",
+                            ],
+                            avg_latency_ms=850,
+                            quality_tier=4,
+                        )
+                        nr_gpt_model = await model_reg.register_model(
+                            session,
+                            tenant_id=tenant_id,
+                            provider_id=nine_router.id,
+                            model_key="Claude-GPT",
+                            display_name="9Router Claude-GPT (Text Generation)",
+                            capabilities=[
+                                "text_generation",
+                                "reasoning",
+                                "structured_extraction",
+                                "classification",
+                                "decision_making",
+                                "scoring_ranking",
+                            ],
+                            avg_latency_ms=1500,
                             quality_tier=4,
                         )
                         oai_model = await model_reg.register_model(
@@ -403,6 +462,44 @@ class ProviderRegistry:
                                     fallback_model_id=nr_model.id,
                                     priority=1,
                                 )
+                            elif p.task_key == "structured_generation":
+                                await prof_reg.set_routing_rule(
+                                    session,
+                                    tenant_id=tenant_id,
+                                    task_profile_id=p.id,
+                                    provider_id=nine_router.id,
+                                    model_id=nr_model.id,
+                                    priority=1,
+                                    is_default=True,
+                                )
+                                await prof_reg.set_fallback_rule(
+                                    session,
+                                    tenant_id=tenant_id,
+                                    task_profile_id=p.id,
+                                    from_provider_id=nine_router.id,
+                                    fallback_provider_id=nine_router.id,
+                                    fallback_model_id=nr_gemini_model.id,
+                                    priority=1,
+                                )
+                            elif p.task_key in ("content_generation", "keyword_research"):
+                                await prof_reg.set_routing_rule(
+                                    session,
+                                    tenant_id=tenant_id,
+                                    task_profile_id=p.id,
+                                    provider_id=nine_router.id,
+                                    model_id=nr_model.id,
+                                    priority=1,
+                                    is_default=True,
+                                )
+                                await prof_reg.set_fallback_rule(
+                                    session,
+                                    tenant_id=tenant_id,
+                                    task_profile_id=p.id,
+                                    from_provider_id=nine_router.id,
+                                    fallback_provider_id=nine_router.id,
+                                    fallback_model_id=nr_gpt_model.id,
+                                    priority=1,
+                                )
                             elif p.required_capability == "text_generation":
                                 await prof_reg.set_routing_rule(
                                     session,
@@ -422,6 +519,116 @@ class ProviderRegistry:
                                     fallback_model_id=oai_model.id,
                                     priority=1,
                                 )
+                except (IntegrityError, ValidationConflictError):
+                    pass
+            else:
+                # Seed initial routing on newly added default profiles for existing tenants
+                try:
+                    async with session.begin_nested():
+                        nr = next((p for p in existing if p.vendor == "9router"), None)
+                        jev_existing = next((p for p in existing if p.vendor == "jev"), None)
+                        if nr is not None:
+                            nr_keys = {m.model_key: m for m in nr.models}
+                            s = self._settings
+                            glm_key = (
+                                (s.nine_router_default_model or "").strip() if s else ""
+                            ) or "glm-5.3-abliterated"
+                            for mk, disp, lat in (
+                                (glm_key, f"9Router Default ({glm_key})", 1200),
+                                ("Claude-Gemini", "9Router Claude-Gemini (Structured JSON)", 850),
+                                ("Claude-GPT", "9Router Claude-GPT (Text Generation)", 1500),
+                            ):
+                                if mk not in nr_keys:
+                                    nr_keys[mk] = await model_reg.register_model(
+                                        session,
+                                        tenant_id=tenant_id,
+                                        provider_id=nr.id,
+                                        model_key=mk,
+                                        display_name=disp,
+                                        capabilities=[
+                                            "text_generation",
+                                            "reasoning",
+                                            "structured_extraction",
+                                            "classification",
+                                            "decision_making",
+                                            "scoring_ranking",
+                                        ],
+                                        avg_latency_ms=lat,
+                                        quality_tier=4,
+                                    )
+                            glm_m = nr_keys.get(glm_key)
+                            gem_m = nr_keys.get("Claude-Gemini")
+                            gpt_m = nr_keys.get("Claude-GPT")
+                            for p in profiles:
+                                if p.routing_rules:
+                                    continue
+                                if p.task_key == "structured_generation" and glm_m and gem_m:
+                                    await prof_reg.set_routing_rule(
+                                        session,
+                                        tenant_id=tenant_id,
+                                        task_profile_id=p.id,
+                                        provider_id=nr.id,
+                                        model_id=glm_m.id,
+                                        priority=1,
+                                        is_default=True,
+                                    )
+                                    await prof_reg.set_fallback_rule(
+                                        session,
+                                        tenant_id=tenant_id,
+                                        task_profile_id=p.id,
+                                        from_provider_id=nr.id,
+                                        fallback_provider_id=nr.id,
+                                        fallback_model_id=gem_m.id,
+                                        priority=1,
+                                    )
+                                elif (
+                                    p.task_key in ("content_generation", "keyword_research")
+                                    and glm_m
+                                    and gpt_m
+                                ):
+                                    await prof_reg.set_routing_rule(
+                                        session,
+                                        tenant_id=tenant_id,
+                                        task_profile_id=p.id,
+                                        provider_id=nr.id,
+                                        model_id=glm_m.id,
+                                        priority=1,
+                                        is_default=True,
+                                    )
+                                    await prof_reg.set_fallback_rule(
+                                        session,
+                                        tenant_id=tenant_id,
+                                        task_profile_id=p.id,
+                                        from_provider_id=nr.id,
+                                        fallback_provider_id=nr.id,
+                                        fallback_model_id=gpt_m.id,
+                                        priority=1,
+                                    )
+                                elif (
+                                    p.required_capability
+                                    in ("classification", "decision_making", "scoring_ranking")
+                                    and jev_existing
+                                    and glm_m
+                                ):
+                                    jm = jev_existing.models[0] if jev_existing.models else None
+                                    await prof_reg.set_routing_rule(
+                                        session,
+                                        tenant_id=tenant_id,
+                                        task_profile_id=p.id,
+                                        provider_id=jev_existing.id,
+                                        model_id=jm.id if jm else None,
+                                        priority=1,
+                                        is_default=True,
+                                    )
+                                    await prof_reg.set_fallback_rule(
+                                        session,
+                                        tenant_id=tenant_id,
+                                        task_profile_id=p.id,
+                                        from_provider_id=jev_existing.id,
+                                        fallback_provider_id=nr.id,
+                                        fallback_model_id=glm_m.id,
+                                        priority=1,
+                                    )
                 except (IntegrityError, ValidationConflictError):
                     pass
             await session.commit()
@@ -502,6 +709,15 @@ class ModelRegistry:
         q = q.order_by(AIModel.quality_tier.desc(), AIModel.display_name.asc())
         res = await session.execute(q)
         return list(res.scalars().all())
+
+    async def get_model(self, session: AsyncSession, tenant_id: str, model_id: str) -> AIModel:
+        res = await session.execute(
+            select(AIModel).where(AIModel.id == model_id, AIModel.tenant_id == tenant_id)
+        )
+        model = res.scalar_one_or_none()
+        if model is None:
+            raise EntityNotFoundError(f"Model '{model_id}' not found")
+        return model
 
 
 class TaskProfileRegistry:
@@ -664,3 +880,101 @@ class TaskProfileRegistry:
         session.add(rule)
         await session.flush()
         return rule
+
+    async def configure_task_routing(
+        self,
+        session: AsyncSession,
+        *,
+        tenant_id: str,
+        task_profile_id: str,
+        primary_provider_id: str | None = None,
+        primary_model_id: str | None = None,
+        fallback_enabled: bool | None = None,
+        fallback_provider_id: str | None = None,
+        fallback_model_id: str | None = None,
+    ) -> AITaskProfile:
+        """Atomically validates and updates primary routing and fallback rules for a task."""
+        res = await session.execute(
+            select(AITaskProfile)
+            .options(
+                selectinload(AITaskProfile.routing_rules),
+                selectinload(AITaskProfile.fallback_rules),
+            )
+            .execution_options(populate_existing=True)
+            .where(AITaskProfile.id == task_profile_id, AITaskProfile.tenant_id == tenant_id)
+        )
+        profile = res.scalar_one_or_none()
+        if profile is None:
+            raise EntityNotFoundError(f"Task profile '{task_profile_id}' not found")
+
+        if primary_provider_id is not None:
+            await self._validate_provider_capability(
+                session,
+                tenant_id=tenant_id,
+                provider_id=primary_provider_id,
+                model_id=primary_model_id,
+                required_capability=profile.required_capability,
+            )
+            sorted_rules = sorted(
+                profile.routing_rules, key=lambda r: (not r.is_default, r.priority)
+            )
+            if sorted_rules:
+                primary_rule = sorted_rules[0]
+                primary_rule.provider_id = primary_provider_id
+                primary_rule.model_id = primary_model_id
+                primary_rule.is_default = True
+                primary_rule.is_enabled = True
+                primary_rule.priority = 1
+            else:
+                session.add(
+                    AIRoutingRule(
+                        tenant_id=tenant_id,
+                        task_profile_id=task_profile_id,
+                        provider_id=primary_provider_id,
+                        model_id=primary_model_id,
+                        priority=1,
+                        is_default=True,
+                        is_enabled=True,
+                    )
+                )
+
+        if fallback_provider_id is not None:
+            await self._validate_provider_capability(
+                session,
+                tenant_id=tenant_id,
+                provider_id=fallback_provider_id,
+                model_id=fallback_model_id,
+                required_capability=profile.required_capability,
+            )
+            active_primary_pid = primary_provider_id or (
+                profile.routing_rules[0].provider_id if profile.routing_rules else None
+            )
+            sorted_fb = sorted(profile.fallback_rules, key=lambda r: r.priority)
+            if sorted_fb:
+                fb_rule = sorted_fb[0]
+                fb_rule.from_provider_id = active_primary_pid
+                fb_rule.fallback_provider_id = fallback_provider_id
+                fb_rule.fallback_model_id = fallback_model_id
+                fb_rule.priority = 1
+                if fallback_enabled is not None:
+                    fb_rule.is_enabled = fallback_enabled
+            else:
+                session.add(
+                    AIFallbackRule(
+                        tenant_id=tenant_id,
+                        task_profile_id=task_profile_id,
+                        from_provider_id=active_primary_pid,
+                        fallback_provider_id=fallback_provider_id,
+                        fallback_model_id=fallback_model_id,
+                        priority=1,
+                        is_enabled=True if fallback_enabled is None else fallback_enabled,
+                    )
+                )
+        elif fallback_enabled is not None:
+            for fb_rule in profile.fallback_rules:
+                fb_rule.is_enabled = fallback_enabled
+
+        await session.flush()
+        reloaded = await self.get_profile_by_key(session, tenant_id, profile.task_key)
+        assert reloaded is not None
+        return reloaded

@@ -424,6 +424,16 @@ export interface AiRequestLogDto {
   created_at: string;
 }
 
+export interface AiAuditLogDto {
+  id: string;
+  event_type: string;
+  aggregate_type: string;
+  aggregate_id: string;
+  actor: string;
+  payload: Record<string, unknown>;
+  occurred_at: string;
+}
+
 export const icpeClient = {
   async health() {
     return request<{
@@ -866,9 +876,17 @@ export const icpeClient = {
     });
   },
 
-  async testAiProvider(providerId: string) {
+  async testAiProvider(providerId: string, modelId?: string) {
+    const q = modelId ? `?model_id=${encodeURIComponent(modelId)}` : "";
     return request<{ ok: boolean; status: string; message: string; latency_ms: number }>(
-      `/ai/providers/${providerId}/test`,
+      `/ai/providers/${providerId}/test${q}`,
+      { method: "POST" },
+    );
+  },
+
+  async testAiModel(modelId: string) {
+    return request<{ ok: boolean; status: string; message: string; latency_ms: number }>(
+      `/ai/models/${modelId}/test`,
       { method: "POST" },
     );
   },
@@ -899,6 +917,11 @@ export const icpeClient = {
       routing_preference?: AiTaskProfileDto["routing_preference"];
       confidence_threshold?: number;
       max_budget_usd_daily?: number;
+      primary_provider_id?: string;
+      primary_model_id?: string | null;
+      fallback_enabled?: boolean;
+      fallback_provider_id?: string;
+      fallback_model_id?: string | null;
     },
   ): Promise<AiTaskProfileDto> {
     return request<AiTaskProfileDto>(`/ai/task-profiles/${profileId}`, {
@@ -938,5 +961,9 @@ export const icpeClient = {
 
   async listAiLogs(limit = 30): Promise<AiRequestLogDto[]> {
     return request<AiRequestLogDto[]>(`/ai/logs?limit=${limit}`);
+  },
+
+  async listAiAuditLogs(limit = 30): Promise<AiAuditLogDto[]> {
+    return request<AiAuditLogDto[]>(`/ai/audit-logs?limit=${limit}`);
   },
 };
