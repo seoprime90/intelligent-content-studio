@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import threading
 import time
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
@@ -160,7 +161,170 @@ async def test_argon2_semaphore_overload_raises_timeout(
                 hasher.verify_dummy("pass-two"),
             )
     finally:
-        hasher.close()
+        await hasher.aclose()
+
+
+async def test_cancellation_holds_permit_until_thread_finishes_and_bounds_concurrency(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    hasher = BoundedArgon2idHasher(
+        memory_cost_kib=19456,
+        time_cost=2,
+        parallelism=1,
+        max_concurrency=2,
+        queue_timeout_seconds=0.05,
+    )
+    lock = threading.Lock()
+    two_started = threading.Event()
+    allow_finish = threading.Event()
+    started_count = 0
+    active_count = 0
+    max_active_seen = 0
+
+    def blocking_verify(_h: str, _p: str) -> bool:
+        nonlocal started_count, active_count, max_active_seen
+        with lock:
+            started_count += 1
+            active_count += 1
+            max_active_seen = max(max_active_seen, active_count)
+            if started_count == 2:
+                two_started.set()
+        try:
+            allow_finish.wait(timeout=5.0)
+            return False
+        finally:
+            with lock:
+                active_count -= 1
+
+    monkeypatch.setattr(hasher, "_verify_sync", blocking_verify)
+    try:
+        sem = hasher._get_semaphore()
+        assert sem._value == 2
+
+        t1 = asyncio.create_task(hasher.verify_dummy("pw-1"))
+        t2 = asyncio.create_task(hasher.verify_dummy("pw-2"))
+        assert await asyncio.to_thread(two_started.wait, 2.0)
+        assert sem._value == 0
+
+        # Cancel both awaiting coroutines while both worker threads are still blocked.
+        t1.cancel()
+        t2.cancel()
+        for t in (t1, t2):
+            with pytest.raises(asyncio.CancelledError):
+                await t
+
+        # Permits must stay occupied until worker threads actually exit!
+        assert sem.locked() is True
+        assert sem._value == 0
+
+        # Submitting additional requests while threads are active cannot bypass concurrency;
+        # they fail with PasswordHasherOverloadedError and never enter the executor.
+        r1, r2 = await asyncio.gather(
+            hasher.verify_dummy("pw-3"),
+            hasher.verify_dummy("pw-4"),
+            return_exceptions=True,
+        )
+        assert isinstance(r1, PasswordHasherOverloadedError)
+        assert isinstance(r2, PasswordHasherOverloadedError)
+        assert started_count == 2
+        assert max_active_seen == 2
+
+        # Repeated cancellation storm during occupied slots also cannot grow queued work.
+        storm_tasks = [asyncio.create_task(hasher.verify_dummy(f"storm-{i}")) for i in range(20)]
+        await asyncio.sleep(0.01)
+        for st in storm_tasks:
+            st.cancel()
+        storm_outcomes = await asyncio.gather(*storm_tasks, return_exceptions=True)
+        assert all(
+            isinstance(o, (asyncio.CancelledError, PasswordHasherOverloadedError))
+            for o in storm_outcomes
+        )
+        assert started_count == 2
+        assert max_active_seen == 2
+        assert hasher._executor._work_queue.qsize() == 0
+
+        # Unblock worker threads and wait for event-loop callbacks to release permits once.
+        allow_finish.set()
+        for _ in range(50):
+            if sem._value == 2 and active_count == 0:
+                break
+            await asyncio.sleep(0.01)
+        assert active_count == 0
+        assert sem._value == 2
+
+        # Fresh work runs cleanly using restored capacity.
+        assert await hasher.verify_dummy("pw-after") is False
+        assert started_count == 3
+        assert sem._value == 2
+    finally:
+        allow_finish.set()
+        await hasher.aclose()
+
+
+async def test_executor_exceptions_and_graceful_aclose_release_permits_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    hasher = BoundedArgon2idHasher(
+        memory_cost_kib=19456,
+        time_cost=2,
+        parallelism=1,
+        max_concurrency=1,
+        queue_timeout_seconds=0.2,
+    )
+    entered = threading.Event()
+    allow_raise = threading.Event()
+    mode = "raise_sync"
+
+    def faulty_verify(_h: str, _p: str) -> bool:
+        entered.set()
+        if mode == "wait_then_raise":
+            allow_raise.wait(timeout=5.0)
+        raise RuntimeError("synthetic thread failure")
+
+    monkeypatch.setattr(hasher, "_verify_sync", faulty_verify)
+    sem = hasher._get_semaphore()
+
+    # 1. Uncancelled executor exception propagates and releases capacity exactly once.
+    with pytest.raises(RuntimeError, match="synthetic thread failure"):
+        await hasher.verify_dummy("pw-exc-1")
+    assert sem._value == 1
+
+    # 2. Cancelled caller whose executor thread subsequently raises still releases exact once.
+    mode = "wait_then_raise"
+    entered.clear()
+    task_cancel_exc = asyncio.create_task(hasher.verify_dummy("pw-exc-2"))
+    assert await asyncio.to_thread(entered.wait, 2.0)
+    task_cancel_exc.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task_cancel_exc
+    assert sem._value == 0
+
+    allow_raise.set()
+    for _ in range(50):
+        if sem._value == 1:
+            break
+        await asyncio.sleep(0.01)
+    assert sem._value == 1
+
+    # 3. Graceful aclose() waits for active worker thread completion without leaking permits
+    # and rejects subsequent submissions cleanly.
+    entered.clear()
+    allow_raise.clear()
+    in_flight = asyncio.create_task(hasher.verify_dummy("pw-shutdown"))
+    assert await asyncio.to_thread(entered.wait, 2.0)
+
+    close_task = asyncio.create_task(hasher.aclose())
+    await asyncio.sleep(0.01)
+    assert close_task.done() is False
+
+    with pytest.raises(PasswordHasherOverloadedError):
+        await hasher.verify_dummy("pw-rejected-during-shutdown")
+
+    allow_raise.set()
+    await close_task
+    with pytest.raises(RuntimeError, match="synthetic thread failure"):
+        await in_flight
+    assert sem._value == 1
 
 
 # ---------------------------------------------------------------------------

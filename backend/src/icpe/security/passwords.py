@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import functools
 import secrets
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from typing import ParamSpec, TypeVar
 from weakref import WeakKeyDictionary
 
@@ -71,6 +73,7 @@ class BoundedArgon2idHasher:
 
         self._max_concurrency = max_concurrency
         self._queue_timeout_seconds = queue_timeout_seconds
+        self._closed = False
         self._hasher = argon2.PasswordHasher(
             time_cost=time_cost,
             memory_cost=memory_cost_kib,
@@ -140,6 +143,16 @@ class BoundedArgon2idHasher:
     async def _run_bounded(
         self, fn: Callable[_P, _R], /, *args: _P.args, **kwargs: _P.kwargs
     ) -> _R:
+        """Execute `fn` in the bounded executor while holding its permit until thread exit.
+
+        Cancelling the awaiting coroutine immediately raises `CancelledError` to the caller
+        without releasing the semaphore permit early; the permit is released on the owning
+        event loop strictly via the underlying `concurrent.futures.Future` completion callback
+        after the executor operation itself returns or raises.
+        """
+        if self._closed:
+            raise PasswordHasherOverloadedError("Password hasher is shutting down.")
+
         sem = self._get_semaphore()
         try:
             await asyncio.wait_for(sem.acquire(), timeout=self._queue_timeout_seconds)
@@ -147,11 +160,50 @@ class BoundedArgon2idHasher:
             raise PasswordHasherOverloadedError(
                 "Password verification capacity temporarily exhausted."
             ) from exc
-        try:
-            loop = asyncio.get_running_loop()
-            return await loop.run_in_executor(self._executor, lambda: fn(*args, **kwargs))
-        finally:
-            sem.release()
 
-    def close(self) -> None:
-        self._executor.shutdown(wait=False)
+        if self._closed:
+            sem.release()
+            raise PasswordHasherOverloadedError("Password hasher is shutting down.")
+
+        loop = asyncio.get_running_loop()
+        async_fut: asyncio.Future[_R] = loop.create_future()
+        work = functools.partial(fn, *args, **kwargs)
+
+        try:
+            thread_fut: Future[_R] = self._executor.submit(work)
+        except RuntimeError as exc:
+            sem.release()
+            raise PasswordHasherOverloadedError("Password hasher executor is unavailable.") from exc
+
+        def _finish_on_loop(done_cf: Future[_R]) -> None:
+            try:
+                if done_cf.cancelled():
+                    if not async_fut.done():
+                        async_fut.cancel()
+                    return
+                exc = done_cf.exception()
+                if exc is not None:
+                    if not async_fut.done():
+                        async_fut.set_exception(exc)
+                elif not async_fut.done():
+                    async_fut.set_result(done_cf.result())
+            finally:
+                # Ownership of the permit transfers strictly to this callback once submitted,
+                # so normal completion, executor exceptions, and cancelled callers release once.
+                sem.release()
+
+        def _on_thread_done(done_cf: Future[_R]) -> None:
+            with contextlib.suppress(RuntimeError):
+                loop.call_soon_threadsafe(_finish_on_loop, done_cf)
+
+        thread_fut.add_done_callback(_on_thread_done)
+        return await async_fut
+
+    def close(self, *, wait: bool = True) -> None:
+        self._closed = True
+        self._executor.shutdown(wait=wait, cancel_futures=True)
+
+    async def aclose(self) -> None:
+        """Gracefully stop accepting new hashes and wait for in-flight executor threads."""
+        self._closed = True
+        await asyncio.to_thread(self._executor.shutdown, True, cancel_futures=True)
