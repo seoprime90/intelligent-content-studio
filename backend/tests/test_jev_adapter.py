@@ -15,7 +15,7 @@ from icpe.ai import (
     ProviderTimeoutError,
     ScoreQuestion,
 )
-from icpe.ai.adapters import JevDecisionAdapter
+from icpe.ai.adapters import JevDecisionAdapter, NineRouterProviderAdapter
 
 
 @pytest.mark.asyncio
@@ -142,3 +142,80 @@ async def test_jev_rate_limit_and_timeout_handling() -> None:
                 state="query",
                 questions={"q": NoulQuestion(instructions="Yes?")},
             )
+
+
+@pytest.mark.asyncio
+async def test_jev_dict_legend_and_nine_router_stream_false_json_fences() -> None:
+    jev = JevDecisionAdapter(api_key="jev-secret-key")
+    with respx.mock() as mock:
+        mock.post("https://api.typesafe.ai/v1/systemone").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "model": "jev-1.14.0",
+                    "answers": {
+                        "sc": {
+                            "type": "score",
+                            "score": 1.85,
+                            "confidence": 0.88,
+                            "legend": {"0": "0 - Unrelated", "1": "1 - Weak", "2": "2 - Exact"},
+                            "probabilities": {"0": 0.05, "1": 0.05, "2": 0.9},
+                        }
+                    },
+                },
+            )
+        )
+        res = await jev.decide(
+            model_key="jev-latest",
+            state={"keyword": "کابل درایو تست"},
+            questions={
+                "sc": ScoreQuestion(
+                    instructions="Rate", criteria=["0 - Unrelated", "1 - Weak", "2 - Exact"]
+                )
+            },
+        )
+        assert res.scores["sc"].legend == ["0 - Unrelated", "1 - Weak", "2 - Exact"]
+
+    nr = NineRouterProviderAdapter(
+        api_key="nr-key",
+        base_url="https://router.example/v1",
+        default_model="Claude-Gemini",
+    )
+    with respx.mock() as mock:
+        route = mock.post("https://router.example/v1/chat/completions").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "model": "gemini-3-flash",
+                    "choices": [
+                        {
+                            "message": {
+                                "role": "assistant",
+                                "content": (
+                                    '```json\n{"intent": "informational", "confidence": 0.95}\n```'
+                                ),
+                            }
+                        }
+                    ],
+                    "usage": {"prompt_tokens": 100, "completion_tokens": 12},
+                },
+            )
+        )
+        out = await nr.generate_text(
+            model_key="Claude-Gemini",
+            system_prompt="Return JSON",
+            user_prompt="test",
+            json_mode=True,
+        )
+        assert out.parsed_json == {"intent": "informational", "confidence": 0.95}
+        assert (
+            b'"stream":false' in route.calls[0].request.content
+            or b'"stream": false' in route.calls[0].request.content
+        )
+
+    with respx.mock() as mock:
+        mock.post("https://router.example/v1/chat/completions").mock(
+            side_effect=httpx.ReadTimeout("")
+        )
+        with pytest.raises(ProviderTimeoutError, match="ReadTimeout"):
+            await nr.generate_text(model_key="Claude-Gemini", system_prompt="s", user_prompt="u")

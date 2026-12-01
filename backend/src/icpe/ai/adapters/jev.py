@@ -135,14 +135,19 @@ class JevDecisionAdapter:
                 }
             return payload
         if isinstance(q, ChoiceQuestion):
-            if not q.criteria or len(q.criteria) > 255:
+            criteria_dict = (
+                dict(q.criteria)
+                if isinstance(q.criteria, dict)
+                else {str(opt): str(opt) for opt in q.criteria}
+            )
+            if not criteria_dict or len(criteria_dict) > 255:
                 raise IncompatibleCapabilityError(
                     "Jev Choice requires between 1 and 255 criteria options"
                 )
             return {
                 "type": "choice",
                 "instructions": q.instructions,
-                "criteria": q.criteria,
+                "criteria": criteria_dict,
             }
         if isinstance(q, ScoreQuestion):
             if len(q.criteria) < 2 or len(q.criteria) > 10:
@@ -264,7 +269,19 @@ class JevDecisionAdapter:
                 val = float(item["score"])
                 probs = {str(k): float(v) for k, v in (item.get("probabilities") or {}).items()}
                 conf = float(item.get("confidence", 0.5))
-                legend = [str(x) for x in (item.get("legend") or [])]
+                raw_legend = item.get("legend")
+                if isinstance(raw_legend, dict):
+                    legend = [
+                        str(raw_legend[k])
+                        for k in sorted(
+                            raw_legend.keys(),
+                            key=lambda x: (0, int(x)) if str(x).isdigit() else (1, str(x)),
+                        )
+                    ]
+                elif isinstance(raw_legend, list):
+                    legend = [str(x) for x in raw_legend]
+                else:
+                    legend = []
                 scores[key] = ScoreAnswer(
                     score=val,
                     confidence=max(0.0, min(1.0, conf)),

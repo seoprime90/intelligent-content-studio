@@ -78,7 +78,7 @@ class OpenAICompatibleAdapter:
                 message=f"{self.vendor} base URL or API key not configured",
             )
         t0 = time.monotonic()
-        client = self._external_client or httpx.AsyncClient(timeout=8.0)
+        client = self._external_client or httpx.AsyncClient(timeout=15.0)
         owns = self._external_client is None
         try:
             resp = await client.get(
@@ -97,10 +97,11 @@ class OpenAICompatibleAdapter:
                 latency_ms=ms,
             )
         except httpx.HTTPError as exc:
+            detail = str(exc) or type(exc).__name__
             return ProviderHealthResult(
                 ok=False,
                 status="error",
-                message=f"{self.vendor} connection error: {exc}",
+                message=f"{self.vendor} connection error: {detail}",
                 latency_ms=int((time.monotonic() - t0) * 1000),
             )
         finally:
@@ -122,6 +123,7 @@ class OpenAICompatibleAdapter:
 
         payload: dict[str, Any] = {
             "model": model_key or self._default_model,
+            "stream": False,
             "temperature": temperature,
             "messages": [
                 {"role": "system", "content": system_prompt},
@@ -159,9 +161,11 @@ class OpenAICompatibleAdapter:
                 )
             data = resp.json()
         except httpx.TimeoutException as exc:
-            raise ProviderTimeoutError(f"{self.vendor} timed out: {exc}") from exc
+            detail = str(exc) or type(exc).__name__
+            raise ProviderTimeoutError(f"{self.vendor} timed out: {detail}") from exc
         except httpx.HTTPError as exc:
-            raise AIProviderError(f"{self.vendor} HTTP error: {exc}", retryable=True) from exc
+            detail = str(exc) or type(exc).__name__
+            raise AIProviderError(f"{self.vendor} HTTP error: {detail}", retryable=True) from exc
         except ValueError as exc:
             raise MalformedProviderOutputError(f"{self.vendor} returned non-JSON body") from exc
         finally:
@@ -175,8 +179,16 @@ class OpenAICompatibleAdapter:
 
         parsed_json: dict[str, Any] | None = None
         if json_mode:
+            cleaned = text.strip()
+            if cleaned.startswith("```"):
+                lines = cleaned.splitlines()
+                if lines and lines[0].startswith("```"):
+                    lines = lines[1:]
+                if lines and lines[-1].strip() == "```":
+                    lines = lines[:-1]
+                cleaned = "\n".join(lines).strip()
             try:
-                obj = json.loads(text)
+                obj = json.loads(cleaned)
                 if not isinstance(obj, dict):
                     raise MalformedProviderOutputError("Expected JSON object in completion")
                 parsed_json = obj
