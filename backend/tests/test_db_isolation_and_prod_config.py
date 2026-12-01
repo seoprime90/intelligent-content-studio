@@ -2,17 +2,57 @@
 
 from __future__ import annotations
 
+import asyncio
+import json
 import os
+import uuid
+from collections.abc import AsyncGenerator, AsyncIterator
+from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import cast
 
+import asyncpg  # type: ignore[import-untyped]
+import psycopg
 import pytest
+from alembic import command
+from alembic.config import Config
 from cryptography.fernet import Fernet
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives.serialization import (
+    Encoding,
+    NoEncryption,
+    PrivateFormat,
+    PublicFormat,
+)
 from pydantic import ValidationError
+from sqlalchemy import text
+from sqlalchemy.engine import make_url
+from sqlalchemy.exc import DBAPIError
+from sqlalchemy.exc import TimeoutError as SQLAlchemyTimeoutError
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from icpe.api.deps import get_vault
-from icpe.config import DEFAULT_DEV_JWT_SECRET, Settings, get_settings, validate_test_database_url
+from icpe.config import (
+    DEFAULT_DEV_JWT_SECRET,
+    Settings,
+    derive_sync_database_url,
+    get_settings,
+    validate_test_database_url,
+)
+from icpe.db.session import dispose_engine, get_auth_db, get_auth_engine, get_engine
 from icpe.main import create_app
 from icpe.security.secrets import CredentialVault
+
+
+def _generate_ed25519_env(kid: str = "prod-k1") -> tuple[str, str, str]:
+    priv = Ed25519PrivateKey.generate()
+    priv_pem = priv.private_bytes(Encoding.PEM, PrivateFormat.PKCS8, NoEncryption()).decode("utf-8")
+    pub_pem = (
+        priv.public_key()
+        .public_bytes(Encoding.PEM, PublicFormat.SubjectPublicKeyInfo)
+        .decode("utf-8")
+    )
+    return kid, priv_pem, json.dumps({kid: pub_pem})
 
 
 @pytest.mark.parametrize(
@@ -160,12 +200,18 @@ def test_production_create_app_fails_closed_on_incomplete_env(
 
 def test_production_valid_config_and_vault_succeed(monkeypatch: pytest.MonkeyPatch) -> None:
     fernet_key = Fernet.generate_key().decode("utf-8")
+    kid, priv_pem, vkeys_json = _generate_ed25519_env()
+    auth_db_url = "postgresql+asyncpg://icpe_auth_login:strong-prod-pass-123@db:5432/icpe_prod"
     settings = Settings(
         _env_file=None,
         icpe_env="production",
         icpe_auth_mode="bearer_jwt",
         icpe_jwt_secret="prod-verified-jwt-secret-minimum-32-chars",
         icpe_credential_encryption_key=fernet_key,
+        icpe_auth_database_url=auth_db_url,
+        icpe_jwt_active_kid=kid,
+        icpe_jwt_private_key_pem=priv_pem,
+        icpe_jwt_verification_keys=vkeys_json,
     )
     vault = get_vault(settings)
     assert vault.is_ephemeral is False
@@ -177,6 +223,10 @@ def test_production_valid_config_and_vault_succeed(monkeypatch: pytest.MonkeyPat
     monkeypatch.setenv("ICPE_AUTH_MODE", "bearer_jwt")
     monkeypatch.setenv("ICPE_JWT_SECRET", "prod-verified-jwt-secret-minimum-32-chars")
     monkeypatch.setenv("ICPE_CREDENTIAL_ENCRYPTION_KEY", fernet_key)
+    monkeypatch.setenv("ICPE_AUTH_DATABASE_URL", auth_db_url)
+    monkeypatch.setenv("ICPE_JWT_ACTIVE_KID", kid)
+    monkeypatch.setenv("ICPE_JWT_PRIVATE_KEY_PEM", priv_pem)
+    monkeypatch.setenv("ICPE_JWT_VERIFICATION_KEYS", vkeys_json)
     get_settings.cache_clear()
     try:
         app = create_app()
@@ -184,7 +234,14 @@ def test_production_valid_config_and_vault_succeed(monkeypatch: pytest.MonkeyPat
     finally:
         monkeypatch.setenv("ICPE_ENV", "test")
         monkeypatch.setenv("ICPE_AUTH_MODE", "dev_header")
-        monkeypatch.delenv("ICPE_CREDENTIAL_ENCRYPTION_KEY", raising=False)
+        for var in (
+            "ICPE_CREDENTIAL_ENCRYPTION_KEY",
+            "ICPE_AUTH_DATABASE_URL",
+            "ICPE_JWT_ACTIVE_KID",
+            "ICPE_JWT_PRIVATE_KEY_PEM",
+            "ICPE_JWT_VERIFICATION_KEYS",
+        ):
+            monkeypatch.delenv(var, raising=False)
         get_settings.cache_clear()
 
 
@@ -199,4 +256,357 @@ def test_credential_vault_disallow_ephemeral_raises() -> None:
 def test_dev_defaults_still_work_without_production_secrets() -> None:
     dev_settings = Settings(_env_file=None, icpe_env="development")
     assert dev_settings.icpe_auth_mode == "dev_header"
+    assert dev_settings.icpe_jwt_leeway_seconds == 10
     assert get_vault(dev_settings).is_ephemeral is True
+
+
+@pytest.mark.parametrize("bad_leeway", [-1, 16, 60])
+def test_leeway_bounds_enforced_globally(bad_leeway: int) -> None:
+    with pytest.raises(ValidationError, match="ICPE_JWT_LEEWAY_SECONDS"):
+        Settings(_env_file=None, icpe_env="development", icpe_jwt_leeway_seconds=bad_leeway)
+
+
+def test_production_config_rejects_missing_or_insecure_auth_db_url() -> None:
+    fernet_key = Fernet.generate_key().decode("utf-8")
+    kid, priv_pem, vkeys_json = _generate_ed25519_env()
+    with pytest.raises(ValidationError, match="ICPE_AUTH_DATABASE_URL"):
+        Settings(
+            _env_file=None,
+            icpe_env="production",
+            icpe_auth_mode="bearer_jwt",
+            icpe_jwt_secret="prod-verified-jwt-secret-minimum-32-chars",
+            icpe_credential_encryption_key=fernet_key,
+            icpe_auth_database_url="",
+            icpe_jwt_active_kid=kid,
+            icpe_jwt_private_key_pem=priv_pem,
+            icpe_jwt_verification_keys=vkeys_json,
+        )
+
+    secret_db_url = "postgresql+asyncpg://icpe_auth_login:icpe_dev_password@db:5432/icpe_prod"
+    with pytest.raises(ValidationError, match="ICPE_AUTH_DATABASE_URL") as exc_info:
+        Settings(
+            _env_file=None,
+            icpe_env="production",
+            icpe_auth_mode="bearer_jwt",
+            icpe_jwt_secret="prod-verified-jwt-secret-minimum-32-chars",
+            icpe_credential_encryption_key=fernet_key,
+            icpe_auth_database_url=secret_db_url,
+            icpe_jwt_active_kid=kid,
+            icpe_jwt_private_key_pem=priv_pem,
+            icpe_jwt_verification_keys=vkeys_json,
+        )
+    assert "icpe_dev_password" not in str(exc_info.value)
+
+
+def test_production_config_rejects_missing_or_mismatched_ed25519_keys() -> None:
+    fernet_key = Fernet.generate_key().decode("utf-8")
+    kid, priv_pem, _ = _generate_ed25519_env("k1")
+    _, _, mismatched_vkeys = _generate_ed25519_env("k1")
+    auth_db_url = "postgresql+asyncpg://icpe_auth_login:strong-prod-pass-123@db:5432/icpe_prod"
+
+    with pytest.raises(ValidationError, match="does not match"):
+        Settings(
+            _env_file=None,
+            icpe_env="production",
+            icpe_auth_mode="bearer_jwt",
+            icpe_jwt_secret="prod-verified-jwt-secret-minimum-32-chars",
+            icpe_credential_encryption_key=fernet_key,
+            icpe_auth_database_url=auth_db_url,
+            icpe_jwt_active_kid=kid,
+            icpe_jwt_private_key_pem=priv_pem,
+            icpe_jwt_verification_keys=mismatched_vkeys,
+        )
+
+    with pytest.raises(ValidationError, match="ICPE_JWT_ACTIVE_KID") as exc_info:
+        Settings(
+            _env_file=None,
+            icpe_env="production",
+            icpe_auth_mode="bearer_jwt",
+            icpe_jwt_secret="prod-verified-jwt-secret-minimum-32-chars",
+            icpe_credential_encryption_key=fernet_key,
+            icpe_auth_database_url=auth_db_url,
+            icpe_jwt_active_kid="",
+            icpe_jwt_private_key_pem=priv_pem,
+            icpe_jwt_verification_keys=mismatched_vkeys,
+        )
+    assert "PRIVATE KEY" not in str(exc_info.value)
+
+
+# ---------------------------------------------------------------------------
+# PostgreSQL 17 Auth DB Pool & icpe_auth_login Role Isolation (Tracks A & B)
+# ---------------------------------------------------------------------------
+
+_BACKEND_DIR = Path(__file__).resolve().parents[1]
+
+
+@asynccontextmanager
+async def _isolated_0004_auth_login_env(
+    base_test_url: str,
+) -> AsyncIterator[tuple[str, str, str]]:
+    """Provision an isolated 0004-migrated PG17 DB + ephemeral `icpe_auth_login` principal."""
+    parsed = make_url(validate_test_database_url(base_test_url))
+    base_db = parsed.database or "icpe_test"
+    suffix = uuid.uuid4().hex[:8]
+    isolated_db = f"{base_db}_auth02iso_{suffix}_test"
+    login_role = f"icpe_auth_login_{suffix}"
+    login_pw = f"AuthLogin_{uuid.uuid4().hex}!"
+
+    admin_sync_url = parsed.set(drivername="postgresql").render_as_string(hide_password=False)
+    mig_async_url = parsed.set(database=isolated_db).render_as_string(hide_password=False)
+    mig_sync_url = derive_sync_database_url(mig_async_url)
+    auth_async_url = parsed.set(
+        database=isolated_db, username=login_role, password=login_pw
+    ).render_as_string(hide_password=False)
+    auth_native_dsn = auth_async_url.replace("postgresql+asyncpg://", "postgresql://", 1)
+
+    def _setup() -> None:
+        with psycopg.connect(admin_sync_url, autocommit=True) as conn:
+            conn.execute(f"DROP DATABASE IF EXISTS {isolated_db} WITH (FORCE)")
+            conn.execute(f"CREATE DATABASE {isolated_db}")
+
+        prev_url = os.environ.get("DATABASE_URL")
+        prev_sync = os.environ.get("DATABASE_URL_SYNC")
+        try:
+            os.environ["DATABASE_URL"] = mig_async_url
+            os.environ["DATABASE_URL_SYNC"] = mig_sync_url
+            get_settings.cache_clear()
+            cfg = Config(str(_BACKEND_DIR / "alembic.ini"))
+            cfg.set_main_option("script_location", str(_BACKEND_DIR / "alembic"))
+            command.upgrade(cfg, "head")
+        finally:
+            if prev_url is None:
+                os.environ.pop("DATABASE_URL", None)
+            else:
+                os.environ["DATABASE_URL"] = prev_url
+            if prev_sync is None:
+                os.environ.pop("DATABASE_URL_SYNC", None)
+            else:
+                os.environ["DATABASE_URL_SYNC"] = prev_sync
+            get_settings.cache_clear()
+
+        mig_raw_sync = mig_sync_url.replace("postgresql+psycopg://", "postgresql://")
+        with psycopg.connect(mig_raw_sync) as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    f"""
+                    CREATE ROLE {login_role}
+                        LOGIN PASSWORD '{login_pw}'
+                        NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS INHERIT;
+                    GRANT CONNECT ON DATABASE {isolated_db} TO {login_role};
+                    GRANT icpe_auth_lookup TO {login_role}
+                        WITH INHERIT TRUE, SET FALSE, ADMIN FALSE;
+                    INSERT INTO tenants (id, name, status)
+                    VALUES ('ten_alpha', 'Tenant Alpha', 'active'),
+                           ('ten_beta', 'Tenant Beta', 'active');
+                    INSERT INTO users (
+                        id, email, display_name, status, is_platform_admin,
+                        must_change_password, token_version, failed_login_attempts
+                    )
+                    VALUES (
+                        'usr_alpha', 'alpha@example.com', 'Alpha', 'active',
+                        FALSE, FALSE, 1, 0
+                    );
+                    INSERT INTO tenant_memberships (
+                        id, user_id, tenant_id, role, status, is_default
+                    )
+                    VALUES ('mem_alpha', 'usr_alpha', 'ten_alpha', 'owner', 'active', TRUE);
+                    """
+                )
+            conn.commit()
+
+    def _teardown() -> None:
+        with psycopg.connect(admin_sync_url, autocommit=True) as conn:
+            conn.execute(f"DROP DATABASE IF EXISTS {isolated_db} WITH (FORCE)")
+            conn.execute(f"DROP ROLE IF EXISTS {login_role}")
+
+    await asyncio.to_thread(_setup)
+    try:
+        yield login_role, auth_async_url, auth_native_dsn
+    finally:
+        await asyncio.to_thread(_teardown)
+
+
+@pytest.mark.asyncio
+async def test_sqlalchemy_auth_pool_isolation_rls_and_guc_cleanup(
+    test_db_url: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Track A: verify application SQLAlchemy AsyncEngine (`get_auth_db()`) behavior only."""
+    async with _isolated_0004_auth_login_env(test_db_url) as (_login_role, auth_url, _native_dsn):
+        await dispose_engine()
+        monkeypatch.setenv("ICPE_AUTH_DATABASE_URL", auth_url)
+        monkeypatch.setenv("ICPE_AUTH_DB_POOL_SIZE", "1")
+        monkeypatch.setenv("ICPE_AUTH_DB_MAX_OVERFLOW", "0")
+        monkeypatch.setenv("ICPE_AUTH_DB_POOL_TIMEOUT", "0.2")
+        get_settings.cache_clear()
+
+        try:
+            auth_engine = get_auth_engine()
+            app_engine = get_engine()
+            assert auth_engine is not app_engine
+
+            # Checkout 1: bind user GUC, verify scoped tenant visibility, deny SET ROLE & domains.
+            gen1 = cast(AsyncGenerator[AsyncSession], get_auth_db())
+            s1 = await anext(gen1)
+            try:
+                assert (await s1.execute(text("SELECT count(*) FROM tenants"))).scalar_one() == 0
+
+                with pytest.raises(DBAPIError) as role_exc:
+                    await s1.execute(text("SET ROLE icpe_auth_lookup"))
+                assert getattr(role_exc.value.orig, "sqlstate", None) == "42501"
+                await s1.rollback()
+
+                await s1.execute(
+                    text("SELECT set_config('app.current_user_id', 'usr_alpha', true)")
+                )
+                visible = (
+                    (await s1.execute(text("SELECT id FROM tenants ORDER BY id"))).scalars().all()
+                )
+                assert visible == ["ten_alpha"]
+
+                for restricted_sql in (
+                    "SELECT count(*) FROM sites",
+                    "SELECT count(*) FROM site_integrations",
+                    "SELECT count(*) FROM ai_providers",
+                    "SELECT count(*) FROM keywords",
+                    "SELECT count(*) FROM content_pages",
+                    "SELECT count(*) FROM ai_capabilities",
+                    "DELETE FROM tenants WHERE id = 'ten_alpha'",
+                ):
+                    with pytest.raises(DBAPIError) as dom_exc:
+                        await s1.execute(text(restricted_sql))
+                    assert getattr(dom_exc.value.orig, "sqlstate", None) == "42501"
+                    await s1.rollback()
+
+                # Open an active transaction on s1 to hold the single pool connection.
+                await s1.execute(
+                    text("SELECT set_config('app.current_user_id', 'usr_alpha', true)")
+                )
+                gen_blocked = cast(AsyncGenerator[AsyncSession], get_auth_db())
+                s_blocked = await anext(gen_blocked)
+                try:
+                    with pytest.raises(SQLAlchemyTimeoutError):
+                        await s_blocked.execute(text("SELECT 1"))
+                finally:
+                    await gen_blocked.aclose()
+            finally:
+                await gen1.aclose()
+
+            # Checkout 2 on same 1-connection pool: verify transaction-local GUCs reset to empty.
+            gen2 = cast(AsyncGenerator[AsyncSession], get_auth_db())
+            s2 = await anext(gen2)
+            try:
+                guc_user = (
+                    await s2.execute(text("SELECT current_setting('app.current_user_id', true)"))
+                ).scalar_one()
+                assert not guc_user
+                assert (await s2.execute(text("SELECT count(*) FROM tenants"))).scalar_one() == 0
+            finally:
+                await gen2.aclose()
+        finally:
+            await dispose_engine()
+            get_settings.cache_clear()
+
+
+@pytest.mark.asyncio
+async def test_native_asyncpg_pool_icpe_auth_login_privileges_and_rls(
+    test_db_url: str,
+) -> None:
+    """Track B: verify direct native `asyncpg` pool (`min_size/max_size`) below SQLAlchemy."""
+    async with _isolated_0004_auth_login_env(test_db_url) as (login_role, _auth_url, native_dsn):
+        pool = await asyncpg.create_pool(
+            dsn=native_dsn,
+            min_size=1,
+            max_size=1,
+            timeout=3.0,
+            command_timeout=5.0,
+            server_settings={
+                "lock_timeout": "200ms",
+                "statement_timeout": "300ms",
+            },
+        )
+        try:
+            async with pool.acquire() as conn:
+                lookup_login = await conn.fetchval(
+                    "SELECT rolcanlogin FROM pg_roles WHERE rolname = 'icpe_auth_lookup'"
+                )
+                assert lookup_login is False
+
+                login_attrs = await conn.fetchrow(
+                    "SELECT rolcanlogin, rolinherit, rolbypassrls FROM pg_roles WHERE rolname = $1",
+                    login_role,
+                )
+                assert login_attrs is not None
+                assert login_attrs["rolcanlogin"] is True
+                assert login_attrs["rolinherit"] is True
+                assert login_attrs["rolbypassrls"] is False
+
+                member_row = await conn.fetchrow(
+                    """
+                    SELECT m.inherit_option, m.set_option, m.admin_option
+                    FROM pg_auth_members m
+                    JOIN pg_roles r ON r.oid = m.roleid
+                    JOIN pg_roles u ON u.oid = m.member
+                    WHERE r.rolname = 'icpe_auth_lookup' AND u.rolname = $1
+                    """,
+                    login_role,
+                )
+                assert member_row is not None
+                assert member_row["inherit_option"] is True
+                assert member_row["set_option"] is False
+                assert member_row["admin_option"] is False
+
+                has_usage = await conn.fetchval(
+                    "SELECT pg_has_role(current_user, 'icpe_auth_lookup', 'USAGE')"
+                )
+                assert has_usage is True
+
+                with pytest.raises(asyncpg.InsufficientPrivilegeError):
+                    await conn.execute("SET ROLE icpe_auth_lookup")
+
+                # Allowed auth operations work via inherited privileges; RLS filters tenants.
+                user_email = await conn.fetchval("SELECT email FROM users WHERE id = 'usr_alpha'")
+                assert user_email == "alpha@example.com"
+                assert await conn.fetchval("SELECT count(*) FROM tenants") == 0
+
+                async with conn.transaction():
+                    await conn.execute(
+                        "SELECT set_config('app.current_tenant_id', 'ten_beta', true)"
+                    )
+                    rows = await conn.fetch("SELECT id FROM tenants ORDER BY id")
+                    assert [r["id"] for r in rows] == ["ten_beta"]
+
+                    await conn.execute(
+                        """
+                        INSERT INTO auth_security_events (id, event_type, tenant_id, details_json)
+                        VALUES ('asev_test_1', 'auth.test.event', 'ten_beta', '{}'::jsonb)
+                        """
+                    )
+
+                for restricted in (
+                    "SELECT count(*) FROM sites",
+                    "SELECT count(*) FROM site_integrations",
+                    "SELECT count(*) FROM ai_providers",
+                    "SELECT count(*) FROM keywords",
+                    "SELECT count(*) FROM content_pages",
+                    "SELECT count(*) FROM ai_capabilities",
+                    "UPDATE auth_security_events SET event_type = 'tamper'",
+                    "DELETE FROM auth_security_events WHERE id = 'asev_test_1'",
+                    "DELETE FROM tenants WHERE id = 'ten_beta'",
+                ):
+                    with pytest.raises(asyncpg.InsufficientPrivilegeError):
+                        await conn.execute(restricted)
+
+            # Second acquisition on single-connection native pool confirms GUC reset.
+            async with pool.acquire() as conn2:
+                guc_tenant = await conn2.fetchval(
+                    "SELECT current_setting('app.current_tenant_id', true)"
+                )
+                assert not guc_tenant
+                assert await conn2.fetchval("SELECT count(*) FROM tenants") == 0
+
+                # Statement timeout enforcement under native asyncpg server_settings.
+                with pytest.raises(asyncpg.QueryCanceledError):
+                    await conn2.execute("SELECT pg_sleep(1.0)")
+        finally:
+            await pool.close()

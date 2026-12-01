@@ -17,6 +17,10 @@ os.environ["ICPE_ENV"] = "test"
 for _isolated_env_var in (
     "DATABASE_URL",
     "DATABASE_URL_SYNC",
+    "ICPE_AUTH_DATABASE_URL",
+    "ICPE_JWT_ACTIVE_KID",
+    "ICPE_JWT_PRIVATE_KEY_PEM",
+    "ICPE_JWT_VERIFICATION_KEYS",
     "NINE_ROUTER_BASE_URL",
     "NINE_ROUTER_API_KEY",
     "JEV_API_KEY",
@@ -36,7 +40,7 @@ if os.environ.get("ICPE_TEST_DATABASE_URL"):
     os.environ["DATABASE_URL_SYNC"] = derive_sync_database_url(_initial_test_url)
 
 from icpe.db.base import Base  # noqa: E402
-from icpe.db.session import get_db  # noqa: E402
+from icpe.db.session import get_auth_db, get_db  # noqa: E402
 from icpe.main import create_app  # noqa: E402
 
 
@@ -73,6 +77,7 @@ async def api_client(db_session: AsyncSession) -> AsyncIterator[AsyncClient]:
         yield db_session
 
     app.dependency_overrides[get_db] = _override_db
+    app.dependency_overrides[get_auth_db] = _override_db
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://testserver") as client:
         yield client

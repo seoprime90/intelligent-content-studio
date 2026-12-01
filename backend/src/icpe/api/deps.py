@@ -4,7 +4,8 @@ from __future__ import annotations
 
 from typing import Annotated
 
-from fastapi import Depends
+from fastapi import Depends, Request
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from icpe.ai import (
     AIRequestLogger,
@@ -17,17 +18,25 @@ from icpe.ai import (
     UsageTracker,
 )
 from icpe.config import Settings, get_settings
+from icpe.db import get_auth_db
 from icpe.integrations.nine_router import NineRouterAdapter
 from icpe.repositories import (
+    AuthRepository,
     ContentPageRepository,
     IntelligenceRepository,
     KeywordRepository,
     SiteRepository,
 )
-from icpe.security import CredentialVault
+from icpe.security import (
+    AuthRateLimiter,
+    BoundedArgon2idHasher,
+    CredentialVault,
+    Ed25519KeyRing,
+)
 from icpe.services import (
     AnalysisService,
     ApprovalService,
+    AuthService,
     ClusteringService,
     DecisionIntelligenceService,
     IntentService,
@@ -175,3 +184,58 @@ def get_analysis_service(
 
 def get_approval_service() -> ApprovalService:
     return ApprovalService()
+
+
+def get_password_hasher(
+    request: Request,
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> BoundedArgon2idHasher:
+    hasher: BoundedArgon2idHasher | None = getattr(request.app.state, "password_hasher", None)
+    if hasher is None:
+        hasher = BoundedArgon2idHasher.from_settings(settings)
+        request.app.state.password_hasher = hasher
+    return hasher
+
+
+def get_jwt_keyring(
+    request: Request,
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> Ed25519KeyRing:
+    keyring: Ed25519KeyRing | None = getattr(request.app.state, "jwt_keyring", None)
+    if keyring is None:
+        keyring = Ed25519KeyRing.from_settings(settings)
+        request.app.state.jwt_keyring = keyring
+    return keyring
+
+
+def get_auth_rate_limiter(
+    request: Request,
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> AuthRateLimiter:
+    limiter: AuthRateLimiter | None = getattr(request.app.state, "auth_rate_limiter", None)
+    if limiter is None:
+        limiter = AuthRateLimiter.from_settings(settings)
+        request.app.state.auth_rate_limiter = limiter
+    return limiter
+
+
+def get_auth_repo(
+    auth_db: Annotated[AsyncSession, Depends(get_auth_db)],
+) -> AuthRepository:
+    return AuthRepository(auth_db)
+
+
+def get_auth_service(
+    settings: Annotated[Settings, Depends(get_settings)],
+    repo: Annotated[AuthRepository, Depends(get_auth_repo)],
+    hasher: Annotated[BoundedArgon2idHasher, Depends(get_password_hasher)],
+    keyring: Annotated[Ed25519KeyRing, Depends(get_jwt_keyring)],
+    rate_limiter: Annotated[AuthRateLimiter, Depends(get_auth_rate_limiter)],
+) -> AuthService:
+    return AuthService(
+        settings=settings,
+        repo=repo,
+        hasher=hasher,
+        keyring=keyring,
+        rate_limiter=rate_limiter,
+    )
