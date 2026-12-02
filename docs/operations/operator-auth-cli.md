@@ -24,7 +24,7 @@ uv run icpe auth bootstrap-admin --email owner@example.com --tenant-id acme \
   --tenant-name Acme --password-file /run/secrets/icpe-owner-password
 ```
 
-The CLI rejects group/world-readable password files and directories. Never pass a password with `--password`; that option is intentionally unsupported because arguments can be exposed in process listings and shell history.
+The CLI rejects `--password-stdin` on an interactive terminal (`isatty()`; omit `--password-stdin` to use the default masked `getpass` prompt), and rejects group/world-readable password files and directories. Never pass a password with `--password`; that option is intentionally unsupported because arguments can be exposed in process listings and shell history.
 
 ### Bootstrap and `--ensure`
 

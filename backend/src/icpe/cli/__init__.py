@@ -41,8 +41,17 @@ def _add_password_source(parser: argparse.ArgumentParser) -> None:
     source.add_argument("--password-file")
 
 
+def _ensure_safe_password_source(args: argparse.Namespace) -> None:
+    if args.password_stdin and sys.stdin.isatty():
+        raise ValueError(
+            "--password-stdin cannot be used from an interactive terminal; "
+            "omit --password-stdin to use the masked prompt."
+        )
+
+
 def _read_password(args: argparse.Namespace, *, prompt_prefix: str = "") -> str:
     if args.password_stdin:
+        _ensure_safe_password_source(args)
         password = sys.stdin.readline().rstrip("\r\n")
     elif args.password_file:
         flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
@@ -113,6 +122,7 @@ async def _run(args: argparse.Namespace) -> str:
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
+        _ensure_safe_password_source(args)
         message = asyncio.run(_run(args))
     except (OperatorAuthError, ValueError, OSError) as exc:
         print(str(exc), file=sys.stderr)

@@ -1036,3 +1036,135 @@ async def test_operator_cli_never_leaks_passwords_hashes_or_tracebacks(
         for secret in (INITIAL_PASSWORD, RESET_PASSWORD, "too-short", stored_hash):
             assert secret not in transcript
         assert "Traceback" not in transcript
+
+
+def test_cli_rejects_password_stdin_on_tty_before_reading_password(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import pty
+
+    from icpe.cli import main
+
+    class _FakeTtyStdin:
+        def isatty(self) -> bool:
+            return True
+
+        def readline(self) -> str:
+            raise AssertionError("password must not be read from TTY stdin")
+
+    monkeypatch.setattr("sys.stdin", _FakeTtyStdin())
+    for argv in (
+        [
+            "auth",
+            "bootstrap-admin",
+            "--email",
+            "tty@example.test",
+            "--tenant-id",
+            "tty-tenant",
+            "--tenant-name",
+            "TTY Tenant",
+            "--password-stdin",
+        ],
+        [
+            "auth",
+            "reset-password",
+            "--email",
+            "tty@example.test",
+            "--operator",
+            "ops",
+            "--reason",
+            "ticket",
+            "--password-stdin",
+        ],
+    ):
+        assert main(argv) == 1
+        captured = capsys.readouterr()
+        assert captured.out == ""
+        assert "masked prompt" in captured.err
+
+    master_fd, slave_fd = pty.openpty()
+    try:
+        pty_proc = subprocess.run(
+            [
+                str(CLI),
+                "auth",
+                "bootstrap-admin",
+                "--email",
+                "tty@example.test",
+                "--tenant-id",
+                "tty-tenant",
+                "--tenant-name",
+                "TTY Tenant",
+                "--password-stdin",
+            ],
+            cwd=BACKEND_DIR,
+            stdin=slave_fd,
+            capture_output=True,
+            text=True,
+            env={**os.environ, "ICPE_ENV": "test"},
+            check=False,
+        )
+    finally:
+        os.close(slave_fd)
+        os.close(master_fd)
+    assert pty_proc.returncode == 1
+    assert "masked prompt" in pty_proc.stderr
+
+
+@pytest.mark.asyncio
+async def test_cli_piped_non_tty_stdin_works_for_bootstrap_and_reset(
+    test_db_url: str,
+) -> None:
+    async with _isolated_0004_auth_lookup_env(test_db_url) as (_db, url, _migration):
+        env = {
+            **os.environ,
+            "ICPE_ENV": "test",
+            "ICPE_AUTH_DATABASE_URL": url,
+            "ICPE_AUTH_MODE": "bearer_jwt",
+        }
+        bootstrap_proc = await asyncio.to_thread(
+            subprocess.run,
+            [
+                str(CLI),
+                "auth",
+                "bootstrap-admin",
+                "--email",
+                "piped@example.test",
+                "--tenant-id",
+                "piped-tenant",
+                "--tenant-name",
+                "Piped Tenant",
+                "--password-stdin",
+            ],
+            cwd=BACKEND_DIR,
+            input=INITIAL_PASSWORD + "\n",
+            capture_output=True,
+            text=True,
+            env=env,
+            check=False,
+        )
+        assert bootstrap_proc.returncode == 0, bootstrap_proc.stderr
+        reset_proc = await asyncio.to_thread(
+            subprocess.run,
+            [
+                str(CLI),
+                "auth",
+                "reset-password",
+                "--email",
+                "piped@example.test",
+                "--operator",
+                "ops",
+                "--reason",
+                "piped reset check",
+                "--password-stdin",
+            ],
+            cwd=BACKEND_DIR,
+            input=RESET_PASSWORD + "\n",
+            capture_output=True,
+            text=True,
+            env=env,
+            check=False,
+        )
+        assert reset_proc.returncode == 0, reset_proc.stderr
+        assert INITIAL_PASSWORD not in bootstrap_proc.stdout + bootstrap_proc.stderr
+        assert RESET_PASSWORD not in reset_proc.stdout + reset_proc.stderr
