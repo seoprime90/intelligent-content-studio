@@ -10,8 +10,12 @@
 
 import { Route as rootRouteImport } from './routes/__root'
 import { Route as IndexRouteImport } from './routes/index'
+import { Route as AcceptInviteRouteImport } from './routes/accept-invite'
+import { Route as ChangePasswordRouteImport } from './routes/change-password'
 import { Route as IntegrationsRouteImport } from './routes/integrations'
+import { Route as InvitationsRouteImport } from './routes/invitations'
 import { Route as KeywordsRouteImport } from './routes/keywords'
+import { Route as LoginRouteImport } from './routes/login'
 import { Route as MediaRouteImport } from './routes/media'
 import { Route as ProductionRouteImport } from './routes/production'
 import { Route as ProjectsRouteImport } from './routes/projects'
@@ -32,14 +36,34 @@ const IndexRoute = IndexRouteImport.update({
   path: '/',
   getParentRoute: () => rootRouteImport,
 } as any)
+const AcceptInviteRoute = AcceptInviteRouteImport.update({
+  id: '/accept-invite',
+  path: '/accept-invite',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const ChangePasswordRoute = ChangePasswordRouteImport.update({
+  id: '/change-password',
+  path: '/change-password',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const IntegrationsRoute = IntegrationsRouteImport.update({
   id: '/integrations',
   path: '/integrations',
   getParentRoute: () => rootRouteImport,
 } as any)
+const InvitationsRoute = InvitationsRouteImport.update({
+  id: '/invitations',
+  path: '/invitations',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const KeywordsRoute = KeywordsRouteImport.update({
   id: '/keywords',
   path: '/keywords',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const LoginRoute = LoginRouteImport.update({
+  id: '/login',
+  path: '/login',
   getParentRoute: () => rootRouteImport,
 } as any)
 const MediaRoute = MediaRouteImport.update({
@@ -115,8 +139,12 @@ const KeywordsSitesRoute = KeywordsSitesRouteImport.update({
 
 export interface FileRoutesByFullPath {
   '/': typeof IndexRoute
+  '/accept-invite': typeof AcceptInviteRoute
+  '/change-password': typeof ChangePasswordRoute
   '/integrations': typeof IntegrationsRoute
+  '/invitations': typeof InvitationsRoute
   '/keywords': typeof KeywordsRouteWithChildren
+  '/login': typeof LoginRoute
   '/media': typeof MediaRoute
   '/production': typeof ProductionRoute
   '/projects': typeof ProjectsRoute
@@ -134,7 +162,11 @@ export interface FileRoutesByFullPath {
 }
 export interface FileRoutesByTo {
   '/': typeof IndexRoute
+  '/accept-invite': typeof AcceptInviteRoute
+  '/change-password': typeof ChangePasswordRoute
   '/integrations': typeof IntegrationsRoute
+  '/invitations': typeof InvitationsRoute
+  '/login': typeof LoginRoute
   '/media': typeof MediaRoute
   '/production': typeof ProductionRoute
   '/projects': typeof ProjectsRoute
@@ -153,8 +185,12 @@ export interface FileRoutesByTo {
 export interface FileRoutesById {
   __root__: typeof rootRouteImport
   '/': typeof IndexRoute
+  '/accept-invite': typeof AcceptInviteRoute
+  '/change-password': typeof ChangePasswordRoute
   '/integrations': typeof IntegrationsRoute
+  '/invitations': typeof InvitationsRoute
   '/keywords': typeof KeywordsRouteWithChildren
+  '/login': typeof LoginRoute
   '/media': typeof MediaRoute
   '/production': typeof ProductionRoute
   '/projects': typeof ProjectsRoute
@@ -174,8 +210,12 @@ export interface FileRouteTypes {
   fileRoutesByFullPath: FileRoutesByFullPath
   fullPaths:
     | '/'
+    | '/accept-invite'
+    | '/change-password'
     | '/integrations'
+    | '/invitations'
     | '/keywords'
+    | '/login'
     | '/media'
     | '/production'
     | '/projects'
@@ -193,7 +233,11 @@ export interface FileRouteTypes {
   fileRoutesByTo: FileRoutesByTo
   to:
     | '/'
+    | '/accept-invite'
+    | '/change-password'
     | '/integrations'
+    | '/invitations'
+    | '/login'
     | '/media'
     | '/production'
     | '/projects'
@@ -211,8 +255,12 @@ export interface FileRouteTypes {
   id:
     | '__root__'
     | '/'
+    | '/accept-invite'
+    | '/change-password'
     | '/integrations'
+    | '/invitations'
     | '/keywords'
+    | '/login'
     | '/media'
     | '/production'
     | '/projects'
@@ -231,8 +279,12 @@ export interface FileRouteTypes {
 }
 export interface RootRouteChildren {
   IndexRoute: typeof IndexRoute
+  AcceptInviteRoute: typeof AcceptInviteRoute
+  ChangePasswordRoute: typeof ChangePasswordRoute
   IntegrationsRoute: typeof IntegrationsRoute
+  InvitationsRoute: typeof InvitationsRoute
   KeywordsRoute: typeof KeywordsRouteWithChildren
+  LoginRoute: typeof LoginRoute
   MediaRoute: typeof MediaRoute
   ProductionRoute: typeof ProductionRoute
   ProjectsRoute: typeof ProjectsRoute
@@ -251,6 +303,20 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof IndexRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/accept-invite': {
+      id: '/accept-invite'
+      path: '/accept-invite'
+      fullPath: '/accept-invite'
+      preLoaderRoute: typeof AcceptInviteRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/change-password': {
+      id: '/change-password'
+      path: '/change-password'
+      fullPath: '/change-password'
+      preLoaderRoute: typeof ChangePasswordRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/integrations': {
       id: '/integrations'
       path: '/integrations'
@@ -258,11 +324,25 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof IntegrationsRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/invitations': {
+      id: '/invitations'
+      path: '/invitations'
+      fullPath: '/invitations'
+      preLoaderRoute: typeof InvitationsRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/keywords': {
       id: '/keywords'
       path: '/keywords'
       fullPath: '/keywords'
       preLoaderRoute: typeof KeywordsRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/login': {
+      id: '/login'
+      path: '/login'
+      fullPath: '/login'
+      preLoaderRoute: typeof LoginRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/media': {
@@ -392,8 +472,12 @@ const KeywordsRouteWithChildren = KeywordsRoute._addFileChildren(
 
 const rootRouteChildren: RootRouteChildren = {
   IndexRoute: IndexRoute,
+  AcceptInviteRoute: AcceptInviteRoute,
+  ChangePasswordRoute: ChangePasswordRoute,
   IntegrationsRoute: IntegrationsRoute,
+  InvitationsRoute: InvitationsRoute,
   KeywordsRoute: KeywordsRouteWithChildren,
+  LoginRoute: LoginRoute,
   MediaRoute: MediaRoute,
   ProductionRoute: ProductionRoute,
   ProjectsRoute: ProjectsRoute,
