@@ -1,7 +1,20 @@
 import { useState } from "react";
+import { useNavigate } from "@tanstack/react-router";
 import { keepPreviousData, useQuery, useQueryClient } from "@tanstack/react-query";
 import { DemoBadge } from "@/components/common/DemoBadge";
 import { StatusBadge } from "@/components/common/StatusBadge";
+import { Button } from "@/components/ui/button";
+import { Checkbox } from "@/components/ui/checkbox";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
 import {
   Select,
   SelectContent,
@@ -143,8 +156,14 @@ function KeywordBody({ ws }: { ws: SiteWorkspace }) {
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(10);
   const [openId, setOpenId] = useState<string | null>(null);
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+  const [createOpen, setCreateOpen] = useState(false);
+  const [projectTitle, setProjectTitle] = useState("");
+  const [creatingProject, setCreatingProject] = useState(false);
+  const [createError, setCreateError] = useState<string | null>(null);
   const [statusError, setStatusError] = useState<string | null>(null);
   const [updatingId, setUpdatingId] = useState<string | null>(null);
+  const navigate = useNavigate();
 
   const reset = (fn: () => void) => {
     fn();
@@ -236,6 +255,57 @@ function KeywordBody({ ws }: { ws: SiteWorkspace }) {
     }
   };
 
+  const allOnPageSelected =
+    result.rows.length > 0 && result.rows.every((r) => selectedIds.has(r.id));
+  const toggleSelect = (id: string) =>
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  const toggleSelectAllOnPage = () =>
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (allOnPageSelected) {
+        result.rows.forEach((r) => next.delete(r.id));
+      } else {
+        result.rows.forEach((r) => next.add(r.id));
+      }
+      return next;
+    });
+
+  const openCreateDialog = () => {
+    const firstSelected = result.rows.find((r) => selectedIds.has(r.id));
+    setProjectTitle(firstSelected ? `مقاله: ${firstSelected.keyword}` : "");
+    setCreateError(null);
+    setCreateOpen(true);
+  };
+
+  const handleCreateProject = async () => {
+    if (!isLive || selectedIds.size === 0 || !projectTitle.trim()) return;
+    setCreatingProject(true);
+    setCreateError(null);
+    try {
+      const ids = Array.from(selectedIds);
+      const created = await icpeClient.createProject({
+        site_id: ws.siteId,
+        title: projectTitle.trim(),
+        language: "fa",
+        keyword_ids: ids,
+        primary_keyword_id: ids[0],
+      });
+      setCreateOpen(false);
+      setSelectedIds(new Set());
+      await queryClient.invalidateQueries({ queryKey: ["icpe", "projects"] });
+      void navigate({ to: "/projects", search: { projectId: created.id } as never });
+    } catch (err) {
+      setCreateError(err instanceof Error ? err.message : "خطا در ایجاد پروژه محتوا");
+    } finally {
+      setCreatingProject(false);
+    }
+  };
+
   const h = (label: string, k: SortKey) => (
     <SortHeader label={label} k={k} sort={sort} onSort={(s) => reset(() => setSort(s))} />
   );
@@ -310,10 +380,33 @@ function KeywordBody({ ws }: { ws: SiteWorkspace }) {
         </p>
       )}
 
+      {isLive && selectedIds.size > 0 && (
+        <div className="mb-3 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-primary/30 bg-primary-soft px-4 py-2.5 text-sm">
+          <span>{faNumber(selectedIds.size)} کلمه کلیدی انتخاب شده است</span>
+          <div className="flex items-center gap-2">
+            <Button size="sm" variant="ghost" onClick={() => setSelectedIds(new Set())}>
+              لغو انتخاب
+            </Button>
+            <Button size="sm" onClick={openCreateDialog}>
+              ایجاد پروژه محتوا
+            </Button>
+          </div>
+        </div>
+      )}
+
       <TableFrame>
         <Table>
           <TableHeader>
             <TableRow>
+              {isLive && (
+                <TableHead className="w-10">
+                  <Checkbox
+                    checked={allOnPageSelected}
+                    onCheckedChange={toggleSelectAllOnPage}
+                    aria-label="انتخاب همه کلمات این صفحه"
+                  />
+                </TableHead>
+              )}
               <TableHead>{h("کلمه کلیدی", "keyword")}</TableHead>
               <TableHead>ارتباط</TableHead>
               <TableHead>هدف</TableHead>
@@ -330,14 +423,14 @@ function KeywordBody({ ws }: { ws: SiteWorkspace }) {
           <TableBody>
             {isLive && liveQuery.isLoading && (
               <TableRow>
-                <TableCell colSpan={11} className="py-10 text-center text-muted-foreground">
+                <TableCell colSpan={12} className="py-10 text-center text-muted-foreground">
                   در حال دریافت کلمات کلیدی…
                 </TableCell>
               </TableRow>
             )}
             {isLive && liveQuery.isError && (
               <TableRow>
-                <TableCell colSpan={11} className="py-10 text-center text-destructive">
+                <TableCell colSpan={12} className="py-10 text-center text-destructive">
                   خطا در دریافت کلمات کلیدی از سرور.
                 </TableCell>
               </TableRow>
@@ -345,13 +438,25 @@ function KeywordBody({ ws }: { ws: SiteWorkspace }) {
             {(!isLive || (!liveQuery.isLoading && !liveQuery.isError)) &&
               result.rows.length === 0 && (
                 <TableRow>
-                  <TableCell colSpan={11} className="py-10 text-center text-muted-foreground">
+                  <TableCell
+                    colSpan={isLive ? 12 : 11}
+                    className="py-10 text-center text-muted-foreground"
+                  >
                     کلمه‌ای با این فیلترها پیدا نشد.
                   </TableCell>
                 </TableRow>
               )}
             {result.rows.map((r) => (
               <TableRow key={r.id} className="cursor-pointer" onClick={() => setOpenId(r.id)}>
+                {isLive && (
+                  <TableCell onClick={(e) => e.stopPropagation()}>
+                    <Checkbox
+                      checked={selectedIds.has(r.id)}
+                      onCheckedChange={() => toggleSelect(r.id)}
+                      aria-label={`انتخاب ${r.keyword}`}
+                    />
+                  </TableCell>
+                )}
                 <TableCell className="min-w-44 font-medium">{r.keyword}</TableCell>
                 <TableCell className="text-xs">{ASSOC[r.association]}</TableCell>
                 <TableCell>
@@ -543,6 +648,45 @@ function KeywordBody({ ws }: { ws: SiteWorkspace }) {
           )}
         </SheetContent>
       </Sheet>
+
+      <Dialog open={createOpen} onOpenChange={setCreateOpen}>
+        <DialogContent dir="rtl">
+          <DialogHeader className="text-start">
+            <DialogTitle>ایجاد پروژه محتوا</DialogTitle>
+            <DialogDescription>
+              ساخت پروژه جدید با {faNumber(selectedIds.size)} کلمه کلیدی انتخاب‌شده برای تولید بریف
+              هوشمند.
+            </DialogDescription>
+          </DialogHeader>
+          <div className="space-y-3 py-2">
+            <div className="space-y-1.5">
+              <Label htmlFor="cp-project-title">عنوان پروژه</Label>
+              <Input
+                id="cp-project-title"
+                value={projectTitle}
+                onChange={(e) => setProjectTitle(e.target.value)}
+                placeholder="مثلاً: راهنمای جامع خرید کفش کوهنوردی"
+              />
+            </div>
+            {createError && (
+              <p role="alert" className="text-xs text-destructive">
+                {createError}
+              </p>
+            )}
+          </div>
+          <DialogFooter className="gap-2">
+            <Button variant="outline" onClick={() => setCreateOpen(false)}>
+              انصراف
+            </Button>
+            <Button
+              disabled={creatingProject || !projectTitle.trim()}
+              onClick={() => void handleCreateProject()}
+            >
+              {creatingProject ? "در حال ایجاد…" : "ایجاد پروژه"}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </>
   );
 }

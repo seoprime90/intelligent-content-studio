@@ -4,6 +4,7 @@ from icpe.services.analysis_service import AnalysisService, compute_opportunity_
 from icpe.services.approval_service import ApprovalService
 from icpe.services.auth_service import AuthService
 from icpe.services.clustering_service import ClusteringService
+from icpe.services.content_project_service import BriefGenerationError, ContentProjectService
 from icpe.services.decision_service import DecisionIntelligenceService, MappingDecisionOutcome
 from icpe.services.intent_service import IntentService, classify_text_intent
 from icpe.services.mapping_service import MappingService
@@ -14,7 +15,9 @@ __all__ = [
     "AnalysisService",
     "ApprovalService",
     "AuthService",
+    "BriefGenerationError",
     "ClusteringService",
+    "ContentProjectService",
     "DecisionIntelligenceService",
     "IntentService",
     "MappingDecisionOutcome",

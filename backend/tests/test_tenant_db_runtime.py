@@ -66,7 +66,7 @@ def test_routes_use_separate_auth_health_and_tenant_pools() -> None:
         ).startswith("/api/v1/"):
             routes.append((route.path, route))
     assert routes
-    assert len(routes) == 75
+    assert len(routes) == 82
     for path, route in routes:
         nodes = _dependency_nodes(route.dependant)
         calls = [node.call for node in nodes]

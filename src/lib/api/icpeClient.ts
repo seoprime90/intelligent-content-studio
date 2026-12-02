@@ -1425,6 +1425,70 @@ export const icpeClient = {
       { method: "POST" },
     );
   },
+
+  async listProjects(params?: {
+    siteId?: string | undefined;
+    status?: ProjectStatus | undefined;
+  }): Promise<ContentProjectDto[]> {
+    const qs = new URLSearchParams();
+    if (params?.siteId) qs.set("site_id", params.siteId);
+    if (params?.status) qs.set("status", params.status);
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return request<ContentProjectDto[]>(`/projects${suffix}`);
+  },
+
+  async createProject(body: {
+    site_id: string;
+    title: string;
+    slug?: string | undefined;
+    language?: string | undefined;
+    keyword_ids: string[];
+    primary_keyword_id?: string | undefined;
+  }): Promise<ContentProjectDto> {
+    return request<ContentProjectDto>("/projects", {
+      method: "POST",
+      body: JSON.stringify(body),
+    });
+  },
+
+  async getProject(projectId: string): Promise<ContentProjectDetailDto> {
+    return request<ContentProjectDetailDto>(`/projects/${projectId}`);
+  },
+
+  async generateBrief(projectId: string): Promise<ContentBriefDto> {
+    return request<ContentBriefDto>(`/projects/${projectId}/briefs/generate`, {
+      method: "POST",
+    });
+  },
+
+  async updateBrief(
+    projectId: string,
+    briefId: string,
+    brief: BriefContentDto,
+  ): Promise<ContentBriefDto> {
+    return request<ContentBriefDto>(`/projects/${projectId}/briefs/${briefId}`, {
+      method: "PATCH",
+      body: JSON.stringify({ brief }),
+    });
+  },
+
+  async submitBrief(projectId: string, briefId: string): Promise<ContentBriefDto> {
+    return request<ContentBriefDto>(`/projects/${projectId}/briefs/${briefId}/submit`, {
+      method: "POST",
+    });
+  },
+
+  async decideBrief(
+    projectId: string,
+    briefId: string,
+    decision: "approved" | "rejected",
+    note?: string,
+  ): Promise<ContentBriefDto> {
+    return request<ContentBriefDto>(`/projects/${projectId}/briefs/${briefId}/decide`, {
+      method: "POST",
+      body: JSON.stringify({ decision, note }),
+    });
+  },
 };
 
 export interface AuthUserDto {
@@ -1497,4 +1561,89 @@ export interface ExistingInvitationAcceptResponseDto {
   tenant_name: string;
   role: "owner" | "admin" | "editor" | "viewer";
   status: "active";
+}
+
+export type ProjectStatus = "draft" | "brief_generated" | "in_review" | "approved" | "rejected";
+export type BriefStatus = "draft" | "pending_approval" | "approved" | "rejected";
+
+export interface BriefOutlineItemDto {
+  level: "h2" | "h3";
+  heading: string;
+  notes: string;
+}
+
+export interface BriefInternalLinkCandidateDto {
+  title: string;
+  url: string;
+  anchor_hint: string;
+}
+
+export interface BriefContentDto {
+  search_goal: string;
+  search_intent: string;
+  target_audience: string;
+  language: string;
+  suggested_title: string;
+  seo_title: string;
+  meta_description: string;
+  outline: BriefOutlineItemDto[];
+  questions_to_answer: string[];
+  entities_and_terms: string[];
+  internal_link_candidates: BriefInternalLinkCandidateDto[];
+  sources_and_references: string[];
+  tone_and_style: string;
+  suggested_word_count: number;
+}
+
+export interface ContentProjectKeywordDto {
+  id: string;
+  keyword_id: string;
+  keyword: string;
+  role: "primary" | "secondary";
+}
+
+export interface ContentBriefDto {
+  id: string;
+  project_id: string;
+  site_id: string;
+  tenant_id: string;
+  version: number;
+  status: BriefStatus;
+  eligible_for_production: boolean;
+  brief: BriefContentDto;
+  ai_provider_name: string | null;
+  ai_model_key: string | null;
+  ai_correlation_id: string | null;
+  input_tokens: number | null;
+  output_tokens: number | null;
+  measured_cost_usd: number | null;
+  estimated_cost_usd: number | null;
+  cost_basis: "measured" | "estimated" | "unknown";
+  submitted_by: string | null;
+  submitted_at: string | null;
+  reviewed_by: string | null;
+  reviewed_at: string | null;
+  decision_note: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ContentProjectDto {
+  id: string;
+  site_id: string;
+  tenant_id: string;
+  title: string;
+  slug: string | null;
+  status: ProjectStatus;
+  language: string;
+  created_by: string | null;
+  approved_brief_id: string | null;
+  keywords: ContentProjectKeywordDto[];
+  latest_brief: ContentBriefDto | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ContentProjectDetailDto extends ContentProjectDto {
+  briefs: ContentBriefDto[];
 }

@@ -10,11 +10,13 @@ from icpe.repositories.base import (
 from icpe.repositories.content import ContentPageRepository, DiscoveredPageInput
 from icpe.repositories.intelligence import IntelligenceRepository
 from icpe.repositories.keywords import KeywordRepository, normalize_keyword
+from icpe.repositories.projects import ContentProjectRepository
 from icpe.repositories.sites import SiteRepository
 
 __all__ = [
     "AuthRepository",
     "ContentPageRepository",
+    "ContentProjectRepository",
     "DiscoveredPageInput",
     "EntityNotFoundError",
     "IntelligenceRepository",

@@ -12,6 +12,7 @@ from icpe.api.v1 import (
     inventory,
     keywords,
     mappings,
+    projects,
     sites,
     sync,
     tenants,
@@ -30,3 +31,4 @@ api_v1_router.include_router(mappings.router)
 api_v1_router.include_router(intent.router)
 api_v1_router.include_router(clusters.router)
 api_v1_router.include_router(intelligence.router)
+api_v1_router.include_router(projects.router)
