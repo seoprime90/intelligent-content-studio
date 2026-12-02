@@ -177,9 +177,16 @@ export async function refreshAccessTokenCoordinated(): Promise<string | null> {
     return refreshInFlight;
   }
   const runner = externalRefreshHandler ?? performRawRefresh;
-  refreshInFlight = runner().finally(() => {
-    refreshInFlight = null;
-  });
+  refreshInFlight = runner()
+    .then((token) => {
+      if (token) {
+        setAccessToken(token);
+      }
+      return token;
+    })
+    .finally(() => {
+      refreshInFlight = null;
+    });
   return refreshInFlight;
 }
 

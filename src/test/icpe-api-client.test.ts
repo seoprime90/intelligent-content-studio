@@ -6,11 +6,13 @@ import {
   getAccessToken,
   icpeClient,
   setAccessToken,
+  setRefreshHandler,
 } from "@/lib/api/icpeClient";
 
 describe("icpeClient", () => {
   beforeEach(() => {
     clearAccessToken();
+    setRefreshHandler(null);
     document.cookie = "icpe_csrf=; expires=Thu, 01 Jan 1970 00:00:00 GMT; path=/";
     localStorage.clear();
     sessionStorage.clear();
@@ -18,6 +20,7 @@ describe("icpeClient", () => {
 
   afterEach(() => {
     clearAccessToken();
+    setRefreshHandler(null);
     vi.restoreAllMocks();
   });
 
@@ -327,5 +330,31 @@ describe("icpeClient", () => {
 
     await expect(icpeClient.listSites()).rejects.toBeInstanceOf(IcpeApiError);
     expect(permanent401Calls).toBe(2);
+  });
+
+  it("stores tokens returned by an external refresh handler and keeps single-flight behavior", async () => {
+    setAccessToken("stale-tok");
+    const externalHandler = vi.fn(async () => "external-refreshed-tok");
+    setRefreshHandler(externalHandler);
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+        const headers = new Headers(init?.headers);
+        if (headers.get("Authorization") === "Bearer external-refreshed-tok") {
+          return new Response("[]", {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        return new Response(JSON.stringify({ detail: "Expired" }), { status: 401 });
+      }),
+    );
+
+    const [sitesA, sitesB] = await Promise.all([icpeClient.listSites(), icpeClient.listSites()]);
+    expect(sitesA).toEqual([]);
+    expect(sitesB).toEqual([]);
+    expect(externalHandler).toHaveBeenCalledTimes(1);
+    expect(getAccessToken()).toBe("external-refreshed-tok");
   });
 });
