@@ -9,6 +9,7 @@ import {
 } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useHydrated } from "@/hooks/use-hydrated";
+import { isDemoModeAllowed } from "@/features/auth/demoPolicy";
 import { icpeClient } from "@/lib/api/icpeClient";
 import { DEMO_SITES } from "@/mocks/keywordSites";
 import type { DataSourceMode, Site, SiteId } from "@/types/domain";
@@ -37,9 +38,12 @@ const Ctx = createContext<SiteContextValue | null>(null);
 
 export function SiteProvider({ children }: { children: ReactNode }) {
   const hydrated = useHydrated();
+  const allowDemo = isDemoModeAllowed();
   const queryClient = useQueryClient();
-  const [demoSites, setDemoSites] = useState<Site[]>(DEMO_SITES);
-  const [selected, setSelected] = useState<SiteId | null>(DEMO_SITES[0]?.siteId ?? null);
+  const [demoSites, setDemoSites] = useState<Site[]>(() => (allowDemo ? DEMO_SITES : []));
+  const [selected, setSelected] = useState<SiteId | null>(() =>
+    allowDemo ? (DEMO_SITES[0]?.siteId ?? null) : null,
+  );
 
   const healthQuery = useQuery({
     queryKey: ["icpe", "health"],
@@ -51,7 +55,7 @@ export function SiteProvider({ children }: { children: ReactNode }) {
   });
 
   const backendReachable = hydrated && healthQuery.isSuccess && healthQuery.data?.database === "ok";
-  const mode: DataSourceMode = backendReachable ? "live" : "demo";
+  const mode: DataSourceMode = backendReachable || !allowDemo ? "live" : "demo";
 
   const liveSitesQuery = useQuery({
     queryKey: ["icpe", "sites"],
@@ -158,6 +162,7 @@ export function SiteProvider({ children }: { children: ReactNode }) {
 
 export function SiteHydrationGate({ children }: { children: ReactNode }) {
   const hydrated = useHydrated();
+  const allowDemo = isDemoModeAllowed();
   const parent = useSites();
   const gatedValue = useMemo<SiteContextValue>(
     () =>
@@ -165,13 +170,13 @@ export function SiteHydrationGate({ children }: { children: ReactNode }) {
         ? parent
         : {
             ...parent,
-            mode: "demo",
+            mode: allowDemo ? "demo" : "live",
             backendReachable: false,
-            sites: DEMO_SITES,
-            activeSiteId: DEMO_SITES[0]?.siteId ?? null,
-            activeSite: DEMO_SITES[0] ?? null,
+            sites: allowDemo ? DEMO_SITES : [],
+            activeSiteId: allowDemo ? (DEMO_SITES[0]?.siteId ?? null) : null,
+            activeSite: allowDemo ? (DEMO_SITES[0] ?? null) : null,
           },
-    [hydrated, parent],
+    [hydrated, allowDemo, parent],
   );
   return <Ctx.Provider value={gatedValue}>{children}</Ctx.Provider>;
 }

@@ -66,6 +66,7 @@ export class IcpeApiError extends Error {
 
 /* ---------- In-memory Bearer token & coordinated refresh ---------- */
 let inMemoryAccessToken: string | null = null;
+let lastTokenExpiresInSeconds: number | null = null;
 let refreshInFlight: Promise<string | null> | null = null;
 let externalRefreshHandler: (() => Promise<string | null>) | null = null;
 
@@ -73,12 +74,22 @@ export function getAccessToken(): string | null {
   return inMemoryAccessToken;
 }
 
-export function setAccessToken(token: string | null): void {
+export function getLastTokenExpiresIn(): number | null {
+  return lastTokenExpiresInSeconds;
+}
+
+export function setAccessToken(token: string | null, expiresInSeconds?: number): void {
   inMemoryAccessToken = token;
+  if (token === null) {
+    lastTokenExpiresInSeconds = null;
+  } else if (typeof expiresInSeconds === "number" && expiresInSeconds > 0) {
+    lastTokenExpiresInSeconds = expiresInSeconds;
+  }
 }
 
 export function clearAccessToken(): void {
   inMemoryAccessToken = null;
+  lastTokenExpiresInSeconds = null;
 }
 
 export function setRefreshHandler(handler: (() => Promise<string | null>) | null): void {
@@ -176,7 +187,7 @@ async function performRawRefresh(): Promise<string | null> {
   }
 
   const data = (await res.json()) as RefreshResponseDto;
-  setAccessToken(data.access_token);
+  setAccessToken(data.access_token, data.expires_in);
   broadcastAuthEvent({ type: "AUTH_REFRESHED" });
   return data.access_token;
 }
@@ -1179,7 +1190,7 @@ export const icpeClient = {
         skipAuth: true,
         retryOn401: false,
       });
-      setAccessToken(res.access_token);
+      setAccessToken(res.access_token, res.expires_in);
       broadcastAuthEvent({
         type: "AUTH_LOGIN",
         tenantId: res.active_tenant.id,
@@ -1195,7 +1206,7 @@ export const icpeClient = {
         skipAuth: true,
         retryOn401: false,
       });
-      setAccessToken(res.access_token);
+      setAccessToken(res.access_token, res.expires_in);
       broadcastAuthEvent({ type: "AUTH_REFRESHED" });
       return res;
     });
@@ -1240,7 +1251,7 @@ export const icpeClient = {
         body: JSON.stringify({ tenant_id: tenantId }),
         retryOn401: false,
       });
-      setAccessToken(res.access_token);
+      setAccessToken(res.access_token, res.expires_in);
       broadcastAuthEvent({
         type: "AUTH_TENANT_SWITCHED",
         tenantId: res.active_tenant.id,
