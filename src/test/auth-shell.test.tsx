@@ -187,6 +187,39 @@ describe("AUTH-07-T5 Application Shell & Authorization", () => {
       });
     });
 
+    it("allows unauthenticated access to /accept-invite but redirects mustChangePassword=true users to /change-password", () => {
+      mockPathname = "/accept-invite";
+      const unauth = makeAuthMock({ status: "unauthenticated" });
+      const { container: c1 } = mount(
+        <AuthContext.Provider value={unauth}>
+          <AuthGuard>
+            <div>ACCEPT_INVITE_FORM</div>
+          </AuthGuard>
+        </AuthContext.Provider>,
+      );
+      expect(c1.textContent).toContain("ACCEPT_INVITE_FORM");
+      expect(mockNavigate).not.toHaveBeenCalled();
+
+      const mustChangeAuth = makeAuthMock({
+        status: "authenticated",
+        user: { ...AUTH_USER, must_change_password: true },
+        activeTenant: TENANT_A,
+        mustChangePassword: true,
+      });
+      const { container: c2 } = mount(
+        <AuthContext.Provider value={mustChangeAuth}>
+          <AuthGuard>
+            <div>ACCEPT_INVITE_FORM</div>
+          </AuthGuard>
+        </AuthContext.Provider>,
+      );
+      expect(c2.textContent).not.toContain("ACCEPT_INVITE_FORM");
+      expect(mockNavigate).toHaveBeenCalledWith({
+        to: "/change-password",
+        replace: true,
+      });
+    });
+
     it("renders ServiceUnavailablePage on service_unavailable and retries bootstrap", () => {
       mockPathname = "/";
       const retryBootstrap = vi.fn().mockResolvedValue(undefined);

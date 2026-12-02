@@ -21,10 +21,7 @@ export function AuthGuard({ children }: { children: ReactNode }) {
   const shouldRedirectAuthenticatedFromLogin = isLoginRoute && auth.status === "authenticated";
   const shouldRedirectToLogin = !isPublic && auth.status === "unauthenticated";
   const shouldRedirectMustChangePassword =
-    !isPublic &&
-    auth.status === "authenticated" &&
-    auth.mustChangePassword &&
-    !isChangePasswordRoute;
+    auth.status === "authenticated" && auth.mustChangePassword && !isChangePasswordRoute;
 
   useEffect(() => {
     if (shouldRedirectAuthenticatedFromLogin) {
@@ -55,7 +52,7 @@ export function AuthGuard({ children }: { children: ReactNode }) {
   ]);
 
   if (isPublic) {
-    if (shouldRedirectAuthenticatedFromLogin) {
+    if (shouldRedirectAuthenticatedFromLogin || shouldRedirectMustChangePassword) {
       return null;
     }
     return <>{children}</>;
