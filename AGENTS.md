@@ -41,5 +41,7 @@ use the editor.
 - `src/lib/api/icpeClient.ts` connects Keyword Intelligence to FastAPI when `/api/v1/health` is reachable; otherwise `SiteProvider` falls back to `DemoBadge`-labelled mock data.
 
 ## Git governance (compensating controls — `RISK-GIT-001`)
-- Follow the mandatory temporary Git workflow in `docs/development/git-workflow.md` (`RISK-GIT-001` in `docs/operations/risk-register.md`): use dedicated branches and Pull Requests for all changes, require passing CI and independent technical review, obtain explicit Product Owner approval before every merge, and never push directly to `main`, force-push, rewrite published history, or deploy to production without separate explicit authorization.
-- **Limitation:** These instructions, operational workflows, and any local Git hooks are compensating controls only and do not technically enforce remote GitHub branch protection on `main`.
+- Follow the mandatory temporary Git workflow in `docs/development/git-workflow.md` (`RISK-GIT-001` in `docs/operations/risk-register.md`): use dedicated branches and Pull Requests for all changes, require passing CI and independent technical review, and follow the Product Owner's standing delegation for routine GitHub operations, PR review and merge. Per-PR approval is not required.
+- Never push directly to `main`, force-push, rewrite published history, or deploy to production without separate explicit authorization.
+- **High-risk boundary:** destructive or irreversible operations, production deployments, security/permission changes, sensitive secret access, major architecture changes, network exposure changes, cost-limit changes, or actions risking data loss/service disruption require separate authorization from the Product Owner.
+- **Limitation:** These instructions, operational workflows, and any local Git hooks are compensating controls only; they do not technically enforce remote GitHub branch protection on `main`.
