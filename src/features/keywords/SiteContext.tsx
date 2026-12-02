@@ -9,6 +9,7 @@ import {
 } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useHydrated } from "@/hooks/use-hydrated";
+import { AuthContext } from "@/features/auth/AuthContext";
 import { isDemoModeAllowed } from "@/features/auth/demoPolicy";
 import { icpeClient } from "@/lib/api/icpeClient";
 import { DEMO_SITES } from "@/mocks/keywordSites";
@@ -38,6 +39,10 @@ const Ctx = createContext<SiteContextValue | null>(null);
 
 export function SiteProvider({ children }: { children: ReactNode }) {
   const hydrated = useHydrated();
+  const auth = useContext(AuthContext);
+  const isAuthReady = auth
+    ? hydrated && auth.status === "authenticated" && !auth.mustChangePassword
+    : hydrated;
   const allowDemo = isDemoModeAllowed();
   const queryClient = useQueryClient();
   const [demoSites, setDemoSites] = useState<Site[]>(() => (allowDemo ? DEMO_SITES : []));
@@ -48,13 +53,14 @@ export function SiteProvider({ children }: { children: ReactNode }) {
   const healthQuery = useQuery({
     queryKey: ["icpe", "health"],
     queryFn: () => icpeClient.health(),
-    enabled: hydrated,
+    enabled: isAuthReady,
     retry: false,
     staleTime: 20_000,
     refetchOnWindowFocus: false,
   });
 
-  const backendReachable = hydrated && healthQuery.isSuccess && healthQuery.data?.database === "ok";
+  const backendReachable =
+    isAuthReady && healthQuery.isSuccess && healthQuery.data?.database === "ok";
   const mode: DataSourceMode = backendReachable || !allowDemo ? "live" : "demo";
 
   const liveSitesQuery = useQuery({
