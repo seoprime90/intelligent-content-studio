@@ -1483,6 +1483,12 @@ async def test_must_change_password_enforcement_exceptions_and_cache_invalidatio
             assert csrf_tok_2
 
             # Logout and logout-all also remain allowed.
+            r_logout = await client.post(
+                "/api/v1/auth/logout",
+                headers={CSRF_HEADER_NAME: csrf_tok_2},
+            )
+            assert r_logout.status_code == 204
+
             r_logout_all = await client.post(
                 "/api/v1/auth/logout-all",
                 headers={"Authorization": f"Bearer {ref_tok}"},
