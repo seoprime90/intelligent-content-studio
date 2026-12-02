@@ -389,6 +389,19 @@ describe("AuthProvider & demoPolicy", () => {
     });
     expect(document.body.textContent).toContain("سرویس بک‌اند در دسترس نیست");
     expect(document.body.textContent).not.toContain("پیش‌نمایش نمایشی");
+    expect(document.body.textContent).not.toContain("حالت نمایشی");
+
+    // Switch to the Routing tab and confirm no DemoBadge or Demo content is rendered there either.
+    const routingTab = Array.from(document.querySelectorAll<HTMLElement>('[role="tab"]')).find(
+      (el) => el.textContent?.includes("مسیریابی"),
+    );
+    expect(routingTab).toBeDefined();
+    act(() => {
+      routingTab?.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+      routingTab?.click();
+    });
+    expect(document.body.textContent).not.toContain("حالت نمایشی");
+    expect(document.body.textContent).not.toContain("پیش‌نمایش نمایشی");
   });
 
   it("schedules proactive refresh from bootstrap, chains next refresh, and stops on failed refresh", async () => {
@@ -548,5 +561,90 @@ describe("AuthProvider & demoPolicy", () => {
 
     expect(view.getByTestId("status")).toHaveTextContent("unauthenticated");
     expect(view.getByTestId("email")).toHaveTextContent("none");
+  });
+
+  it("transitions to service_unavailable and stops scheduler when proactive refresh rejects on network error", async () => {
+    vi.useFakeTimers();
+    vi.spyOn(hydratedModule, "useHydrated").mockReturnValue(true);
+    Object.defineProperty(document, "visibilityState", {
+      configurable: true,
+      get: () => "visible",
+    });
+
+    let refreshCount = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.endsWith("/auth/me")) {
+          if (refreshCount === 0) {
+            return new Response(JSON.stringify({ detail: "Expired" }), { status: 401 });
+          }
+          return new Response(
+            JSON.stringify({
+              user: {
+                id: "usr_1",
+                email: "user@example.com",
+                display_name: "User",
+                status: "active",
+                must_change_password: false,
+                is_platform_admin: false,
+                last_login_at: null,
+              },
+              active_tenant: {
+                id: "ten_1",
+                name: "Tenant One",
+                role: "editor",
+                status: "active",
+                is_default: true,
+              },
+              memberships: [],
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        if (url.endsWith("/auth/refresh")) {
+          refreshCount += 1;
+          if (refreshCount === 1) {
+            return new Response(
+              JSON.stringify({
+                access_token: "tok-1",
+                token_type: "bearer",
+                expires_in: 10,
+                csrf_token: "csrf-1",
+              }),
+              { status: 200, headers: { "Content-Type": "application/json" } },
+            );
+          }
+          throw new TypeError("Network error");
+        }
+        return new Response("{}", { status: 404 });
+      }),
+    );
+
+    const view = renderWithRoot(
+      <AuthProvider>
+        <AuthStateProbe />
+      </AuthProvider>,
+    );
+    cleanups.push(view.unmount);
+
+    await vi.waitFor(() => {
+      expect(view.getByTestId("status")).toHaveTextContent("authenticated");
+    });
+    expect(refreshCount).toBe(1);
+
+    // Proactive refresh at 8s rejects -> must not leave UI authenticated or emit unhandled rejection.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(8000);
+    });
+    expect(refreshCount).toBe(2);
+    expect(view.getByTestId("status")).toHaveTextContent("service_unavailable");
+
+    // Scheduler is stopped; no further refreshes fire.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(30000);
+    });
+    expect(refreshCount).toBe(2);
   });
 });

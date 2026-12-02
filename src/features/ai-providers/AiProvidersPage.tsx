@@ -303,7 +303,7 @@ export function AiProvidersPanel() {
           <SectionCard
             title="پروفایل‌های وظیفه و قوانین مسیریابی"
             description="هر وظیفه فقط به ارائه‌دهنده‌ای با قابلیت سازگار مسیریابی می‌شود."
-            actions={isLive ? undefined : <DemoBadge />}
+            actions={!isLive && allowDemo ? <DemoBadge /> : undefined}
             bodyClassName="p-0"
           >
             <Table>

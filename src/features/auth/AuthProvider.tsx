@@ -118,17 +118,29 @@ export function AuthProvider({ children, onSessionReset }: AuthProviderProps) {
   useEffect(() => {
     const scheduler = createProactiveRefreshController(async () => {
       const gen = authGenerationRef.current;
-      const token = await refreshAccessTokenCoordinated();
-      if (authGenerationRef.current !== gen) {
-        return;
-      }
-      if (!token) {
-        resetToUnauthenticated();
-        return;
-      }
-      const nextExpiresIn = getLastTokenExpiresIn();
-      if (nextExpiresIn !== null) {
-        scheduler.schedule(nextExpiresIn);
+      try {
+        const token = await refreshAccessTokenCoordinated();
+        if (authGenerationRef.current !== gen) {
+          return;
+        }
+        if (!token) {
+          resetToUnauthenticated();
+          return;
+        }
+        const nextExpiresIn = getLastTokenExpiresIn();
+        if (nextExpiresIn !== null) {
+          scheduler.schedule(nextExpiresIn);
+        }
+      } catch {
+        if (authGenerationRef.current !== gen) {
+          return;
+        }
+        scheduler.stop();
+        setState((prev) => ({
+          ...prev,
+          status: "service_unavailable",
+          ...INITIAL_UNAUTHENTICATED,
+        }));
       }
     });
     schedulerRef.current = scheduler;
