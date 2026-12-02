@@ -18,6 +18,8 @@ import {
   type LucideIcon,
 } from "lucide-react";
 
+export type NavRole = "owner" | "admin" | "editor" | "viewer";
+
 export interface NavItem {
   to:
     | "/"
@@ -34,6 +36,7 @@ export interface NavItem {
   en: string;
   icon: LucideIcon;
   group: "main" | "system";
+  allowedRoles?: ReadonlyArray<NavRole>;
 }
 
 export const NAV_ITEMS: NavItem[] = [
@@ -68,9 +71,23 @@ export const NAV_ITEMS: NavItem[] = [
     group: "main",
   },
   { to: "/workflows", label: "گردش‌کارها", en: "Workflows", icon: Workflow, group: "system" },
-  { to: "/integrations", label: "اتصال‌ها", en: "Integrations", icon: Plug, group: "system" },
+  {
+    to: "/integrations",
+    label: "اتصال‌ها",
+    en: "Integrations",
+    icon: Plug,
+    group: "system",
+    allowedRoles: ["owner", "admin", "editor"],
+  },
   { to: "/reports", label: "گزارش‌ها", en: "Reports", icon: BarChart3, group: "system" },
-  { to: "/settings", label: "تنظیمات", en: "Settings", icon: Settings, group: "system" },
+  {
+    to: "/settings",
+    label: "تنظیمات",
+    en: "Settings",
+    icon: Settings,
+    group: "system",
+    allowedRoles: ["owner", "admin"],
+  },
 ];
 
 /** Sub-pages inside Keyword Intelligence. Not shown in the main sidebar. */
@@ -100,4 +117,17 @@ export function findNavItem(pathname: string): NavItem | undefined {
     NAV_ITEMS.find((i) => i.to === pathname) ??
     NAV_ITEMS.find((i) => i.to !== "/" && pathname.startsWith(i.to))
   );
+}
+
+export function canAccessNavItem(
+  item: Pick<NavItem, "allowedRoles">,
+  role: string | null | undefined,
+): boolean {
+  if (!item.allowedRoles || item.allowedRoles.length === 0) {
+    return true;
+  }
+  if (!role) {
+    return false;
+  }
+  return (item.allowedRoles as ReadonlyArray<string>).includes(role);
 }
