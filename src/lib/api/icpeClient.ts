@@ -3,6 +3,7 @@
  * Holds zero secrets; credentials entered in configuration forms are sent over
  * HTTPS/HTTP directly to FastAPI and never cached in browser state.
  */
+import { broadcastAuthEvent, subscribeAuthEvents, withAuthLock } from "@/lib/auth/authCoordinator";
 import type {
   AnalysisResultRecord,
   ClusterHistoryEntry,
@@ -84,6 +85,12 @@ export function setRefreshHandler(handler: (() => Promise<string | null>) | null
   externalRefreshHandler = handler;
 }
 
+subscribeAuthEvents((event) => {
+  if (event.type === "AUTH_LOGOUT") {
+    clearAccessToken();
+  }
+});
+
 export function readCsrfToken(): string | null {
   if (typeof document === "undefined" || !document.cookie) {
     return null;
@@ -148,28 +155,32 @@ function normalizeErrorDetail(
 }
 
 async function performRawRefresh(): Promise<string | null> {
-  const csrf = readCsrfToken();
-  const headers: Record<string, string> = { "Content-Type": "application/json" };
-  if (csrf) {
-    headers[CSRF_HEADER_NAME] = csrf;
-  }
-
-  const res = await fetch(`${API_BASE_URL}/auth/refresh`, {
-    method: "POST",
-    credentials: "include",
-    headers,
-  });
-
-  if (!res.ok) {
-    if (res.status === 401 || res.status === 403) {
-      clearAccessToken();
+  return withAuthLock(async () => {
+    const csrf = readCsrfToken();
+    const headers: Record<string, string> = { "Content-Type": "application/json" };
+    if (csrf) {
+      headers[CSRF_HEADER_NAME] = csrf;
     }
-    return null;
-  }
 
-  const data = (await res.json()) as RefreshResponseDto;
-  setAccessToken(data.access_token);
-  return data.access_token;
+    const res = await fetch(`${API_BASE_URL}/auth/refresh`, {
+      method: "POST",
+      credentials: "include",
+      headers,
+    });
+
+    if (!res.ok) {
+      if (res.status === 401 || res.status === 403) {
+        clearAccessToken();
+        broadcastAuthEvent({ type: "AUTH_LOGOUT", reason: "session_expired" });
+      }
+      return null;
+    }
+
+    const data = (await res.json()) as RefreshResponseDto;
+    setAccessToken(data.access_token);
+    broadcastAuthEvent({ type: "AUTH_REFRESHED" });
+    return data.access_token;
+  });
 }
 
 export async function refreshAccessTokenCoordinated(): Promise<string | null> {
@@ -1163,46 +1174,61 @@ export const icpeClient = {
     password: string;
     tenant_id?: string | null;
   }): Promise<LoginResponseDto> {
-    const res = await request<LoginResponseDto>("/auth/login", {
-      method: "POST",
-      body: JSON.stringify(body),
-      skipAuth: true,
-      retryOn401: false,
+    return withAuthLock(async () => {
+      const res = await request<LoginResponseDto>("/auth/login", {
+        method: "POST",
+        body: JSON.stringify(body),
+        skipAuth: true,
+        retryOn401: false,
+      });
+      setAccessToken(res.access_token);
+      broadcastAuthEvent({
+        type: "AUTH_LOGIN",
+        tenantId: res.active_tenant.id,
+      });
+      return res;
     });
-    setAccessToken(res.access_token);
-    return res;
   },
 
   async refresh(): Promise<RefreshResponseDto> {
-    const res = await request<RefreshResponseDto>("/auth/refresh", {
-      method: "POST",
-      skipAuth: true,
-      retryOn401: false,
+    return withAuthLock(async () => {
+      const res = await request<RefreshResponseDto>("/auth/refresh", {
+        method: "POST",
+        skipAuth: true,
+        retryOn401: false,
+      });
+      setAccessToken(res.access_token);
+      broadcastAuthEvent({ type: "AUTH_REFRESHED" });
+      return res;
     });
-    setAccessToken(res.access_token);
-    return res;
   },
 
   async logout(): Promise<void> {
-    try {
-      await request<void>("/auth/logout", {
-        method: "POST",
-        retryOn401: false,
-      });
-    } finally {
-      clearAccessToken();
-    }
+    return withAuthLock(async () => {
+      try {
+        await request<void>("/auth/logout", {
+          method: "POST",
+          retryOn401: false,
+        });
+      } finally {
+        clearAccessToken();
+        broadcastAuthEvent({ type: "AUTH_LOGOUT", reason: "logout" });
+      }
+    });
   },
 
   async logoutAll(): Promise<void> {
-    try {
-      await request<void>("/auth/logout-all", {
-        method: "POST",
-        retryOn401: false,
-      });
-    } finally {
-      clearAccessToken();
-    }
+    return withAuthLock(async () => {
+      try {
+        await request<void>("/auth/logout-all", {
+          method: "POST",
+          retryOn401: false,
+        });
+      } finally {
+        clearAccessToken();
+        broadcastAuthEvent({ type: "AUTH_LOGOUT", reason: "logout_all" });
+      }
+    });
   },
 
   async getMe(): Promise<AuthMeResponseDto> {
@@ -1210,21 +1236,31 @@ export const icpeClient = {
   },
 
   async switchTenant(tenantId: string): Promise<SwitchTenantResponseDto> {
-    const res = await request<SwitchTenantResponseDto>("/auth/switch-tenant", {
-      method: "POST",
-      body: JSON.stringify({ tenant_id: tenantId }),
+    return withAuthLock(async () => {
+      const res = await request<SwitchTenantResponseDto>("/auth/switch-tenant", {
+        method: "POST",
+        body: JSON.stringify({ tenant_id: tenantId }),
+        retryOn401: false,
+      });
+      setAccessToken(res.access_token);
+      broadcastAuthEvent({
+        type: "AUTH_TENANT_SWITCHED",
+        tenantId: res.active_tenant.id,
+      });
+      return res;
     });
-    setAccessToken(res.access_token);
-    return res;
   },
 
   async changePassword(body: { current_password: string; new_password: string }): Promise<void> {
-    await request<void>("/auth/password/change", {
-      method: "POST",
-      body: JSON.stringify(body),
-      retryOn401: false,
+    return withAuthLock(async () => {
+      await request<void>("/auth/password/change", {
+        method: "POST",
+        body: JSON.stringify(body),
+        retryOn401: false,
+      });
+      clearAccessToken();
+      broadcastAuthEvent({ type: "AUTH_LOGOUT", reason: "password_changed" });
     });
-    clearAccessToken();
   },
 
   async acceptInvitation(body: {
