@@ -20,6 +20,7 @@ vi.mock("@tanstack/react-router", () => ({
       {children}
     </a>
   ),
+  useNavigate: () => vi.fn(),
 }));
 
 function makeAuthValue(overrides: Partial<AuthContextValue> = {}): AuthContextValue {

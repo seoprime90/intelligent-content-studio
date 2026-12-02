@@ -23,6 +23,7 @@ from icpe.integrations.nine_router import NineRouterAdapter
 from icpe.repositories import (
     AuthRepository,
     ContentPageRepository,
+    ContentProjectRepository,
     IntelligenceRepository,
     KeywordRepository,
     SiteRepository,
@@ -42,6 +43,7 @@ from icpe.services import (
     ApprovalService,
     AuthService,
     ClusteringService,
+    ContentProjectService,
     DecisionIntelligenceService,
     IntentService,
     MappingService,
@@ -189,6 +191,22 @@ def get_analysis_service(
 
 def get_approval_service() -> ApprovalService:
     return ApprovalService()
+
+
+def get_content_project_repo() -> ContentProjectRepository:
+    return ContentProjectRepository()
+
+
+def get_content_project_service(
+    project_repo: Annotated[ContentProjectRepository, Depends(get_content_project_repo)],
+    content_repo: Annotated[ContentPageRepository, Depends(get_content_repo)],
+    task_router: Annotated[TaskRouter, Depends(get_task_router)],
+) -> ContentProjectService:
+    return ContentProjectService(
+        project_repo=project_repo,
+        content_repo=content_repo,
+        task_router=task_router,
+    )
 
 
 def get_password_hasher(
