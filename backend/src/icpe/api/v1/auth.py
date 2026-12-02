@@ -22,6 +22,7 @@ from icpe.schemas.auth import (
     SwitchTenantRequest,
     SwitchTenantResponse,
 )
+from icpe.schemas.tenants import PendingInvitationRead
 from icpe.security.csrf import (
     REFRESH_COOKIE_NAME,
     CsrfValidationError,
@@ -61,7 +62,7 @@ def _error_response(
     return JSONResponse(status_code=status_code, content=content, headers=headers)
 
 
-def _handle_common_auth_exception(
+def handle_common_auth_exception(
     exc: Exception,
     *,
     settings: Settings,
@@ -137,7 +138,7 @@ async def login(
             user_agent=request.headers.get("user-agent"),
         )
     except Exception as exc:
-        handled = _handle_common_auth_exception(exc, settings=settings)
+        handled = handle_common_auth_exception(exc, settings=settings)
         if handled is not None:
             return handled
         raise
@@ -167,7 +168,7 @@ async def refresh_session(
             user_agent=request.headers.get("user-agent"),
         )
     except Exception as exc:
-        handled = _handle_common_auth_exception(exc, settings=settings)
+        handled = handle_common_auth_exception(exc, settings=settings)
         if handled is not None:
             return handled
         raise
@@ -195,7 +196,7 @@ async def logout(
             client_host=_client_host(request),
         )
     except Exception as exc:
-        handled = _handle_common_auth_exception(exc, settings=settings)
+        handled = handle_common_auth_exception(exc, settings=settings)
         if handled is not None:
             return handled
         raise
@@ -218,7 +219,7 @@ async def logout_all(
             client_host=_client_host(request),
         )
     except Exception as exc:
-        handled = _handle_common_auth_exception(exc, settings=settings)
+        handled = handle_common_auth_exception(exc, settings=settings)
         if handled is not None:
             return handled
         raise
@@ -237,7 +238,22 @@ async def get_me(
     try:
         return await auth_service.get_me(bearer_token=authorization)
     except Exception as exc:
-        handled = _handle_common_auth_exception(exc, settings=settings)
+        handled = handle_common_auth_exception(exc, settings=settings)
+        if handled is not None:
+            return handled
+        raise
+
+
+@router.get("/invitations", response_model=list[PendingInvitationRead])
+async def list_pending_invitations(
+    auth_service: Annotated[AuthService, Depends(get_auth_service)],
+    settings: Annotated[Settings, Depends(get_settings)],
+    authorization: Annotated[str | None, Header()] = None,
+) -> list[PendingInvitationRead] | JSONResponse:
+    try:
+        return await auth_service.list_pending_invitations(authorization)
+    except Exception as exc:
+        handled = handle_common_auth_exception(exc, settings=settings)
         if handled is not None:
             return handled
         raise
@@ -262,7 +278,7 @@ async def switch_tenant(
             user_agent=request.headers.get("user-agent"),
         )
     except Exception as exc:
-        handled = _handle_common_auth_exception(exc, settings=settings)
+        handled = handle_common_auth_exception(exc, settings=settings)
         if handled is not None:
             return handled
         raise
@@ -292,7 +308,7 @@ async def change_password(
             client_host=_client_host(request),
         )
     except Exception as exc:
-        handled = _handle_common_auth_exception(exc, settings=settings)
+        handled = handle_common_auth_exception(exc, settings=settings)
         if handled is not None:
             return handled
         raise
@@ -319,7 +335,7 @@ async def accept_invitation(
             client_host=_client_host(request),
         )
     except Exception as exc:
-        handled = _handle_common_auth_exception(exc, settings=settings)
+        handled = handle_common_auth_exception(exc, settings=settings)
         if handled is not None:
             return handled
         raise

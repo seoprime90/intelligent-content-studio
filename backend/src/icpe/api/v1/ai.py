@@ -61,9 +61,11 @@ from icpe.schemas.ai import (
     TaskProfileUpdate,
 )
 from icpe.security import (
+    ADMIN_ROLES,
+    ALL_ROLES,
+    EDITOR_ROLES,
     TenantContext,
-    get_authoritative_tenant_context,
-    get_tenant_context,
+    require_roles,
 )
 from icpe.services import DecisionIntelligenceService
 
@@ -144,7 +146,7 @@ def _to_profile_read(tp: AITaskProfile) -> TaskProfileRead:
 
 @router.get("/capabilities", response_model=list[AICapabilityRead])
 async def list_capabilities(
-    _ctx: Annotated[TenantContext, Depends(get_tenant_context)],
+    _ctx: Annotated[TenantContext, Depends(require_roles(*ALL_ROLES))],
     caps: Annotated[CapabilityRegistry, Depends(get_capability_registry)],
 ) -> list[AICapabilityRead]:
     return [
@@ -161,7 +163,7 @@ async def list_capabilities(
 
 @router.get("/providers", response_model=list[AIProviderRead])
 async def list_providers(
-    ctx: Annotated[TenantContext, Depends(get_authoritative_tenant_context)],
+    ctx: Annotated[TenantContext, Depends(require_roles(*ADMIN_ROLES, authoritative=True))],
     db: Annotated[AsyncSession, Depends(get_db)],
     reg: Annotated[ProviderRegistry, Depends(get_provider_registry)],
 ) -> list[AIProviderRead]:
@@ -174,7 +176,7 @@ async def list_providers(
 @router.post("/providers", response_model=AIProviderRead, status_code=status.HTTP_201_CREATED)
 async def create_provider(
     body: AIProviderCreate,
-    ctx: Annotated[TenantContext, Depends(get_authoritative_tenant_context)],
+    ctx: Annotated[TenantContext, Depends(require_roles(*ADMIN_ROLES, authoritative=True))],
     db: Annotated[AsyncSession, Depends(get_db)],
     reg: Annotated[ProviderRegistry, Depends(get_provider_registry)],
 ) -> AIProviderRead:
@@ -214,7 +216,7 @@ async def create_provider(
 async def update_provider(
     provider_id: str,
     body: AIProviderUpdate,
-    ctx: Annotated[TenantContext, Depends(get_authoritative_tenant_context)],
+    ctx: Annotated[TenantContext, Depends(require_roles(*ADMIN_ROLES, authoritative=True))],
     db: Annotated[AsyncSession, Depends(get_db)],
     reg: Annotated[ProviderRegistry, Depends(get_provider_registry)],
 ) -> AIProviderRead:
@@ -252,7 +254,7 @@ async def update_provider(
 @router.post("/providers/{provider_id}/test", response_model=ProviderTestResultRead)
 async def test_provider(
     provider_id: str,
-    ctx: Annotated[TenantContext, Depends(get_authoritative_tenant_context)],
+    ctx: Annotated[TenantContext, Depends(require_roles(*ADMIN_ROLES, authoritative=True))],
     db: Annotated[AsyncSession, Depends(get_db)],
     reg: Annotated[ProviderRegistry, Depends(get_provider_registry)],
     health: Annotated[ProviderHealthMonitor, Depends(get_health_monitor)],
@@ -278,7 +280,7 @@ async def test_provider(
 @router.post("/models/{model_id}/test", response_model=ProviderTestResultRead)
 async def test_model(
     model_id: str,
-    ctx: Annotated[TenantContext, Depends(get_authoritative_tenant_context)],
+    ctx: Annotated[TenantContext, Depends(require_roles(*ADMIN_ROLES, authoritative=True))],
     db: Annotated[AsyncSession, Depends(get_db)],
     reg: Annotated[ProviderRegistry, Depends(get_provider_registry)],
     model_reg: Annotated[ModelRegistry, Depends(get_model_registry)],
@@ -340,7 +342,7 @@ async def test_model(
 
 @router.get("/models", response_model=list[AIModelRead])
 async def list_models(
-    ctx: Annotated[TenantContext, Depends(get_tenant_context)],
+    ctx: Annotated[TenantContext, Depends(require_roles(*ALL_ROLES))],
     db: Annotated[AsyncSession, Depends(get_db)],
     reg: Annotated[ProviderRegistry, Depends(get_provider_registry)],
     model_reg: Annotated[ModelRegistry, Depends(get_model_registry)],
@@ -355,7 +357,7 @@ async def list_models(
 @router.post("/models", response_model=AIModelRead, status_code=status.HTTP_201_CREATED)
 async def register_model(
     body: AIModelCreate,
-    ctx: Annotated[TenantContext, Depends(get_authoritative_tenant_context)],
+    ctx: Annotated[TenantContext, Depends(require_roles(*ADMIN_ROLES, authoritative=True))],
     db: Annotated[AsyncSession, Depends(get_db)],
     model_reg: Annotated[ModelRegistry, Depends(get_model_registry)],
 ) -> AIModelRead:
@@ -394,7 +396,7 @@ async def register_model(
 
 @router.get("/task-profiles", response_model=list[TaskProfileRead])
 async def list_task_profiles(
-    ctx: Annotated[TenantContext, Depends(get_authoritative_tenant_context)],
+    ctx: Annotated[TenantContext, Depends(require_roles(*ADMIN_ROLES, authoritative=True))],
     db: Annotated[AsyncSession, Depends(get_db)],
     reg: Annotated[ProviderRegistry, Depends(get_provider_registry)],
     profiles: Annotated[TaskProfileRegistry, Depends(get_task_profile_registry)],
@@ -409,7 +411,7 @@ async def list_task_profiles(
 async def update_task_profile(
     profile_id: str,
     body: TaskProfileUpdate,
-    ctx: Annotated[TenantContext, Depends(get_authoritative_tenant_context)],
+    ctx: Annotated[TenantContext, Depends(require_roles(*ADMIN_ROLES, authoritative=True))],
     db: Annotated[AsyncSession, Depends(get_db)],
     profiles: Annotated[TaskProfileRegistry, Depends(get_task_profile_registry)],
 ) -> TaskProfileRead:
@@ -471,7 +473,7 @@ async def update_task_profile(
 async def add_routing_rule(
     profile_id: str,
     body: RoutingRuleCreate,
-    ctx: Annotated[TenantContext, Depends(get_authoritative_tenant_context)],
+    ctx: Annotated[TenantContext, Depends(require_roles(*ADMIN_ROLES, authoritative=True))],
     db: Annotated[AsyncSession, Depends(get_db)],
     profiles: Annotated[TaskProfileRegistry, Depends(get_task_profile_registry)],
 ) -> RoutingRuleRead:
@@ -515,7 +517,7 @@ async def add_routing_rule(
 async def add_fallback_rule(
     profile_id: str,
     body: FallbackRuleCreate,
-    ctx: Annotated[TenantContext, Depends(get_authoritative_tenant_context)],
+    ctx: Annotated[TenantContext, Depends(require_roles(*ADMIN_ROLES, authoritative=True))],
     db: Annotated[AsyncSession, Depends(get_db)],
     profiles: Annotated[TaskProfileRegistry, Depends(get_task_profile_registry)],
 ) -> FallbackRuleRead:
@@ -558,7 +560,7 @@ async def add_fallback_rule(
 
 @router.get("/usage", response_model=AIUsageSummaryRead)
 async def get_usage_summary(
-    ctx: Annotated[TenantContext, Depends(get_authoritative_tenant_context)],
+    ctx: Annotated[TenantContext, Depends(require_roles(*ADMIN_ROLES, authoritative=True))],
     db: Annotated[AsyncSession, Depends(get_db)],
     usage: Annotated[UsageTracker, Depends(get_usage_tracker)],
     days: int = Query(default=30, ge=1, le=365),
@@ -569,7 +571,7 @@ async def get_usage_summary(
 
 @router.get("/logs", response_model=list[AIRequestLogRead])
 async def list_request_logs(
-    ctx: Annotated[TenantContext, Depends(get_authoritative_tenant_context)],
+    ctx: Annotated[TenantContext, Depends(require_roles(*ADMIN_ROLES, authoritative=True))],
     db: Annotated[AsyncSession, Depends(get_db)],
     limit: int = Query(default=50, ge=1, le=200),
 ) -> list[AIRequestLogRead]:
@@ -603,7 +605,7 @@ async def list_request_logs(
 
 @router.get("/evaluations", response_model=list[AIEvaluationRead])
 async def list_evaluations(
-    ctx: Annotated[TenantContext, Depends(get_tenant_context)],
+    ctx: Annotated[TenantContext, Depends(require_roles(*ALL_ROLES))],
     db: Annotated[AsyncSession, Depends(get_db)],
 ) -> list[AIEvaluationRead]:
     res = await db.execute(
@@ -633,7 +635,7 @@ async def list_evaluations(
 @router.post("/evaluations", response_model=AIEvaluationRead, status_code=status.HTTP_201_CREATED)
 async def create_evaluation(
     body: AIEvaluationCreate,
-    ctx: Annotated[TenantContext, Depends(get_tenant_context)],
+    ctx: Annotated[TenantContext, Depends(require_roles(*EDITOR_ROLES))],
     db: Annotated[AsyncSession, Depends(get_db)],
     decision_svc: Annotated[DecisionIntelligenceService, Depends(get_decision_service)],
 ) -> AIEvaluationRead:
@@ -670,7 +672,7 @@ async def create_evaluation(
 
 @router.get("/audit-logs", response_model=list[AIAuditLogRead])
 async def list_ai_audit_logs(
-    ctx: Annotated[TenantContext, Depends(get_authoritative_tenant_context)],
+    ctx: Annotated[TenantContext, Depends(require_roles(*ADMIN_ROLES, authoritative=True))],
     db: Annotated[AsyncSession, Depends(get_db)],
     limit: int = Query(default=30, ge=1, le=200),
 ) -> list[AIAuditLogRead]:

@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
+from typing import Any
 
 from fastapi import FastAPI, Request, status
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
@@ -13,6 +16,36 @@ from icpe.api.router import api_v1_router
 from icpe.config import get_settings
 from icpe.db import dispose_engine
 from icpe.repositories import EntityNotFoundError, ValidationConflictError
+
+_SENSITIVE_VALIDATION_FIELDS = frozenset(
+    {
+        "password",
+        "initial_password",
+        "current_password",
+        "new_password",
+        "token",
+        "raw_token",
+        "secret",
+    }
+)
+
+
+def _sanitize_validation_errors(errors: Sequence[Any]) -> list[dict[str, Any]]:
+    sanitized: list[dict[str, Any]] = []
+    for err in errors:
+        copy = dict(err)
+        loc = copy.get("loc")
+        if (
+            isinstance(loc, (tuple, list))
+            and any(
+                isinstance(part, str) and part.lower() in _SENSITIVE_VALIDATION_FIELDS
+                for part in loc
+            )
+            and "input" in copy
+        ):
+            copy["input"] = "[redacted]"
+        sanitized.append(copy)
+    return sanitized
 
 
 @asynccontextmanager
@@ -69,6 +102,16 @@ def create_app() -> FastAPI:
         allow_methods=["*"],
         allow_headers=allowed_headers,
     )
+
+    @app.exception_handler(RequestValidationError)
+    async def validation_exception_handler(
+        _req: Request, exc: RequestValidationError
+    ) -> JSONResponse:
+        safe_errors = _sanitize_validation_errors(exc.errors())
+        return JSONResponse(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            content={"detail": jsonable_encoder(safe_errors)},
+        )
 
     @app.exception_handler(EntityNotFoundError)
     async def not_found_handler(_req: Request, exc: EntityNotFoundError) -> JSONResponse:

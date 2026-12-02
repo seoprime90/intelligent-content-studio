@@ -11,7 +11,12 @@ from icpe.api.deps import get_intel_repo, get_site_repo, get_sync_service
 from icpe.db import SyncJob, get_db
 from icpe.repositories import IntelligenceRepository, SiteRepository
 from icpe.schemas.intelligence import SyncHistoryRead, SyncJobRead, SyncTriggerRequest
-from icpe.security import TenantContext, get_tenant_context
+from icpe.security import (
+    ALL_ROLES,
+    EDITOR_ROLES,
+    TenantContext,
+    require_roles,
+)
 from icpe.services import SyncService
 
 router = APIRouter(prefix="/sites/{site_id}/sync", tags=["sync"])
@@ -53,7 +58,7 @@ def to_sync_job_read(job: SyncJob) -> SyncJobRead:
 async def trigger_sync(
     site_id: str,
     body: SyncTriggerRequest,
-    ctx: Annotated[TenantContext, Depends(get_tenant_context)],
+    ctx: Annotated[TenantContext, Depends(require_roles(*EDITOR_ROLES))],
     db: Annotated[AsyncSession, Depends(get_db)],
     sync_svc: Annotated[SyncService, Depends(get_sync_service)],
     intel_repo: Annotated[IntelligenceRepository, Depends(get_intel_repo)],
@@ -76,7 +81,7 @@ async def trigger_sync(
 @router.get("/history", response_model=list[SyncJobRead])
 async def list_sync_history(
     site_id: str,
-    ctx: Annotated[TenantContext, Depends(get_tenant_context)],
+    ctx: Annotated[TenantContext, Depends(require_roles(*ALL_ROLES))],
     db: Annotated[AsyncSession, Depends(get_db)],
     site_repo: Annotated[SiteRepository, Depends(get_site_repo)],
     intel_repo: Annotated[IntelligenceRepository, Depends(get_intel_repo)],

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Annotated
@@ -26,6 +27,34 @@ class TenantContext:
     actor: str
     role: str = "editor"
     user_id: str = ""
+
+
+VALID_ROLES = frozenset({"owner", "admin", "editor", "viewer"})
+ALL_ROLES = ("owner", "admin", "editor", "viewer")
+ADMIN_ROLES = ("owner", "admin")
+EDITOR_ROLES = ("owner", "admin", "editor")
+OWNER_ONLY = ("owner",)
+
+
+def require_roles(
+    *allowed_roles: str, authoritative: bool = False
+) -> Callable[..., Awaitable[TenantContext]]:
+    """Build a FastAPI dependency that enforces a validated tenant role set."""
+    if not allowed_roles or any(
+        not isinstance(role, str) or role not in VALID_ROLES for role in allowed_roles
+    ):
+        raise ValueError("allowed_roles must contain one or more valid tenant roles")
+    resolver = get_authoritative_tenant_context if authoritative else get_tenant_context
+
+    async def dependency(ctx: TenantContext = Depends(resolver)) -> TenantContext:  # noqa: B008
+        if ctx.role not in allowed_roles:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Insufficient permissions for this operation",
+            )
+        return ctx
+
+    return dependency
 
 
 def _as_utc(dt: datetime) -> datetime:

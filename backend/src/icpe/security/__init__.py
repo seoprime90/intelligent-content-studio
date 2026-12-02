@@ -1,9 +1,15 @@
 """Security package."""
 
 from icpe.security.auth import (
+    ADMIN_ROLES,
+    ALL_ROLES,
+    EDITOR_ROLES,
+    OWNER_ONLY,
+    VALID_ROLES,
     TenantContext,
     get_authoritative_tenant_context,
     get_tenant_context,
+    require_roles,
 )
 from icpe.security.authz_cache import (
     MAX_AUTHZ_CACHE_TTL_SECONDS,
@@ -54,6 +60,10 @@ from icpe.security.tokens import (
 
 __all__ = [
     "AUTH_COOKIE_PATH",
+    "ADMIN_ROLES",
+    "ALL_ROLES",
+    "EDITOR_ROLES",
+    "OWNER_ONLY",
     "AuthRateLimiter",
     "AuthzCache",
     "BoundedArgon2idHasher",
@@ -74,6 +84,7 @@ __all__ = [
     "RateLimitExceededError",
     "RateLimiterUnavailableError",
     "TenantContext",
+    "VALID_ROLES",
     "TokenValidationError",
     "VerifiedAccessToken",
     "clear_auth_cookies",
@@ -84,6 +95,7 @@ __all__ = [
     "get_authz_cache",
     "get_jwt_keyring",
     "get_tenant_context",
+    "require_roles",
     "hash_email",
     "hash_user_agent",
     "set_auth_cookies",

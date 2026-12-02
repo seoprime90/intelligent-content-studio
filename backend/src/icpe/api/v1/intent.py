@@ -26,7 +26,12 @@ from icpe.schemas.intelligence import (
     IntentClassificationRead,
     IntentOverrideRequest,
 )
-from icpe.security import TenantContext, get_tenant_context
+from icpe.security import (
+    ALL_ROLES,
+    EDITOR_ROLES,
+    TenantContext,
+    require_roles,
+)
 from icpe.services import IntentService
 
 router = APIRouter(prefix="/sites/{site_id}/intent", tags=["intent"])
@@ -61,7 +66,7 @@ def _to_intent_read(
 @router.get("", response_model=list[IntentClassificationRead])
 async def list_intents(
     site_id: str,
-    ctx: Annotated[TenantContext, Depends(get_tenant_context)],
+    ctx: Annotated[TenantContext, Depends(require_roles(*ALL_ROLES))],
     db: Annotated[AsyncSession, Depends(get_db)],
     site_repo: Annotated[SiteRepository, Depends(get_site_repo)],
     intel_repo: Annotated[IntelligenceRepository, Depends(get_intel_repo)],
@@ -84,7 +89,7 @@ async def list_intents(
 @router.post("/classify", response_model=dict[str, int])
 async def run_intent_classification(
     site_id: str,
-    ctx: Annotated[TenantContext, Depends(get_tenant_context)],
+    ctx: Annotated[TenantContext, Depends(require_roles(*EDITOR_ROLES))],
     db: Annotated[AsyncSession, Depends(get_db)],
     site_repo: Annotated[SiteRepository, Depends(get_site_repo)],
     intent_svc: Annotated[IntentService, Depends(get_intent_service)],
@@ -106,7 +111,7 @@ async def run_intent_classification(
 async def bulk_approve_intents(
     site_id: str,
     body: IntentBulkApproveRequest,
-    ctx: Annotated[TenantContext, Depends(get_tenant_context)],
+    ctx: Annotated[TenantContext, Depends(require_roles(*EDITOR_ROLES))],
     db: Annotated[AsyncSession, Depends(get_db)],
     site_repo: Annotated[SiteRepository, Depends(get_site_repo)],
     intent_svc: Annotated[IntentService, Depends(get_intent_service)],
@@ -124,7 +129,7 @@ async def override_intent(
     site_id: str,
     intent_id: str,
     body: IntentOverrideRequest,
-    ctx: Annotated[TenantContext, Depends(get_tenant_context)],
+    ctx: Annotated[TenantContext, Depends(require_roles(*EDITOR_ROLES))],
     db: Annotated[AsyncSession, Depends(get_db)],
     site_repo: Annotated[SiteRepository, Depends(get_site_repo)],
     intent_svc: Annotated[IntentService, Depends(get_intent_service)],
@@ -157,7 +162,7 @@ async def override_intent(
 async def reset_intent(
     site_id: str,
     intent_id: str,
-    ctx: Annotated[TenantContext, Depends(get_tenant_context)],
+    ctx: Annotated[TenantContext, Depends(require_roles(*EDITOR_ROLES))],
     db: Annotated[AsyncSession, Depends(get_db)],
     site_repo: Annotated[SiteRepository, Depends(get_site_repo)],
     intent_svc: Annotated[IntentService, Depends(get_intent_service)],

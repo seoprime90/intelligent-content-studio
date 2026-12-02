@@ -44,6 +44,7 @@ from icpe.services import (
     MappingService,
     SyncService,
 )
+from icpe.services.tenant_governance_service import TenantGovernanceService
 
 
 def get_vault(settings: Annotated[Settings, Depends(get_settings)]) -> CredentialVault:
@@ -229,3 +230,12 @@ def get_auth_service(
         keyring=keyring,
         rate_limiter=rate_limiter,
     )
+
+
+def get_tenant_governance_service(
+    repo: Annotated[AuthRepository, Depends(get_auth_repo)],
+    hasher: Annotated[BoundedArgon2idHasher, Depends(get_password_hasher)],
+    rate_limiter: Annotated[AuthRateLimiter, Depends(get_auth_rate_limiter)],
+) -> TenantGovernanceService:
+    """Use only the auth database session for tenant governance operations."""
+    return TenantGovernanceService(repo=repo, hasher=hasher, rate_limiter=rate_limiter)
