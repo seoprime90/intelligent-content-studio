@@ -41,12 +41,14 @@ from icpe.security import (
 router = APIRouter(prefix="/sites/{site_id}/keywords", tags=["keywords"])
 
 
-_POSITION_BANDS: dict[str, tuple[float, float]] = {
-    "1-3": (1.0, 3.0),
-    "4-10": (3.0001, 10.0),
-    "11-20": (10.0001, 20.0),
-    "20+": (20.0001, float("inf")),
-}
+def _matches_position_band(position: float, band: Literal["1-3", "4-10", "11-20", "20+"]) -> bool:
+    if band == "1-3":
+        return 1.0 <= position <= 3.0
+    if band == "4-10":
+        return 3.0 < position <= 10.0
+    if band == "11-20":
+        return 10.0 < position <= 20.0
+    return position > 20.0
 
 
 def _derive_association(
@@ -162,7 +164,6 @@ async def list_keywords(
         agg["p_end"] = max(agg["p_end"], m.period_end)
 
     term = search.strip().lower()
-    band_range = _POSITION_BANDS.get(position_band) if position_band else None
 
     candidates: list[KeywordRead] = []
     for k in keywords:
@@ -197,12 +198,10 @@ async def list_keywords(
                 period_end=agg_opt["p_end"],
             )
 
-        if band_range is not None:
-            if gsc_summary is None:
-                continue
-            low, high = band_range
-            if not (low <= gsc_summary.position <= high):
-                continue
+        if position_band is not None and (
+            gsc_summary is None or not _matches_position_band(gsc_summary.position, position_band)
+        ):
+            continue
 
         sv = (
             SearchVolumeRead(

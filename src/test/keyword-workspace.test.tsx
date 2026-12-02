@@ -7,7 +7,10 @@ import type { AuthContextValue } from "@/features/auth/authTypes";
 import * as demoPolicyModule from "@/features/auth/demoPolicy";
 import { SiteProvider } from "@/features/keywords/SiteContext";
 import { KiDataProvider } from "@/features/keywords/ki/KiDataContext";
-import { KeywordDatabasePage } from "@/features/keywords/ki/KeywordDatabasePage";
+import {
+  KeywordDatabasePage,
+  matchesPositionBand,
+} from "@/features/keywords/ki/KeywordDatabasePage";
 import * as hydratedModule from "@/hooks/use-hydrated";
 import { icpeClient } from "@/lib/api/icpeClient";
 
@@ -209,6 +212,7 @@ describe("KI-01 Live Keyword Workspace", () => {
               siteId: "site-live-1",
               tenantId: "ten-1",
               keyword: "کوله پشتی کوهنوردی",
+              sourceName: "gsc",
               association: "primary",
               contentId: "pg-1",
               clusterId: "cl-1",
@@ -266,6 +270,9 @@ describe("KI-01 Live Keyword Workspace", () => {
 
     expect(container.textContent).toContain("کوله پشتی کوهنوردی");
     expect(container.textContent).toContain("تجهیزات سفر");
+    expect(container.textContent).toContain("منبع داده:");
+    expect(container.textContent).toContain("FastAPI / PostgreSQL");
+    expect(container.textContent).toContain("آخرین همگام‌سازی:");
     expect(container.textContent).not.toContain("داده نمایشی");
     expect(container.textContent).not.toContain("نمایشی");
     expect(listKeywordsPageSpy).toHaveBeenCalledWith(
@@ -283,6 +290,7 @@ describe("KI-01 Live Keyword Workspace", () => {
 
     expect(getMetricsSpy).toHaveBeenCalledWith("site-live-1", "kw-1");
     expect(document.body.textContent).toContain("راهنمای کوله پشتی");
+    expect(document.body.textContent).toContain("Google Search Console");
     expect(document.body.textContent).toContain("جزئیات و معیارهای کلمه کلیدی");
     expect(document.body.textContent).not.toContain("یک معیار نمایشی است");
 
@@ -331,5 +339,20 @@ describe("KI-01 Live Keyword Workspace", () => {
 
     expect(container.textContent).toContain("داده نمایشی");
     expect(container.textContent).toContain("بهترین کفش کوهنوردی");
+  });
+
+  it.each([
+    { position: 3.5, expected: "4-10" as const },
+    { position: 4, expected: "4-10" as const },
+    { position: 10, expected: "4-10" as const },
+    { position: 10.5, expected: "11-20" as const },
+    { position: 11, expected: "11-20" as const },
+    { position: 20, expected: "11-20" as const },
+    { position: 20.1, expected: "20+" as const },
+  ])("maps boundary position $position exclusively to band $expected", ({ position, expected }) => {
+    const bands = ["1-3", "4-10", "11-20", "20+"] as const;
+    for (const band of bands) {
+      expect(matchesPositionBand(position, band)).toBe(band === expected);
+    }
   });
 });

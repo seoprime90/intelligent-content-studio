@@ -296,3 +296,65 @@ async def test_keyword_workspace_tenant_isolation_and_rbac(
         assert patch_res.json()["status"] == "ignored"
     finally:
         app.dependency_overrides.pop(get_tenant_context, None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("position", "expected_band"),
+    [
+        (3.5, "4-10"),
+        (4.0, "4-10"),
+        (10.0, "4-10"),
+        (10.5, "11-20"),
+        (11.0, "11-20"),
+        (20.0, "11-20"),
+        (20.1, "20+"),
+    ],
+)
+async def test_keyword_workspace_position_band_boundaries(
+    api_client: AsyncClient,
+    db_engine: AsyncEngine,
+    position: float,
+    expected_band: str,
+) -> None:
+    tenant_id = "tenant-band"
+    factory = async_sessionmaker(bind=db_engine, expire_on_commit=False, autoflush=False)
+    async with factory() as session:
+        site_repo = SiteRepository(CredentialVault())
+        kw_repo = KeywordRepository()
+        site = await site_repo.create_site(
+            session, tenant_id=tenant_id, name="Band Site", domain="band.example"
+        )
+        kw, _ = await kw_repo.upsert_keyword(
+            session, tenant_id=tenant_id, site_id=site.id, keyword_text=f"kw-{position}"
+        )
+        session.add(
+            KeywordMetric(
+                tenant_id=tenant_id,
+                site_id=site.id,
+                keyword_id=kw.id,
+                page_id=None,
+                metric_date=date(2026, 11, 20),
+                period_start=date(2026, 11, 1),
+                period_end=date(2026, 11, 28),
+                clicks=10,
+                impressions=100,
+                ctr=10.0,
+                avg_position=position,
+                source="gsc",
+            )
+        )
+        await session.commit()
+        site_id = site.id
+        kw_id = kw.id
+
+    headers = {"X-Tenant-Id": tenant_id}
+    base = f"/api/v1/sites/{site_id}/keywords"
+    for band in ("1-3", "4-10", "11-20", "20+"):
+        res = await api_client.get(base, params={"position_band": band}, headers=headers)
+        assert res.status_code == 200
+        ids_in_band = [item["id"] for item in res.json()["items"]]
+        if band == expected_band:
+            assert ids_in_band == [kw_id]
+        else:
+            assert ids_in_band == []

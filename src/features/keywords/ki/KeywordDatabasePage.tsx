@@ -58,19 +58,29 @@ const STATUS: Record<KeywordStatus, string> = {
   new: "جدید",
   ignored: "نادیده",
 };
-const BANDS: Record<string, [number, number]> = {
-  "1-3": [1, 3],
-  "4-10": [3.01, 10],
-  "11-20": [10.01, 20],
-  "20+": [20.01, Infinity],
+const POSITION_BANDS = ["1-3", "4-10", "11-20", "20+"] as const;
+type PositionBand = (typeof POSITION_BANDS)[number];
+
+const SOURCE_LABELS: Record<string, string> = {
+  gsc: "Google Search Console",
+  wordpress: "WordPress",
+  manual: "ثبت دستی",
 };
-type PositionBand = "1-3" | "4-10" | "11-20" | "20+";
+
+export function matchesPositionBand(position: number, band: PositionBand): boolean {
+  if (band === "1-3") return position >= 1 && position <= 3;
+  if (band === "4-10") return position > 3 && position <= 10;
+  if (band === "11-20") return position > 10 && position <= 20;
+  return position > 20;
+}
+
 type SortKey = "keyword" | "clicks" | "impressions" | "ctr" | "position" | "score";
 
 type Row = KeywordRecord & {
   intent: SearchIntent | null;
   clusterName: string | null;
   page: string | null;
+  sourceName?: string | undefined;
   opportunityBreakdown?: Record<string, number>;
   mappings?: PageKeywordMapping[];
   gscPeriodStart?: string | null;
@@ -108,6 +118,7 @@ function keywordRows(ws: SiteWorkspace): Row[] {
 function mapLiveKeywordRow(k: KeywordWorkspaceItem, ws: SiteWorkspace): Row {
   return {
     ...k,
+    sourceName: k.sourceName,
     clusterName: k.clusterName ?? ws.clusters.find((c) => c.id === k.clusterId)?.name ?? null,
     page:
       k.mappings.find((m) => m.pageId === k.contentId)?.pageTitle ??
@@ -117,7 +128,7 @@ function mapLiveKeywordRow(k: KeywordWorkspaceItem, ws: SiteWorkspace): Row {
 }
 
 function KeywordBody({ ws }: { ws: SiteWorkspace }) {
-  const { mode } = useSites();
+  const { mode, activeSite } = useSites();
   const { act } = useKiWorkspace();
   const queryClient = useQueryClient();
   const isLive = mode === "live";
@@ -174,9 +185,7 @@ function KeywordBody({ ws }: { ws: SiteWorkspace }) {
       (r) => cluster === ALL || r.clusterId === cluster,
       (r) => assoc === ALL || r.association === assoc,
       (r) => status === ALL || r.status === status,
-      (r) =>
-        band === ALL ||
-        (!!r.gsc && r.gsc.position >= BANDS[band]![0] && r.gsc.position <= BANDS[band]![1]),
+      (r) => band === ALL || (!!r.gsc && matchesPositionBand(r.gsc.position, band as PositionBand)),
     ],
     sortValue: (r) =>
       sort.key === "keyword"
@@ -233,6 +242,20 @@ function KeywordBody({ ws }: { ws: SiteWorkspace }) {
 
   return (
     <>
+      {isLive && activeSite && (
+        <div className="mb-4 flex flex-wrap items-center gap-x-6 gap-y-2 rounded-lg border bg-card px-4 py-2.5 text-xs text-muted-foreground">
+          <span>
+            منبع داده: <strong className="font-medium text-foreground">FastAPI / PostgreSQL</strong>
+          </span>
+          <span>
+            آخرین همگام‌سازی:{" "}
+            <strong className="font-medium text-foreground">
+              {activeSite.lastSyncAt ? faDate(activeSite.lastSyncAt) : "هرگز"}
+            </strong>
+          </span>
+        </div>
+      )}
+
       <Toolbar
         search={search}
         onSearch={(v) => reset(() => setSearch(v))}
@@ -277,7 +300,7 @@ function KeywordBody({ ws }: { ws: SiteWorkspace }) {
           label="رتبه"
           value={band}
           onChange={(v) => reset(() => setBand(v))}
-          options={Object.keys(BANDS).map((b) => ({ value: b, label: b }))}
+          options={POSITION_BANDS.map((b) => ({ value: b, label: b }))}
         />
       </Toolbar>
 
@@ -402,6 +425,12 @@ function KeywordBody({ ws }: { ws: SiteWorkspace }) {
                   <dd>
                     <IntentBadge intent={open.intent} />
                   </dd>
+                  {isLive && open.sourceName && (
+                    <>
+                      <dt className="text-muted-foreground">منبع داده</dt>
+                      <dd>{SOURCE_LABELS[open.sourceName] ?? open.sourceName}</dd>
+                    </>
+                  )}
                   <dt className="text-muted-foreground">کلیک / نمایش</dt>
                   <dd>
                     {open.gsc
