@@ -9,6 +9,7 @@ from icpe.security.auth import (
     TenantContext,
     get_authoritative_tenant_context,
     get_tenant_context,
+    get_tenant_db,
     require_roles,
 )
 from icpe.security.authz_cache import (
@@ -92,6 +93,7 @@ __all__ = [
     "generate_ed25519_pem_pair",
     "generate_opaque_token",
     "get_authoritative_tenant_context",
+    "get_tenant_db",
     "get_authz_cache",
     "get_jwt_keyring",
     "get_tenant_context",

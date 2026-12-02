@@ -8,13 +8,14 @@ from fastapi import APIRouter, Depends, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from icpe.api.deps import get_intel_repo, get_site_repo, get_sync_service
-from icpe.db import SyncJob, get_db
+from icpe.db import SyncJob
 from icpe.repositories import IntelligenceRepository, SiteRepository
 from icpe.schemas.intelligence import SyncHistoryRead, SyncJobRead, SyncTriggerRequest
 from icpe.security import (
     ALL_ROLES,
     EDITOR_ROLES,
     TenantContext,
+    get_tenant_db,
     require_roles,
 )
 from icpe.services import SyncService
@@ -59,7 +60,7 @@ async def trigger_sync(
     site_id: str,
     body: SyncTriggerRequest,
     ctx: Annotated[TenantContext, Depends(require_roles(*EDITOR_ROLES))],
-    db: Annotated[AsyncSession, Depends(get_db)],
+    db: Annotated[AsyncSession, Depends(get_tenant_db)],
     sync_svc: Annotated[SyncService, Depends(get_sync_service)],
     intel_repo: Annotated[IntelligenceRepository, Depends(get_intel_repo)],
 ) -> SyncJobRead:
@@ -82,7 +83,7 @@ async def trigger_sync(
 async def list_sync_history(
     site_id: str,
     ctx: Annotated[TenantContext, Depends(require_roles(*ALL_ROLES))],
-    db: Annotated[AsyncSession, Depends(get_db)],
+    db: Annotated[AsyncSession, Depends(get_tenant_db)],
     site_repo: Annotated[SiteRepository, Depends(get_site_repo)],
     intel_repo: Annotated[IntelligenceRepository, Depends(get_intel_repo)],
 ) -> list[SyncJobRead]:

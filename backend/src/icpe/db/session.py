@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 
-from sqlalchemy.engine import make_url
+from sqlalchemy import event, text
+from sqlalchemy.engine import Connection, make_url
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
@@ -18,6 +20,72 @@ _engine: AsyncEngine | None = None
 _session_factory: async_sessionmaker[AsyncSession] | None = None
 _auth_engine: AsyncEngine | None = None
 _auth_session_factory: async_sessionmaker[AsyncSession] | None = None
+
+
+def bind_tenant_session(session: AsyncSession, tenant_id: str) -> None:
+    """Set transaction-local tenant context for every transaction on this session."""
+    cleaned = tenant_id.strip()
+    if not cleaned:
+        raise ValueError("Verified non-empty tenant_id is required.")
+    if "icpe_tenant_listener" in session.info:
+        _unbind_tenant_session(session)
+    session.info["icpe_tenant_id"] = cleaned
+
+    def set_tenant_context(
+        sync_session: object, transaction: object, connection: Connection
+    ) -> None:
+        del sync_session, transaction
+        connection.execute(
+            text("SELECT set_config('app.current_tenant_id', :tid, true)"), {"tid": cleaned}
+        )
+
+    session.info["icpe_tenant_listener"] = set_tenant_context
+    event.listen(session.sync_session, "after_begin", set_tenant_context)
+
+
+def _unbind_tenant_session(session: AsyncSession, *_: object) -> None:
+    listener = session.info.pop("icpe_tenant_listener", None)
+    if listener is not None and event.contains(session.sync_session, "after_begin", listener):
+        event.remove(session.sync_session, "after_begin", listener)
+    session.info.pop("icpe_tenant_id", None)
+
+
+@asynccontextmanager
+async def tenant_session_scope(
+    session: AsyncSession, tenant_id: str
+) -> AsyncIterator[AsyncSession]:
+    cleaned = tenant_id.strip()
+    if not cleaned:
+        raise ValueError("Verified non-empty tenant_id is required.")
+    try:
+        # Apply GUC before registering after_begin so a fresh session sends set_config once.
+        await session.execute(
+            text("SELECT set_config('app.current_tenant_id', :tid, true)"),
+            {"tid": cleaned},
+        )
+        bind_tenant_session(session, cleaned)
+        yield session
+    finally:
+        _unbind_tenant_session(session)
+
+
+@asynccontextmanager
+async def open_tenant_session(
+    tenant_id: str,
+    *,
+    session_factory: async_sessionmaker[AsyncSession] | None = None,
+) -> AsyncIterator[AsyncSession]:
+    cleaned = tenant_id.strip()
+    if not cleaned:
+        raise ValueError("Verified non-empty tenant_id is required.")
+    factory = session_factory or get_session_factory()
+    async with factory() as session:
+        try:
+            async with tenant_session_scope(session, cleaned):
+                yield session
+        finally:
+            if session.in_transaction():
+                await session.rollback()
 
 
 def get_engine() -> AsyncEngine:

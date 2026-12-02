@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 
 from sqlalchemy import select
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from icpe.db.ai_models import AICapability
@@ -132,19 +132,29 @@ class CapabilityRegistry:
     async def ensure_seeded(self, session: AsyncSession) -> None:
         res = await session.execute(select(AICapability.id))
         existing = set(res.scalars().all())
-        for spec in CAPABILITY_SPECS.values():
-            if spec.id.value not in existing:
-                try:
-                    async with session.begin_nested():
-                        session.add(
-                            AICapability(
-                                id=spec.id.value,
-                                name=spec.name,
-                                description=spec.description,
-                                input_formats_json=list(spec.input_formats),
-                                output_formats_json=list(spec.output_formats),
-                            )
+        missing = [spec for spec in CAPABILITY_SPECS.values() if spec.id.value not in existing]
+        if not missing:
+            return
+        for spec in missing:
+            try:
+                async with session.begin_nested():
+                    session.add(
+                        AICapability(
+                            id=spec.id.value,
+                            name=spec.name,
+                            description=spec.description,
+                            input_formats_json=list(spec.input_formats),
+                            output_formats_json=list(spec.output_formats),
                         )
-                        await session.flush()
-                except IntegrityError:
-                    pass
+                    )
+                    await session.flush()
+            except IntegrityError:
+                pass
+            except DBAPIError as exc:
+                if getattr(exc.orig, "sqlstate", None) == "42501":
+                    raise RuntimeError(
+                        "ai_capabilities catalog is missing required rows and the runtime "
+                        "database role lacks INSERT privilege; seed ai_capabilities with the "
+                        "database owner/migrator role before running icpe_app_runtime."
+                    ) from exc
+                raise

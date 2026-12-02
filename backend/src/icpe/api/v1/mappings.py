@@ -8,7 +8,6 @@ from fastapi import APIRouter, Depends, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from icpe.api.deps import get_content_repo, get_keyword_repo, get_mapping_service, get_site_repo
-from icpe.db import get_db
 from icpe.repositories import ContentPageRepository, KeywordRepository, SiteRepository
 from icpe.schemas.keywords import (
     PageKeywordAssignRequest,
@@ -19,6 +18,7 @@ from icpe.security import (
     ALL_ROLES,
     EDITOR_ROLES,
     TenantContext,
+    get_tenant_db,
     require_roles,
 )
 from icpe.services import MappingService
@@ -30,7 +30,7 @@ router = APIRouter(prefix="/sites/{site_id}/mappings", tags=["mappings"])
 async def list_mappings(
     site_id: str,
     ctx: Annotated[TenantContext, Depends(require_roles(*ALL_ROLES))],
-    db: Annotated[AsyncSession, Depends(get_db)],
+    db: Annotated[AsyncSession, Depends(get_tenant_db)],
     site_repo: Annotated[SiteRepository, Depends(get_site_repo)],
     content_repo: Annotated[ContentPageRepository, Depends(get_content_repo)],
     keyword_repo: Annotated[KeywordRepository, Depends(get_keyword_repo)],
@@ -75,7 +75,7 @@ async def assign_mapping(
     site_id: str,
     body: PageKeywordAssignRequest,
     ctx: Annotated[TenantContext, Depends(require_roles(*EDITOR_ROLES))],
-    db: Annotated[AsyncSession, Depends(get_db)],
+    db: Annotated[AsyncSession, Depends(get_tenant_db)],
     mapping_svc: Annotated[MappingService, Depends(get_mapping_service)],
     content_repo: Annotated[ContentPageRepository, Depends(get_content_repo)],
     keyword_repo: Annotated[KeywordRepository, Depends(get_keyword_repo)],
@@ -122,7 +122,7 @@ async def review_mapping(
     mapping_id: str,
     body: PageKeywordReviewRequest,
     ctx: Annotated[TenantContext, Depends(require_roles(*EDITOR_ROLES))],
-    db: Annotated[AsyncSession, Depends(get_db)],
+    db: Annotated[AsyncSession, Depends(get_tenant_db)],
     mapping_svc: Annotated[MappingService, Depends(get_mapping_service)],
     content_repo: Annotated[ContentPageRepository, Depends(get_content_repo)],
     keyword_repo: Annotated[KeywordRepository, Depends(get_keyword_repo)],

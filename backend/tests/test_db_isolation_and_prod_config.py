@@ -191,12 +191,16 @@ def test_production_valid_config_and_vault_succeed(monkeypatch: pytest.MonkeyPat
     fernet_key = Fernet.generate_key().decode("utf-8")
     kid, priv_pem, vkeys_json = _generate_ed25519_env()
     auth_db_url = "postgresql+asyncpg://icpe_auth_login:strong-prod-pass-123@db:5432/icpe_prod"
+    runtime_db_url = (
+        "postgresql+asyncpg://icpe_app_runtime:strong-runtime-pass-456@db:5432/icpe_prod"
+    )
     settings = Settings(
         _env_file=None,
         icpe_env="production",
         icpe_auth_mode="bearer_jwt",
         icpe_credential_encryption_key=fernet_key,
         icpe_auth_database_url=auth_db_url,
+        database_url=runtime_db_url,
         icpe_jwt_active_kid=kid,
         icpe_jwt_private_key_pem=priv_pem,
         icpe_jwt_verification_keys=vkeys_json,
@@ -211,6 +215,7 @@ def test_production_valid_config_and_vault_succeed(monkeypatch: pytest.MonkeyPat
     monkeypatch.setenv("ICPE_AUTH_MODE", "bearer_jwt")
     monkeypatch.setenv("ICPE_CREDENTIAL_ENCRYPTION_KEY", fernet_key)
     monkeypatch.setenv("ICPE_AUTH_DATABASE_URL", auth_db_url)
+    monkeypatch.setenv("DATABASE_URL", runtime_db_url)
     monkeypatch.setenv("ICPE_JWT_ACTIVE_KID", kid)
     monkeypatch.setenv("ICPE_JWT_PRIVATE_KEY_PEM", priv_pem)
     monkeypatch.setenv("ICPE_JWT_VERIFICATION_KEYS", vkeys_json)
@@ -224,6 +229,7 @@ def test_production_valid_config_and_vault_succeed(monkeypatch: pytest.MonkeyPat
         for var in (
             "ICPE_CREDENTIAL_ENCRYPTION_KEY",
             "ICPE_AUTH_DATABASE_URL",
+            "DATABASE_URL",
             "ICPE_JWT_ACTIVE_KID",
             "ICPE_JWT_PRIVATE_KEY_PEM",
             "ICPE_JWT_VERIFICATION_KEYS",
@@ -297,6 +303,89 @@ def test_production_config_rejects_missing_or_insecure_auth_db_url() -> None:
             icpe_jwt_verification_keys=vkeys_json,
         )
     assert "icpe_dev_password" not in str(exc_info.value)
+
+
+@pytest.mark.parametrize("password", ["icpe_dev_password", "short"])
+def test_production_config_rejects_weak_runtime_database_password(password: str) -> None:
+    fernet_key = Fernet.generate_key().decode("utf-8")
+    kid, priv_pem, vkeys_json = _generate_ed25519_env()
+    runtime_url = f"postgresql+asyncpg://icpe_app_runtime:{password}@db:5432/icpe_prod"
+    auth_url = "postgresql+asyncpg://icpe_auth_login:strong-auth-pass-123@db:5432/icpe_prod"
+    with pytest.raises(ValidationError, match="DATABASE_URL") as exc_info:
+        Settings(
+            _env_file=None,
+            icpe_env="production",
+            icpe_auth_mode="bearer_jwt",
+            icpe_credential_encryption_key=fernet_key,
+            database_url=runtime_url,
+            icpe_auth_database_url=auth_url,
+            icpe_jwt_active_kid=kid,
+            icpe_jwt_private_key_pem=priv_pem,
+            icpe_jwt_verification_keys=vkeys_json,
+        )
+    assert password not in str(exc_info.value)
+    assert password not in repr(exc_info.value)
+
+
+@pytest.mark.parametrize(
+    ("runtime_url", "auth_url"),
+    [
+        (
+            "postgresql+asyncpg://icpe_app_runtime:runtime-pass-123@db:5432/icpe_prod",
+            "postgresql+asyncpg://icpe_app_runtime:runtime-pass-123@db:5432/icpe_prod",
+        ),
+        (
+            "postgresql+asyncpg://same_role:runtime-pass-123@db:5432/icpe_prod",
+            "postgresql+asyncpg://same_role:auth-pass-12345@db:5432/icpe_prod",
+        ),
+        (
+            "postgresql+asyncpg://icpe_app_runtime:runtime-pass-123@db:5432/icpe_prod?user=icpe_migrator",
+            "postgresql+asyncpg://icpe_auth_login:auth-pass-12345@db:5432/icpe_prod",
+        ),
+        (
+            "postgresql+asyncpg://icpe_app_runtime:runtime-pass-123@db:5432/icpe_prod",
+            "postgresql+asyncpg://icpe_auth_login:auth-pass-12345@db:5432/icpe_prod?password=override",
+        ),
+    ],
+)
+def test_production_config_rejects_shared_database_identity(
+    runtime_url: str, auth_url: str
+) -> None:
+    fernet_key = Fernet.generate_key().decode("utf-8")
+    kid, priv_pem, vkeys_json = _generate_ed25519_env()
+    with pytest.raises(ValidationError) as exc_info:
+        Settings(
+            _env_file=None,
+            icpe_env="production",
+            icpe_auth_mode="bearer_jwt",
+            icpe_credential_encryption_key=fernet_key,
+            database_url=runtime_url,
+            icpe_auth_database_url=auth_url,
+            icpe_jwt_active_kid=kid,
+            icpe_jwt_private_key_pem=priv_pem,
+            icpe_jwt_verification_keys=vkeys_json,
+        )
+    for password in ("runtime-pass-123", "auth-pass-12345"):
+        assert password not in str(exc_info.value)
+        assert password not in repr(exc_info.value)
+
+
+def test_settings_repr_redacts_connection_secrets() -> None:
+    settings = Settings(
+        _env_file=None,
+        database_url="postgresql+asyncpg://u:db-secret-pass-123@db:5432/icpe_dev",
+        database_url_sync="postgresql+psycopg://u:sync-secret-pass-123@db:5432/icpe_dev",
+        icpe_auth_database_url="postgresql+asyncpg://u2:auth-secret-pass-123@db:5432/icpe_dev",
+        redis_url="redis://:redis-secret-pass-123@redis:6379/0",
+    )
+    dumped = repr(settings)
+    for secret in (
+        "db-secret-pass-123",
+        "sync-secret-pass-123",
+        "auth-secret-pass-123",
+        "redis-secret-pass-123",
+    ):
+        assert secret not in dumped
 
 
 def test_production_config_rejects_missing_or_mismatched_ed25519_keys() -> None:
