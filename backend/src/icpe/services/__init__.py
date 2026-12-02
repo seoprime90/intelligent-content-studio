@@ -7,6 +7,7 @@ from icpe.services.clustering_service import ClusteringService
 from icpe.services.decision_service import DecisionIntelligenceService, MappingDecisionOutcome
 from icpe.services.intent_service import IntentService, classify_text_intent
 from icpe.services.mapping_service import MappingService
+from icpe.services.operator_auth_service import OperatorAuthService
 from icpe.services.sync_service import SyncService
 
 __all__ = [
@@ -18,6 +19,7 @@ __all__ = [
     "IntentService",
     "MappingDecisionOutcome",
     "MappingService",
+    "OperatorAuthService",
     "SyncService",
     "classify_text_intent",
     "compute_opportunity_score",

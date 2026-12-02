@@ -1,6 +1,6 @@
 # ICPE Project Status & Internal Auth Roadmap
 
-- **Base `main` SHA:** `25389abe4aa982d09776bde54ef4a070aeaa3499` (PR #10 `AUTH-04` merged)
+- **Base `main` SHA:** `1dd93d28c09011ffcf3d4fe0f115555899507bdc` (PR #11 `AUTH-05` merged)
 - **Governing Architecture:** [ADR-005-internal-auth-architecture.md](../adr/ADR-005-internal-auth-architecture.md) (v3, Product Owner Approved)
 - **Git Governance:** Temporary operational controls active under [git-workflow.md](../development/git-workflow.md) ([`RISK-GIT-001`](risk-register.md#risk-git-001))
 
@@ -12,12 +12,12 @@ ICPE is advancing through the **Internal Authentication & Tenant Isolation Found
 
 | Work Item | Stage / Status | Verified Scope | Dependencies |
 | --- | --- | --- | --- |
-| **`AUTH-01`** | **Done** (`Merged`, PR #6, `ecf4e2a7d83de4cf2a91865422d8606927570999`) | ORM auth models ([`auth_models.py`](../../backend/src/icpe/db/auth_models.py)), Alembic migration [`0004_internal_auth.py`](../../backend/alembic/versions/0004_internal_auth.py) (`NOLOGIN` DB roles, `FOR ALL` domain RLS, `tenants_auth_lookup_*` RLS, append-only `auth_security_events`). | None |
-| **`AUTH-02`** | **Done** (`Merged`, PR #7, `fd5215ebf30914b6c531690fc11327348edc0e5a`) | 8 endpoints at [`api/v1/auth.py`](../../backend/src/icpe/api/v1/auth.py), cancellation-safe bounded Argon2id ([`passwords.py`](../../backend/src/icpe/security/passwords.py)), Ed25519 `EdDSA` JWT keyring ([`tokens.py`](../../backend/src/icpe/security/tokens.py)), Origin/Referer + CSRF ([`csrf.py`](../../backend/src/icpe/security/csrf.py)), Redis outage limiter ([`rate_limit.py`](../../backend/src/icpe/security/rate_limit.py)), isolated `get_auth_db()` pool ([`session.py`](../../backend/src/icpe/db/session.py)), and PG17 concurrency/role tests. | None |
-| **`AUTH-03`** | **Done (Merged, PR #9, `290f5df968c5702efea293141553bcefa14c8d27`)** | Removed legacy `HS256` & `ICPE_JWT_SECRET` from API auth, added Redis `AuthzCache` with DB fallback, and wired authoritative tenant context across sensitive routes. | None |
-| **`AUTH-04`** | **Done (Merged to `main`, PR #10, `25389abe4aa982d09776bde54ef4a070aeaa3499`)** | Centralized `require_roles(...)` across all 9 domain routers, `/api/v1/tenants/{members,invitations}`, and `GET /api/v1/auth/invitations`; option-A invitation revocation, atomic last-owner lock, and fail-closed `503` invite rate limits. | None |
-| **`AUTH-05`** | **Implemented on `feature/auth-05-tenant-db-rls` (Pending PR Review & CI)** | Domain `get_tenant_db()` (`SELECT set_config('app.current_tenant_id', ..., true)` via `icpe_app_runtime`), distinct auth vs runtime DSN enforcement, worker `open_tenant_session()` lifecycle, and PG17 RLS/runtime regression coverage. | PR review & CI |
-| **`AUTH-06`** | **Pending** | Operator CLI (`icpe auth bootstrap-admin`, `icpe auth reset-password`) with masked input and `auth_security_events` audit logs. | `AUTH-01`, `AUTH-02` |
+| **`AUTH-01`** | **Done / Merged** (PR #6, `ecf4e2a7d83de4cf2a91865422d8606927570999`) | ORM auth models, migration `0004_internal_auth`, NOLOGIN DB roles, RLS, append-only auth audit events. | None |
+| **`AUTH-02`** | **Done / Merged** (PR #7, `fd5215ebf30914b6c531690fc11327348edc0e5a`) | Auth API, Argon2id passwords, Ed25519 JWTs, CSRF, rate limiting, isolated auth pool, PG17 coverage. | None |
+| **`AUTH-03`** | **Done / Merged** (PR #9, `290f5df968c5702efea293141553bcefa14c8d27`) | Removed legacy HS256 auth, added Redis AuthzCache and authoritative tenant context. | None |
+| **`AUTH-04`** | **Done / Merged** (PR #10, `25389abe4aa982d09776bde54ef4a070aeaa3499`) | Centralized role checks, tenant memberships/invitations, owner locking, invite rate limits. | None |
+| **`AUTH-05`** | **Done / Merged** (PR #11, `1dd93d28c09011ffcf3d4fe0f115555899507bdc`) | Domain `get_tenant_db()`, distinct auth/runtime DSNs, worker session lifecycle, PG17 RLS/runtime regression coverage. | None |
+| **`AUTH-06`** | **In Progress** on `feature/auth-06-operator-cli` (Pending PR Review & Merge) | Operator CLI tests and operating procedures for tenant owner bootstrap and password reset. | `AUTH-01`, `AUTH-02`; PR review & merge |
 | **`AUTH-07`** | **Pending** | TanStack Start `AuthProvider`, `/login` UI, in-memory tokens, `navigator.locks` + `BroadcastChannel` refresh in `src/lib/api/icpeClient.ts`, `401` gating in `SiteContext.tsx`. | `AUTH-02`, `AUTH-04` |
 | **`AUTH-08`** | **Pending** | Target container cgroup Argon2id benchmark, proxy `--forwarded-allow-ips` E2E validation, and launch security regression gates. | `AUTH-01`–`AUTH-07` |
 
