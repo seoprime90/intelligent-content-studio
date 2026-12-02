@@ -14,7 +14,6 @@ from icpe.api.deps import (
     get_keyword_repo,
     get_site_repo,
 )
-from icpe.db import get_db
 from icpe.events import DomainEventType, event_bus
 from icpe.repositories import (
     ContentPageRepository,
@@ -35,6 +34,7 @@ from icpe.security import (
     ALL_ROLES,
     EDITOR_ROLES,
     TenantContext,
+    get_tenant_db,
     require_roles,
 )
 
@@ -45,7 +45,7 @@ router = APIRouter(prefix="/sites/{site_id}/keywords", tags=["keywords"])
 async def list_keywords(
     site_id: str,
     ctx: Annotated[TenantContext, Depends(require_roles(*ALL_ROLES))],
-    db: Annotated[AsyncSession, Depends(get_db)],
+    db: Annotated[AsyncSession, Depends(get_tenant_db)],
     site_repo: Annotated[SiteRepository, Depends(get_site_repo)],
     keyword_repo: Annotated[KeywordRepository, Depends(get_keyword_repo)],
     content_repo: Annotated[ContentPageRepository, Depends(get_content_repo)],
@@ -180,7 +180,7 @@ async def create_keyword(
     site_id: str,
     body: KeywordCreate,
     ctx: Annotated[TenantContext, Depends(require_roles(*EDITOR_ROLES))],
-    db: Annotated[AsyncSession, Depends(get_db)],
+    db: Annotated[AsyncSession, Depends(get_tenant_db)],
     site_repo: Annotated[SiteRepository, Depends(get_site_repo)],
     keyword_repo: Annotated[KeywordRepository, Depends(get_keyword_repo)],
 ) -> KeywordRead:
@@ -224,7 +224,7 @@ async def update_keyword_status(
     keyword_id: str,
     body: KeywordStatusUpdate,
     ctx: Annotated[TenantContext, Depends(require_roles(*EDITOR_ROLES))],
-    db: Annotated[AsyncSession, Depends(get_db)],
+    db: Annotated[AsyncSession, Depends(get_tenant_db)],
     keyword_repo: Annotated[KeywordRepository, Depends(get_keyword_repo)],
 ) -> KeywordRead:
     kw = await keyword_repo.update_status(
@@ -249,7 +249,7 @@ async def get_keyword_history(
     site_id: str,
     keyword_id: str,
     ctx: Annotated[TenantContext, Depends(require_roles(*ALL_ROLES))],
-    db: Annotated[AsyncSession, Depends(get_db)],
+    db: Annotated[AsyncSession, Depends(get_tenant_db)],
     keyword_repo: Annotated[KeywordRepository, Depends(get_keyword_repo)],
 ) -> list[KeywordMetricPointRead]:
     await keyword_repo.get_keyword(

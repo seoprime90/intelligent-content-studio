@@ -1234,6 +1234,10 @@ async def test_production_cors_hardens_allowed_headers(monkeypatch: pytest.Monke
         "ICPE_AUTH_DATABASE_URL",
         "postgresql+asyncpg://icpe_auth_login:strong-prod-pass-123@db:5432/icpe_prod",
     )
+    monkeypatch.setenv(
+        "DATABASE_URL",
+        "postgresql+asyncpg://icpe_app_runtime:strong-runtime-pass-456@db:5432/icpe_prod",
+    )
     monkeypatch.setenv("ICPE_JWT_ACTIVE_KID", "prod-k1")
     monkeypatch.setenv("ICPE_JWT_PRIVATE_KEY_PEM", priv_pem)
     monkeypatch.setenv("ICPE_JWT_VERIFICATION_KEYS", json.dumps({"prod-k1": pub_pem}))
@@ -1264,6 +1268,7 @@ async def test_production_cors_hardens_allowed_headers(monkeypatch: pytest.Monke
             "ICPE_CORS_ORIGINS",
             "ICPE_CREDENTIAL_ENCRYPTION_KEY",
             "ICPE_AUTH_DATABASE_URL",
+            "DATABASE_URL",
             "ICPE_JWT_ACTIVE_KID",
             "ICPE_JWT_PRIVATE_KEY_PEM",
             "ICPE_JWT_VERIFICATION_KEYS",

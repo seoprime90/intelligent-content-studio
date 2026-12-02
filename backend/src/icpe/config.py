@@ -18,7 +18,7 @@ from cryptography.hazmat.primitives.serialization import (
 )
 from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
-from sqlalchemy.engine import make_url
+from sqlalchemy.engine import URL, make_url
 from sqlalchemy.exc import ArgumentError
 
 _KNOWN_PLACEHOLDER_SECRETS = frozenset(
@@ -31,6 +31,40 @@ _KNOWN_PLACEHOLDER_SECRETS = frozenset(
     }
 )
 _UNSAFE_TEST_DB_MARKERS = ("dev", "prod", "staging", "stage")
+
+
+def _validate_production_pg_url(
+    raw_url: str, *, env_var_name: str, errors: list[str]
+) -> URL | None:
+    value = raw_url.strip()
+    if not value:
+        errors.append(f"{env_var_name} must be explicitly set when ICPE_ENV=production.")
+        return None
+    try:
+        parsed = make_url(value)
+    except ArgumentError:
+        errors.append(f"{env_var_name} must be a valid PostgreSQL URL.")
+        return None
+    if parsed.drivername != "postgresql+asyncpg":
+        errors.append(f"{env_var_name} must use 'postgresql+asyncpg' in production.")
+        return None
+    if not (parsed.username or "").strip() or not (parsed.database or "").strip():
+        errors.append(f"{env_var_name} must specify username and database in production.")
+        return None
+    if any(key.lower() in {"user", "username", "password"} for key in parsed.query):
+        errors.append(
+            f"{env_var_name} must not override user or password via query parameters in production."
+        )
+        return None
+    password = (parsed.password or "").strip()
+    if (
+        password in _KNOWN_PLACEHOLDER_SECRETS
+        or "change-me" in password.lower()
+        or len(password) < 12
+    ):
+        errors.append(f"{env_var_name} must include a non-placeholder password in production.")
+        return None
+    return parsed
 
 
 def normalize_pem(raw: str) -> str:
@@ -131,9 +165,13 @@ class Settings(BaseSettings):
     icpe_auth_rate_limit_lru_fallback: bool = True
 
     # PostgreSQL & Redis
-    database_url: str = "postgresql+asyncpg://icpe:icpe_dev_password@localhost:5433/icpe_dev"
-    database_url_sync: str = "postgresql+psycopg://icpe:icpe_dev_password@localhost:5433/icpe_dev"
-    redis_url: str = "redis://localhost:6380/0"
+    database_url: str = Field(
+        default="postgresql+asyncpg://icpe:icpe_dev_password@localhost:5433/icpe_dev", repr=False
+    )
+    database_url_sync: str = Field(
+        default="postgresql+psycopg://icpe:icpe_dev_password@localhost:5433/icpe_dev", repr=False
+    )
+    redis_url: str = Field(default="redis://localhost:6380/0", repr=False)
 
     # Optional external 9Router model gateway
     nine_router_base_url: str = ""
@@ -205,35 +243,23 @@ class Settings(BaseSettings):
                     "Fernet key when ICPE_ENV=production."
                 )
 
-        auth_db_url = self.icpe_auth_database_url.strip()
-        if not auth_db_url:
-            errors.append("ICPE_AUTH_DATABASE_URL must be explicitly set when ICPE_ENV=production.")
-        else:
-            try:
-                parsed_auth = make_url(auth_db_url)
-                auth_pw = (parsed_auth.password or "").strip()
-                if parsed_auth.drivername != "postgresql+asyncpg":
-                    errors.append(
-                        "ICPE_AUTH_DATABASE_URL must use 'postgresql+asyncpg' in production."
-                    )
-                elif (
-                    not (parsed_auth.username or "").strip()
-                    or not (parsed_auth.database or "").strip()
-                ):
-                    errors.append(
-                        "ICPE_AUTH_DATABASE_URL must specify username and database in production."
-                    )
-                elif (
-                    auth_pw in _KNOWN_PLACEHOLDER_SECRETS
-                    or "change-me" in auth_pw.lower()
-                    or len(auth_pw) < 12
-                ):
-                    errors.append(
-                        "ICPE_AUTH_DATABASE_URL must include a non-placeholder password in "
-                        "production."
-                    )
-            except ArgumentError:
-                errors.append("ICPE_AUTH_DATABASE_URL must be a valid PostgreSQL URL.")
+        parsed_auth = _validate_production_pg_url(
+            self.icpe_auth_database_url, env_var_name="ICPE_AUTH_DATABASE_URL", errors=errors
+        )
+        parsed_runtime = _validate_production_pg_url(
+            self.database_url, env_var_name="DATABASE_URL", errors=errors
+        )
+        if parsed_auth is not None and parsed_runtime is not None:
+            if self.database_url.strip() == self.icpe_auth_database_url.strip():
+                errors.append(
+                    "DATABASE_URL and ICPE_AUTH_DATABASE_URL must be distinct in production."
+                )
+            if (parsed_runtime.username or "").strip().lower() == (
+                parsed_auth.username or ""
+            ).strip().lower():
+                errors.append(
+                    "DATABASE_URL and ICPE_AUTH_DATABASE_URL must use distinct database usernames."
+                )
 
         active_kid = self.icpe_jwt_active_kid.strip()
         priv_pem = normalize_pem(self.icpe_jwt_private_key_pem)

@@ -9,13 +9,13 @@ from fastapi import APIRouter, Depends, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from icpe.api.deps import get_content_repo, get_keyword_repo, get_site_repo
-from icpe.db import get_db
 from icpe.repositories import ContentPageRepository, KeywordRepository, SiteRepository
 from icpe.schemas.common import PaginatedResponse
 from icpe.schemas.content import ContentPageRead
 from icpe.security import (
     ALL_ROLES,
     TenantContext,
+    get_tenant_db,
     require_roles,
 )
 
@@ -26,7 +26,7 @@ router = APIRouter(prefix="/sites/{site_id}/inventory", tags=["inventory"])
 async def list_inventory(
     site_id: str,
     ctx: Annotated[TenantContext, Depends(require_roles(*ALL_ROLES))],
-    db: Annotated[AsyncSession, Depends(get_db)],
+    db: Annotated[AsyncSession, Depends(get_tenant_db)],
     site_repo: Annotated[SiteRepository, Depends(get_site_repo)],
     content_repo: Annotated[ContentPageRepository, Depends(get_content_repo)],
     keyword_repo: Annotated[KeywordRepository, Depends(get_keyword_repo)],

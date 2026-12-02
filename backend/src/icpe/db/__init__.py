@@ -41,6 +41,7 @@ from icpe.db.models import (
     TopicCluster,
 )
 from icpe.db.session import (
+    bind_tenant_session,
     dispose_engine,
     get_auth_db,
     get_auth_engine,
@@ -48,6 +49,8 @@ from icpe.db.session import (
     get_db,
     get_engine,
     get_session_factory,
+    open_tenant_session,
+    tenant_session_scope,
 )
 
 __all__ = [
@@ -92,4 +95,7 @@ __all__ = [
     "get_db",
     "get_engine",
     "get_session_factory",
+    "bind_tenant_session",
+    "open_tenant_session",
+    "tenant_session_scope",
 ]

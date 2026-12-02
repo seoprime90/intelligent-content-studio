@@ -14,7 +14,7 @@ from icpe.api.deps import (
     get_keyword_repo,
     get_site_repo,
 )
-from icpe.db import SearchIntentRecord, get_db
+from icpe.db import SearchIntentRecord
 from icpe.repositories import (
     ContentPageRepository,
     IntelligenceRepository,
@@ -30,6 +30,7 @@ from icpe.security import (
     ALL_ROLES,
     EDITOR_ROLES,
     TenantContext,
+    get_tenant_db,
     require_roles,
 )
 from icpe.services import IntentService
@@ -67,7 +68,7 @@ def _to_intent_read(
 async def list_intents(
     site_id: str,
     ctx: Annotated[TenantContext, Depends(require_roles(*ALL_ROLES))],
-    db: Annotated[AsyncSession, Depends(get_db)],
+    db: Annotated[AsyncSession, Depends(get_tenant_db)],
     site_repo: Annotated[SiteRepository, Depends(get_site_repo)],
     intel_repo: Annotated[IntelligenceRepository, Depends(get_intel_repo)],
     keyword_repo: Annotated[KeywordRepository, Depends(get_keyword_repo)],
@@ -90,7 +91,7 @@ async def list_intents(
 async def run_intent_classification(
     site_id: str,
     ctx: Annotated[TenantContext, Depends(require_roles(*EDITOR_ROLES))],
-    db: Annotated[AsyncSession, Depends(get_db)],
+    db: Annotated[AsyncSession, Depends(get_tenant_db)],
     site_repo: Annotated[SiteRepository, Depends(get_site_repo)],
     intent_svc: Annotated[IntentService, Depends(get_intent_service)],
     use_ai: bool = False,
@@ -112,7 +113,7 @@ async def bulk_approve_intents(
     site_id: str,
     body: IntentBulkApproveRequest,
     ctx: Annotated[TenantContext, Depends(require_roles(*EDITOR_ROLES))],
-    db: Annotated[AsyncSession, Depends(get_db)],
+    db: Annotated[AsyncSession, Depends(get_tenant_db)],
     site_repo: Annotated[SiteRepository, Depends(get_site_repo)],
     intent_svc: Annotated[IntentService, Depends(get_intent_service)],
 ) -> dict[str, int]:
@@ -130,7 +131,7 @@ async def override_intent(
     intent_id: str,
     body: IntentOverrideRequest,
     ctx: Annotated[TenantContext, Depends(require_roles(*EDITOR_ROLES))],
-    db: Annotated[AsyncSession, Depends(get_db)],
+    db: Annotated[AsyncSession, Depends(get_tenant_db)],
     site_repo: Annotated[SiteRepository, Depends(get_site_repo)],
     intent_svc: Annotated[IntentService, Depends(get_intent_service)],
     keyword_repo: Annotated[KeywordRepository, Depends(get_keyword_repo)],
@@ -163,7 +164,7 @@ async def reset_intent(
     site_id: str,
     intent_id: str,
     ctx: Annotated[TenantContext, Depends(require_roles(*EDITOR_ROLES))],
-    db: Annotated[AsyncSession, Depends(get_db)],
+    db: Annotated[AsyncSession, Depends(get_tenant_db)],
     site_repo: Annotated[SiteRepository, Depends(get_site_repo)],
     intent_svc: Annotated[IntentService, Depends(get_intent_service)],
     keyword_repo: Annotated[KeywordRepository, Depends(get_keyword_repo)],

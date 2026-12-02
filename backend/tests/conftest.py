@@ -7,7 +7,12 @@ from collections.abc import AsyncIterator
 
 import pytest
 from httpx import ASGITransport, AsyncClient
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.ext.asyncio import (
+    AsyncEngine,
+    AsyncSession,
+    async_sessionmaker,
+    create_async_engine,
+)
 
 from icpe.config import derive_sync_database_url, get_settings, validate_test_database_url
 
@@ -54,27 +59,33 @@ def test_db_url() -> str:
 
 
 @pytest.fixture
-async def db_session(test_db_url: str) -> AsyncIterator[AsyncSession]:
+async def db_engine(test_db_url: str) -> AsyncIterator[AsyncEngine]:
     safe_url = validate_test_database_url(test_db_url)
     engine = create_async_engine(safe_url, future=True)
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.drop_all)
         await conn.run_sync(Base.metadata.create_all)
 
-    factory = async_sessionmaker(bind=engine, expire_on_commit=False, autoflush=False)
-    async with factory() as session:
-        yield session
-
+    yield engine
     await engine.dispose()
 
 
 @pytest.fixture
-async def api_client(db_session: AsyncSession) -> AsyncIterator[AsyncClient]:
+async def db_session(db_engine: AsyncEngine) -> AsyncIterator[AsyncSession]:
+    factory = async_sessionmaker(bind=db_engine, expire_on_commit=False, autoflush=False)
+    async with factory() as session:
+        yield session
+
+
+@pytest.fixture
+async def api_client(db_engine: AsyncEngine) -> AsyncIterator[AsyncClient]:
     get_settings.cache_clear()
     app = create_app()
+    factory = async_sessionmaker(bind=db_engine, expire_on_commit=False, autoflush=False)
 
     async def _override_db() -> AsyncIterator[AsyncSession]:
-        yield db_session
+        async with factory() as session:
+            yield session
 
     app.dependency_overrides[get_db] = _override_db
     app.dependency_overrides[get_auth_db] = _override_db

@@ -33,7 +33,10 @@ from icpe.security import (
     CredentialVault,
     Ed25519KeyRing,
     get_jwt_keyring,
+    get_tenant_db,
 )
+
+__all__ = ["get_tenant_db"]
 from icpe.services import (
     AnalysisService,
     ApprovalService,

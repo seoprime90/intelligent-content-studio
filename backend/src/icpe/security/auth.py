@@ -2,18 +2,18 @@
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Annotated
 
-from fastapi import Depends, Header, HTTPException, status
+from fastapi import Depends, Header, HTTPException, Request, status
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from icpe.config import Settings, get_settings
 from icpe.db.base import utcnow
-from icpe.db.session import get_auth_db
+from icpe.db.session import get_auth_db, get_db, tenant_session_scope
 from icpe.repositories.auth import AuthRepository
 from icpe.security.authz_cache import AuthzCache, CachedAuthzState, get_authz_cache
 from icpe.security.tokens import Ed25519KeyRing, TokenValidationError, get_jwt_keyring
@@ -168,6 +168,7 @@ async def _resolve_bearer_context(
 
 async def _resolve_tenant_context(
     *,
+    request: Request,
     settings: Settings,
     keyring: Ed25519KeyRing,
     authz_cache: AuthzCache,
@@ -177,6 +178,10 @@ async def _resolve_tenant_context(
     x_dev_user: str | None,
     authoritative: bool,
 ) -> TenantContext:
+    if not authoritative:
+        cached: TenantContext | None = getattr(request.state, "_verified_tenant_context", None)
+        if isinstance(cached, TenantContext):
+            return cached
     if settings.icpe_env == "production" and settings.icpe_auth_mode != "bearer_jwt":
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -190,13 +195,15 @@ async def _resolve_tenant_context(
                 detail="Authentication required",
                 headers={"WWW-Authenticate": "Bearer"},
             )
-        return await _resolve_bearer_context(
+        ctx = await _resolve_bearer_context(
             raw_token=authorization[7:].strip(),
             keyring=keyring,
             authz_cache=authz_cache,
             auth_db=auth_db,
             authoritative=authoritative,
         )
+        request.state._verified_tenant_context = ctx
+        return ctx
 
     if settings.icpe_auth_mode == "bearer_jwt":
         raise HTTPException(
@@ -213,10 +220,13 @@ async def _resolve_tenant_context(
             detail="Missing tenant context",
         )
     actor = (x_dev_user or "dev-operator").strip() or "dev-operator"
-    return TenantContext(tenant_id=tenant, actor=actor, role="admin", user_id=actor)
+    ctx = TenantContext(tenant_id=tenant, actor=actor, role="admin", user_id=actor)
+    request.state._verified_tenant_context = ctx
+    return ctx
 
 
 async def get_tenant_context(
+    request: Request,
     settings: Annotated[Settings, Depends(get_settings)],
     keyring: Annotated[Ed25519KeyRing, Depends(get_jwt_keyring)],
     authz_cache: Annotated[AuthzCache, Depends(get_authz_cache)],
@@ -227,6 +237,7 @@ async def get_tenant_context(
 ) -> TenantContext:
     """Resolve authenticated TenantContext with bounded Redis authz cache (`<= 30s` TTL)."""
     return await _resolve_tenant_context(
+        request=request,
         settings=settings,
         keyring=keyring,
         authz_cache=authz_cache,
@@ -239,6 +250,7 @@ async def get_tenant_context(
 
 
 async def get_authoritative_tenant_context(
+    request: Request,
     settings: Annotated[Settings, Depends(get_settings)],
     keyring: Annotated[Ed25519KeyRing, Depends(get_jwt_keyring)],
     authz_cache: Annotated[AuthzCache, Depends(get_authz_cache)],
@@ -248,7 +260,8 @@ async def get_authoritative_tenant_context(
     x_dev_user: Annotated[str | None, Header(alias="X-Dev-User")] = None,
 ) -> TenantContext:
     """Resolve TenantContext authoritatively against PostgreSQL (`0s` cache staleness)."""
-    return await _resolve_tenant_context(
+    ctx = await _resolve_tenant_context(
+        request=request,
         settings=settings,
         keyring=keyring,
         authz_cache=authz_cache,
@@ -258,3 +271,16 @@ async def get_authoritative_tenant_context(
         x_dev_user=x_dev_user,
         authoritative=True,
     )
+    request.state._verified_tenant_context = ctx
+    return ctx
+
+
+async def get_tenant_db(
+    ctx: Annotated[TenantContext, Depends(get_tenant_context)],
+    db: Annotated[AsyncSession, Depends(get_db)],
+) -> AsyncIterator[AsyncSession]:
+    cleaned = ctx.tenant_id.strip()
+    if not cleaned:
+        raise HTTPException(status_code=403, detail="Missing verified tenant context")
+    async with tenant_session_scope(db, cleaned):
+        yield db

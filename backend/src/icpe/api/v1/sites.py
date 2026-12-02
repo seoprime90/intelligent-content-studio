@@ -8,7 +8,7 @@ from fastapi import APIRouter, Depends, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from icpe.api.deps import get_site_repo
-from icpe.db import Site, SiteIntegration, get_db
+from icpe.db import Site, SiteIntegration
 from icpe.events import DomainEventType, event_bus
 from icpe.integrations import GoogleSearchConsoleAdapter, WordPressRestAdapter
 from icpe.repositories import SiteRepository
@@ -24,6 +24,7 @@ from icpe.schemas.sites import (
 from icpe.security import (
     CredentialVault,
     TenantContext,
+    get_tenant_db,
     require_roles,
 )
 
@@ -62,7 +63,7 @@ def _to_site_read(s: Site) -> SiteRead:
 @router.get("", response_model=list[SiteRead])
 async def list_sites(
     ctx: Annotated[TenantContext, Depends(require_roles("owner", "admin", "editor", "viewer"))],
-    db: Annotated[AsyncSession, Depends(get_db)],
+    db: Annotated[AsyncSession, Depends(get_tenant_db)],
     repo: Annotated[SiteRepository, Depends(get_site_repo)],
 ) -> list[SiteRead]:
     sites = await repo.list_sites(db, ctx.tenant_id)
@@ -73,7 +74,7 @@ async def list_sites(
 async def create_site(
     body: SiteCreate,
     ctx: Annotated[TenantContext, Depends(require_roles("owner", "admin", authoritative=True))],
-    db: Annotated[AsyncSession, Depends(get_db)],
+    db: Annotated[AsyncSession, Depends(get_tenant_db)],
     repo: Annotated[SiteRepository, Depends(get_site_repo)],
 ) -> SiteRead:
     site = await repo.create_site(
@@ -103,7 +104,7 @@ async def create_site(
 async def get_site(
     site_id: str,
     ctx: Annotated[TenantContext, Depends(require_roles("owner", "admin", "editor", "viewer"))],
-    db: Annotated[AsyncSession, Depends(get_db)],
+    db: Annotated[AsyncSession, Depends(get_tenant_db)],
     repo: Annotated[SiteRepository, Depends(get_site_repo)],
 ) -> SiteRead:
     site = await repo.get_site(db, ctx.tenant_id, site_id)
@@ -115,7 +116,7 @@ async def update_site(
     site_id: str,
     body: SiteUpdate,
     ctx: Annotated[TenantContext, Depends(require_roles("owner", "admin", authoritative=True))],
-    db: Annotated[AsyncSession, Depends(get_db)],
+    db: Annotated[AsyncSession, Depends(get_tenant_db)],
     repo: Annotated[SiteRepository, Depends(get_site_repo)],
 ) -> SiteRead:
     site = await repo.update_site(
@@ -137,7 +138,7 @@ async def configure_wordpress(
     site_id: str,
     body: WordPressIntegrationConfig,
     ctx: Annotated[TenantContext, Depends(require_roles("owner", "admin", authoritative=True))],
-    db: Annotated[AsyncSession, Depends(get_db)],
+    db: Annotated[AsyncSession, Depends(get_tenant_db)],
     repo: Annotated[SiteRepository, Depends(get_site_repo)],
 ) -> SiteIntegrationRead:
     site = await repo.get_site(db, ctx.tenant_id, site_id)
@@ -182,7 +183,7 @@ async def configure_rankmath(
     site_id: str,
     body: RankMathIntegrationConfig,
     ctx: Annotated[TenantContext, Depends(require_roles("owner", "admin", authoritative=True))],
-    db: Annotated[AsyncSession, Depends(get_db)],
+    db: Annotated[AsyncSession, Depends(get_tenant_db)],
     repo: Annotated[SiteRepository, Depends(get_site_repo)],
 ) -> SiteIntegrationRead:
     integration = await repo.upsert_integration(
@@ -203,7 +204,7 @@ async def configure_gsc(
     site_id: str,
     body: GscIntegrationConfig,
     ctx: Annotated[TenantContext, Depends(require_roles("owner", "admin", authoritative=True))],
-    db: Annotated[AsyncSession, Depends(get_db)],
+    db: Annotated[AsyncSession, Depends(get_tenant_db)],
     repo: Annotated[SiteRepository, Depends(get_site_repo)],
 ) -> SiteIntegrationRead:
     creds_payload = (
