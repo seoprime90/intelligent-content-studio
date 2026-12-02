@@ -3,6 +3,7 @@ import { useHydrated } from "@/hooks/use-hydrated";
 import {
   IcpeApiError,
   clearAccessToken,
+  getLastTokenExpiresIn,
   icpeClient,
   refreshAccessTokenCoordinated,
 } from "@/lib/api/icpeClient";
@@ -36,9 +37,12 @@ export function AuthProvider({ children, onSessionReset }: AuthProviderProps) {
   }));
 
   const bootstrapInFlightRef = useRef<Promise<void> | null>(null);
+  const authGenerationRef = useRef(0);
   const schedulerRef = useRef<ReturnType<typeof createProactiveRefreshController> | null>(null);
 
   const resetToUnauthenticated = useCallback(() => {
+    authGenerationRef.current += 1;
+    bootstrapInFlightRef.current = null;
     schedulerRef.current?.stop();
     clearAccessToken();
     setState((prev) => ({
@@ -54,9 +58,21 @@ export function AuthProvider({ children, onSessionReset }: AuthProviderProps) {
       return bootstrapInFlightRef.current;
     }
 
+    const requestGen = authGenerationRef.current;
     const run = (async () => {
       try {
         const me = await icpeClient.getMe();
+        if (authGenerationRef.current !== requestGen) {
+          return;
+        }
+        let expiresIn = getLastTokenExpiresIn();
+        if (expiresIn === null) {
+          await refreshAccessTokenCoordinated();
+          if (authGenerationRef.current !== requestGen) {
+            return;
+          }
+          expiresIn = getLastTokenExpiresIn();
+        }
         setState((prev) => ({
           ...prev,
           status: "authenticated",
@@ -65,7 +81,13 @@ export function AuthProvider({ children, onSessionReset }: AuthProviderProps) {
           memberships: me.memberships,
           mustChangePassword: me.user.must_change_password,
         }));
+        if (expiresIn !== null) {
+          schedulerRef.current?.schedule(expiresIn);
+        }
       } catch (err) {
+        if (authGenerationRef.current !== requestGen) {
+          return;
+        }
         if (err instanceof IcpeApiError && (err.status === 401 || err.status === 403)) {
           schedulerRef.current?.stop();
           clearAccessToken();
@@ -84,7 +106,9 @@ export function AuthProvider({ children, onSessionReset }: AuthProviderProps) {
         }));
       }
     })().finally(() => {
-      bootstrapInFlightRef.current = null;
+      if (bootstrapInFlightRef.current === run) {
+        bootstrapInFlightRef.current = null;
+      }
     });
 
     bootstrapInFlightRef.current = run;
@@ -92,7 +116,21 @@ export function AuthProvider({ children, onSessionReset }: AuthProviderProps) {
   }, []);
 
   useEffect(() => {
-    const scheduler = createProactiveRefreshController(() => refreshAccessTokenCoordinated());
+    const scheduler = createProactiveRefreshController(async () => {
+      const gen = authGenerationRef.current;
+      const token = await refreshAccessTokenCoordinated();
+      if (authGenerationRef.current !== gen) {
+        return;
+      }
+      if (!token) {
+        resetToUnauthenticated();
+        return;
+      }
+      const nextExpiresIn = getLastTokenExpiresIn();
+      if (nextExpiresIn !== null) {
+        scheduler.schedule(nextExpiresIn);
+      }
+    });
     schedulerRef.current = scheduler;
     return () => {
       scheduler.stop();
@@ -100,7 +138,7 @@ export function AuthProvider({ children, onSessionReset }: AuthProviderProps) {
         schedulerRef.current = null;
       }
     };
-  }, []);
+  }, [resetToUnauthenticated]);
 
   useEffect(() => {
     if (!hydrated) {

@@ -1,9 +1,13 @@
 import { act, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { AiProvidersPanel } from "@/features/ai-providers/AiProvidersPage";
 import { AuthProvider } from "@/features/auth/AuthProvider";
+import * as demoPolicyModule from "@/features/auth/demoPolicy";
 import { isDemoModeAllowed } from "@/features/auth/demoPolicy";
 import { useAuth } from "@/features/auth/useAuth";
+import { SiteProvider, useSites } from "@/features/keywords/SiteContext";
 import * as hydratedModule from "@/hooks/use-hydrated";
 import { clearAccessToken, icpeClient } from "@/lib/api/icpeClient";
 import {
@@ -104,6 +108,7 @@ describe("AuthProvider & demoPolicy", () => {
     resetAuthBroadcastForTests();
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
+    vi.useRealTimers();
   });
 
   it("never bootstraps or exposes session data before client hydration (SSR safety)", () => {
@@ -250,6 +255,19 @@ describe("AuthProvider & demoPolicy", () => {
             resolveSecondMe = resolve;
           });
         }
+        if (String(input).endsWith("/auth/refresh")) {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                access_token: "tok-refreshed",
+                token_type: "bearer",
+                expires_in: 900,
+                csrf_token: "csrf-refreshed",
+              }),
+              { status: 200, headers: { "Content-Type": "application/json" } },
+            ),
+          );
+        }
         return Promise.resolve(new Response(null, { status: 204 }));
       }),
     );
@@ -332,5 +350,203 @@ describe("AuthProvider & demoPolicy", () => {
       }),
     ).toBe(true);
     expect(isDemoModeAllowed({ PROD: false, MODE: "staging" })).toBe(false);
+  });
+
+  it("blocks Demo fallback in SiteContext and AiProvidersPanel when production policy disallows Demo", async () => {
+    vi.spyOn(hydratedModule, "useHydrated").mockReturnValue(true);
+    vi.spyOn(demoPolicyModule, "isDemoModeAllowed").mockReturnValue(false);
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => {
+        throw new Error("offline");
+      }),
+    );
+
+    function SiteProbe() {
+      const { mode, sites } = useSites();
+      return (
+        <div>
+          <span data-testid="site-mode">{mode}</span>
+          <span data-testid="site-count">{sites.length}</span>
+        </div>
+      );
+    }
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const view = renderWithRoot(
+      <QueryClientProvider client={qc}>
+        <SiteProvider>
+          <SiteProbe />
+        </SiteProvider>
+        <AiProvidersPanel />
+      </QueryClientProvider>,
+    );
+    cleanups.push(view.unmount);
+
+    await vi.waitFor(() => {
+      expect(view.getByTestId("site-mode")).toHaveTextContent("live");
+      expect(view.getByTestId("site-count")).toHaveTextContent("0");
+    });
+    expect(document.body.textContent).toContain("سرویس بک‌اند در دسترس نیست");
+    expect(document.body.textContent).not.toContain("پیش‌نمایش نمایشی");
+  });
+
+  it("schedules proactive refresh from bootstrap, chains next refresh, and stops on failed refresh", async () => {
+    vi.useFakeTimers();
+    vi.spyOn(hydratedModule, "useHydrated").mockReturnValue(true);
+    Object.defineProperty(document, "visibilityState", {
+      configurable: true,
+      get: () => "visible",
+    });
+
+    let refreshCount = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.endsWith("/auth/me")) {
+          if (refreshCount === 0) {
+            return new Response(JSON.stringify({ detail: "Expired" }), { status: 401 });
+          }
+          return new Response(
+            JSON.stringify({
+              user: {
+                id: "usr_1",
+                email: "user@example.com",
+                display_name: "User",
+                status: "active",
+                must_change_password: false,
+                is_platform_admin: false,
+                last_login_at: null,
+              },
+              active_tenant: {
+                id: "ten_1",
+                name: "Tenant One",
+                role: "editor",
+                status: "active",
+                is_default: true,
+              },
+              memberships: [],
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        if (url.endsWith("/auth/refresh")) {
+          refreshCount += 1;
+          if (refreshCount <= 2) {
+            return new Response(
+              JSON.stringify({
+                access_token: `tok-${refreshCount}`,
+                token_type: "bearer",
+                expires_in: refreshCount === 1 ? 10 : 20,
+                csrf_token: `csrf-${refreshCount}`,
+              }),
+              { status: 200, headers: { "Content-Type": "application/json" } },
+            );
+          }
+          return new Response(JSON.stringify({ detail: "Revoked" }), { status: 401 });
+        }
+        return new Response("{}", { status: 404 });
+      }),
+    );
+
+    const view = renderWithRoot(
+      <AuthProvider>
+        <AuthStateProbe />
+      </AuthProvider>,
+    );
+    cleanups.push(view.unmount);
+
+    await vi.waitFor(() => {
+      expect(view.getByTestId("status")).toHaveTextContent("authenticated");
+    });
+    expect(refreshCount).toBe(1);
+
+    // 80% of 10s = 8000ms -> triggers 2nd refresh (expires_in: 20s).
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(8000);
+    });
+    expect(refreshCount).toBe(2);
+
+    // 80% of 20s = 16000ms -> triggers 3rd refresh which returns 401 -> stops & logs out.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(16000);
+    });
+    expect(refreshCount).toBe(3);
+    expect(view.getByTestId("status")).toHaveTextContent("unauthenticated");
+
+    // No duplicate or lingering timers fire afterward.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(30000);
+    });
+    expect(refreshCount).toBe(3);
+  });
+
+  it("prevents an in-flight bootstrap /auth/me response from restoring a logged-out session", async () => {
+    vi.spyOn(hydratedModule, "useHydrated").mockReturnValue(true);
+    vi.stubGlobal("BroadcastChannel", FakeBroadcastChannel);
+
+    let resolveMe!: (res: Response) => void;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: RequestInfo | URL) => {
+        if (String(input).endsWith("/auth/me")) {
+          return new Promise<Response>((resolve) => {
+            resolveMe = resolve;
+          });
+        }
+        return Promise.resolve(new Response(null, { status: 204 }));
+      }),
+    );
+
+    const view = renderWithRoot(
+      <AuthProvider>
+        <AuthStateProbe />
+      </AuthProvider>,
+    );
+    cleanups.push(view.unmount);
+
+    await vi.waitFor(() => {
+      expect(resolveMe).toBeDefined();
+    });
+
+    // Logout arrives while /auth/me is still in-flight.
+    const peer = new FakeBroadcastChannel(AUTH_BROADCAST_CHANNEL_NAME);
+    act(() => {
+      peer.postMessage({ type: "AUTH_LOGOUT", ts: Date.now(), reason: "logout" });
+    });
+    expect(view.getByTestId("status")).toHaveTextContent("unauthenticated");
+
+    // Late /auth/me resolution must NOT restore authenticated state.
+    await act(async () => {
+      resolveMe(
+        new Response(
+          JSON.stringify({
+            user: {
+              id: "usr_late",
+              email: "late@example.com",
+              display_name: "Late",
+              status: "active",
+              must_change_password: false,
+              is_platform_admin: false,
+              last_login_at: null,
+            },
+            active_tenant: {
+              id: "ten_1",
+              name: "Tenant One",
+              role: "owner",
+              status: "active",
+              is_default: true,
+            },
+            memberships: [],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+      );
+      await Promise.resolve();
+    });
+
+    expect(view.getByTestId("status")).toHaveTextContent("unauthenticated");
+    expect(view.getByTestId("email")).toHaveTextContent("none");
   });
 });

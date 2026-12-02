@@ -2,6 +2,7 @@ import { useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Activity, Cpu, Plus, RefreshCw, Settings2, ShieldCheck, Zap } from "lucide-react";
 import { useHydrated } from "@/hooks/use-hydrated";
+import { isDemoModeAllowed } from "@/features/auth/demoPolicy";
 import { DemoBadge } from "@/components/common/DemoBadge";
 import { SectionCard } from "@/components/common/SectionCard";
 import { StatusBadge } from "@/components/common/StatusBadge";
@@ -38,6 +39,7 @@ import {
   type AiModelDto,
   type AiProviderDto,
   type AiTaskProfileDto,
+  type AiUsageSummaryDto,
 } from "@/lib/api/icpeClient";
 import { faDate, faNumber } from "@/lib/format";
 import { DEMO_AI_PROVIDERS, DEMO_AI_TASK_PROFILES, DEMO_AI_USAGE } from "@/mocks/aiProviders";
@@ -103,9 +105,23 @@ export function AiProvidersPanel() {
     enabled: isLive,
   });
 
-  const providers = isLive ? (providersQ.data ?? []) : DEMO_AI_PROVIDERS;
-  const profiles = isLive ? (profilesQ.data ?? []) : DEMO_AI_TASK_PROFILES;
-  const usage = isLive ? (usageQ.data ?? DEMO_AI_USAGE) : DEMO_AI_USAGE;
+  const allowDemo = isDemoModeAllowed();
+  const emptyUsage: AiUsageSummaryDto = {
+    days: 30,
+    total_requests: 0,
+    total_input_tokens: 0,
+    total_output_tokens: 0,
+    measured_cost_usd: 0,
+    estimated_cost_usd: 0,
+    by_provider: [],
+  };
+  const providers = isLive ? (providersQ.data ?? []) : allowDemo ? DEMO_AI_PROVIDERS : [];
+  const profiles = isLive ? (profilesQ.data ?? []) : allowDemo ? DEMO_AI_TASK_PROFILES : [];
+  const usage = isLive
+    ? (usageQ.data ?? (allowDemo ? DEMO_AI_USAGE : emptyUsage))
+    : allowDemo
+      ? DEMO_AI_USAGE
+      : emptyUsage;
   const logs = isLive ? (logsQ.data ?? []) : [];
   const auditLogs = isLive ? (auditQ.data ?? []) : [];
 
@@ -167,8 +183,10 @@ export function AiProvidersPanel() {
         <div className="flex items-center gap-2">
           {isLive ? (
             <StatusBadge tone="success">مدیریت زنده FastAPI فعال</StatusBadge>
-          ) : (
+          ) : allowDemo ? (
             <DemoBadge label="پیش‌نمایش نمایشی — بک‌اند متصل نیست" />
+          ) : (
+            <StatusBadge tone="danger">سرویس بک‌اند در دسترس نیست</StatusBadge>
           )}
           {testFeedback && (
             <span className="text-xs text-muted-foreground" role="status">
