@@ -79,6 +79,7 @@ class ContentProjectRepository:
             link = ContentProjectKeyword(
                 tenant_id=tenant_id,
                 project_id=project.id,
+                site_id=site_id,
                 keyword_id=kid,
                 role="primary" if kid == effective_primary else "secondary",
             )

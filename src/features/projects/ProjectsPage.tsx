@@ -17,6 +17,13 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
 import type { StatusTone } from "@/config/lifecycle";
 import { SiteHydrationGate, useSites } from "@/features/keywords/SiteContext";
@@ -327,7 +334,17 @@ function ProjectDetailPanel({
   project: Awaited<ReturnType<typeof icpeClient.getProject>>;
   onRefresh: () => Promise<void>;
 }) {
-  const activeBrief: ContentBriefDto | null = project.latest_brief;
+  const [selectedBriefId, setSelectedBriefId] = useState<string | null>(
+    project.latest_brief?.id ?? project.briefs[0]?.id ?? null,
+  );
+  const activeBrief: ContentBriefDto | null =
+    project.briefs.find((b) => b.id === selectedBriefId) ??
+    project.latest_brief ??
+    project.briefs[0] ??
+    null;
+  const approvedBrief = project.approved_brief_id
+    ? (project.briefs.find((b) => b.id === project.approved_brief_id) ?? null)
+    : null;
   const [draft, setDraft] = useState<BriefContentDto | null>(activeBrief?.brief ?? null);
   const [advancedMode, setAdvancedMode] = useState(false);
   const [decisionNote, setDecisionNote] = useState("");
@@ -336,17 +353,28 @@ function ProjectDetailPanel({
   const [actionSuccess, setActionSuccess] = useState<string | null>(null);
 
   useEffect(() => {
+    setSelectedBriefId(project.latest_brief?.id ?? project.briefs[0]?.id ?? null);
+  }, [project.id, project.latest_brief?.id, project.briefs]);
+
+  useEffect(() => {
     setDraft(activeBrief?.brief ?? null);
     setActionError(null);
   }, [activeBrief?.id, activeBrief?.version, activeBrief?.brief]);
 
-  const runAction = async (key: string, fn: () => Promise<void>, successMsg: string) => {
+  const runAction = async (
+    key: string,
+    fn: () => Promise<ContentBriefDto | void>,
+    successMsg: string,
+  ) => {
     setBusyAction(key);
     setActionError(null);
     setActionSuccess(null);
     try {
-      await fn();
+      const updated = await fn();
       await onRefresh();
+      if (updated) {
+        setSelectedBriefId(updated.id);
+      }
       setActionSuccess(successMsg);
     } catch (err) {
       setActionError(err instanceof Error ? err.message : "خطا در انجام عملیات");
@@ -371,9 +399,7 @@ function ProjectDetailPanel({
               onClick={() =>
                 void runAction(
                   "generate",
-                  async () => {
-                    await icpeClient.generateBrief(project.id);
-                  },
+                  () => icpeClient.generateBrief(project.id),
                   "بریف هوشمند با موفقیت تولید شد.",
                 )
               }
@@ -424,8 +450,31 @@ function ProjectDetailPanel({
       ) : (
         <SectionCard
           title={`بریف محتوا (نسخه ${faNumber(activeBrief.version)})`}
+          {...(approvedBrief && approvedBrief.id !== activeBrief.id
+            ? {
+                description: `نسخه تأییدشده فعلی برای CP-02: نسخه ${faNumber(approvedBrief.version)}`,
+              }
+            : {})}
           actions={
             <div className="flex flex-wrap items-center gap-2">
+              {project.briefs.length > 1 && (
+                <Select
+                  dir="rtl"
+                  value={activeBrief.id}
+                  onValueChange={(id) => setSelectedBriefId(id)}
+                >
+                  <SelectTrigger className="h-8 w-44 text-xs" aria-label="انتخاب نسخه بریف">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {project.briefs.map((b) => (
+                      <SelectItem key={b.id} value={b.id}>
+                        نسخه {faNumber(b.version)} ({BRIEF_STATUS_META[b.status].label})
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              )}
               <StatusBadge tone={BRIEF_STATUS_META[activeBrief.status].tone}>
                 {BRIEF_STATUS_META[activeBrief.status].label}
               </StatusBadge>
@@ -612,10 +661,8 @@ function ProjectDetailPanel({
                 onClick={() =>
                   void runAction(
                     "save",
-                    async () => {
-                      await icpeClient.updateBrief(project.id, activeBrief.id, draft);
-                    },
-                    "ویرایش‌های بریف ذخیره شد.",
+                    () => icpeClient.updateBrief(project.id, activeBrief.id, draft),
+                    "نسخه جدید بریف با موفقیت ذخیره شد.",
                   )
                 }
               >

@@ -12,6 +12,7 @@ from sqlalchemy import (
     DateTime,
     Float,
     ForeignKey,
+    ForeignKeyConstraint,
     Index,
     Integer,
     String,
@@ -55,6 +56,7 @@ class Site(Base, TimestampMixin, TenantScopedMixin):
     __tablename__ = "sites"
     __table_args__ = (
         UniqueConstraint("tenant_id", "domain", name="uq_sites_tenant_domain"),
+        UniqueConstraint("id", "tenant_id", name="uq_sites_id_tenant"),
         Index("ix_sites_tenant_status", "tenant_id", "status"),
     )
 
@@ -180,6 +182,7 @@ class Keyword(Base, TimestampMixin, TenantScopedMixin):
     __tablename__ = "keywords"
     __table_args__ = (
         UniqueConstraint("site_id", "normalized_keyword", name="uq_keywords_site_normalized"),
+        UniqueConstraint("id", "tenant_id", "site_id", name="uq_keywords_id_tenant_site"),
         Index("ix_keywords_tenant_site_status", "tenant_id", "site_id", "status"),
     )
 
@@ -500,7 +503,23 @@ class DomainEvent(Base, TenantScopedMixin):
 
 class ContentProject(Base, TimestampMixin, TenantScopedMixin):
     __tablename__ = "content_projects"
-    __table_args__ = (Index("ix_content_projects_tenant_site", "tenant_id", "site_id"),)
+    __table_args__ = (
+        UniqueConstraint("id", "tenant_id", name="uq_content_projects_id_tenant"),
+        UniqueConstraint("id", "tenant_id", "site_id", name="uq_content_projects_id_tenant_site"),
+        ForeignKeyConstraint(
+            ["site_id", "tenant_id"],
+            ["sites.id", "sites.tenant_id"],
+            name="fk_content_projects_site_tenant",
+            ondelete="CASCADE",
+        ),
+        ForeignKeyConstraint(
+            ["approved_brief_id", "id", "tenant_id"],
+            ["content_briefs.id", "content_briefs.project_id", "content_briefs.tenant_id"],
+            name="fk_content_projects_approved_brief",
+            use_alter=True,
+        ),
+        Index("ix_content_projects_tenant_site", "tenant_id", "site_id"),
+    )
 
     id: Mapped[str] = mapped_column(String(64), primary_key=True, default=lambda: new_id("proj"))
     site_id: Mapped[str] = mapped_column(
@@ -514,10 +533,14 @@ class ContentProject(Base, TimestampMixin, TenantScopedMixin):
     approved_brief_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
 
     keyword_links: Mapped[list[ContentProjectKeyword]] = relationship(
-        back_populates="project", cascade="all, delete-orphan"
+        back_populates="project",
+        cascade="all, delete-orphan",
+        foreign_keys="[ContentProjectKeyword.project_id]",
     )
     briefs: Mapped[list[ContentBrief]] = relationship(
-        back_populates="project", cascade="all, delete-orphan"
+        back_populates="project",
+        cascade="all, delete-orphan",
+        foreign_keys="[ContentBrief.project_id]",
     )
 
 
@@ -525,6 +548,22 @@ class ContentProjectKeyword(Base, TimestampMixin, TenantScopedMixin):
     __tablename__ = "content_project_keywords"
     __table_args__ = (
         UniqueConstraint("project_id", "keyword_id", name="uq_content_project_keyword"),
+        ForeignKeyConstraint(
+            ["project_id", "tenant_id", "site_id"],
+            [
+                "content_projects.id",
+                "content_projects.tenant_id",
+                "content_projects.site_id",
+            ],
+            name="fk_cpk_project_tenant_site",
+            ondelete="CASCADE",
+        ),
+        ForeignKeyConstraint(
+            ["keyword_id", "tenant_id", "site_id"],
+            ["keywords.id", "keywords.tenant_id", "keywords.site_id"],
+            name="fk_cpk_keyword_tenant_site",
+            ondelete="CASCADE",
+        ),
         Index("ix_content_project_keywords_tenant_project", "tenant_id", "project_id"),
     )
 
@@ -535,18 +574,45 @@ class ContentProjectKeyword(Base, TimestampMixin, TenantScopedMixin):
         nullable=False,
         index=True,
     )
+    site_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("sites.id", ondelete="CASCADE"), nullable=False, index=True
+    )
     keyword_id: Mapped[str] = mapped_column(
         String(64), ForeignKey("keywords.id", ondelete="CASCADE"), nullable=False, index=True
     )
     role: Mapped[str] = mapped_column(String(32), default="secondary", nullable=False)
 
-    project: Mapped[ContentProject] = relationship(back_populates="keyword_links")
-    keyword: Mapped[Keyword] = relationship()
+    project: Mapped[ContentProject] = relationship(
+        back_populates="keyword_links", foreign_keys=[project_id]
+    )
+    keyword: Mapped[Keyword] = relationship(foreign_keys=[keyword_id])
 
 
 class ContentBrief(Base, TimestampMixin, TenantScopedMixin):
     __tablename__ = "content_briefs"
-    __table_args__ = (Index("ix_content_briefs_tenant_project", "tenant_id", "project_id"),)
+    __table_args__ = (
+        UniqueConstraint(
+            "id", "project_id", "tenant_id", name="uq_content_briefs_id_project_tenant"
+        ),
+        UniqueConstraint("project_id", "version", name="uq_content_briefs_project_version"),
+        ForeignKeyConstraint(
+            ["project_id", "tenant_id", "site_id"],
+            [
+                "content_projects.id",
+                "content_projects.tenant_id",
+                "content_projects.site_id",
+            ],
+            name="fk_content_briefs_project_tenant_site",
+            ondelete="CASCADE",
+        ),
+        ForeignKeyConstraint(
+            ["site_id", "tenant_id"],
+            ["sites.id", "sites.tenant_id"],
+            name="fk_content_briefs_site_tenant",
+            ondelete="CASCADE",
+        ),
+        Index("ix_content_briefs_tenant_project", "tenant_id", "project_id"),
+    )
 
     id: Mapped[str] = mapped_column(String(64), primary_key=True, default=lambda: new_id("brf"))
     project_id: Mapped[str] = mapped_column(
@@ -578,7 +644,9 @@ class ContentBrief(Base, TimestampMixin, TenantScopedMixin):
     reviewed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     decision_note: Mapped[str | None] = mapped_column(Text, nullable=True)
 
-    project: Mapped[ContentProject] = relationship(back_populates="briefs")
+    project: Mapped[ContentProject] = relationship(
+        back_populates="briefs", foreign_keys=[project_id]
+    )
 
 
 import icpe.db.auth_models  # noqa: E402, F401

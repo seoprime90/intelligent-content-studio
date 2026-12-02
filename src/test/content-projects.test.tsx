@@ -194,42 +194,52 @@ describe("CP-01 Content Projects & Briefs UI", () => {
     const updateSpy = vi
       .spyOn(icpeClient, "updateBrief")
       .mockImplementation(async (_p, _b, next) => {
-        const updated = makeBrief({ version: 2, brief: next });
-        currentProject = { ...currentProject, latest_brief: updated, briefs: [updated] };
-        return updated;
+        const v2 = makeBrief({ id: "brf-2", version: 2, brief: next });
+        currentProject = {
+          ...currentProject,
+          latest_brief: v2,
+          briefs: [v2, ...currentProject.briefs],
+        };
+        return v2;
       });
 
-    const submitSpy = vi.spyOn(icpeClient, "submitBrief").mockImplementation(async () => {
-      const submitted = makeBrief({
-        version: 2,
-        status: "pending_approval",
-        submitted_by: "editor@example.com",
+    const submitSpy = vi
+      .spyOn(icpeClient, "submitBrief")
+      .mockImplementation(async (_p, briefId) => {
+        const submitted = makeBrief({
+          id: briefId,
+          version: 2,
+          status: "pending_approval",
+          submitted_by: "editor@example.com",
+        });
+        currentProject = {
+          ...currentProject,
+          status: "in_review",
+          latest_brief: submitted,
+          briefs: currentProject.briefs.map((b) => (b.id === briefId ? submitted : b)),
+        };
+        return submitted;
       });
-      currentProject = {
-        ...currentProject,
-        status: "in_review",
-        latest_brief: submitted,
-        briefs: [submitted],
-      };
-      return submitted;
-    });
 
-    const decideSpy = vi.spyOn(icpeClient, "decideBrief").mockImplementation(async () => {
-      const approved = makeBrief({
-        version: 2,
-        status: "approved",
-        eligible_for_production: true,
-        reviewed_by: "editor@example.com",
+    const decideSpy = vi
+      .spyOn(icpeClient, "decideBrief")
+      .mockImplementation(async (_p, briefId) => {
+        const approved = makeBrief({
+          id: briefId,
+          version: 2,
+          status: "approved",
+          eligible_for_production: true,
+          reviewed_by: "editor@example.com",
+        });
+        currentProject = {
+          ...currentProject,
+          status: "approved",
+          approved_brief_id: approved.id,
+          latest_brief: approved,
+          briefs: currentProject.briefs.map((b) => (b.id === briefId ? approved : b)),
+        };
+        return approved;
       });
-      currentProject = {
-        ...currentProject,
-        status: "approved",
-        approved_brief_id: approved.id,
-        latest_brief: approved,
-        briefs: [approved],
-      };
-      return approved;
-    });
 
     const { container } = renderProjects(<ProjectsPage />);
     await flushUi(10);
@@ -280,8 +290,9 @@ describe("CP-01 Content Projects & Briefs UI", () => {
       approveBtn!.click();
     });
     await flushUi(8);
-    expect(decideSpy).toHaveBeenCalledWith("proj-1", "brf-1", "approved", undefined);
+    expect(decideSpy).toHaveBeenCalledWith("proj-1", "brf-2", "approved", undefined);
     expect(container.textContent).toContain("آماده برای تولید محتوا (CP-02)");
+    expect(container.querySelector('[aria-label="انتخاب نسخه بریف"]')).not.toBeNull();
   });
 
   it("shows explicit offline state when FastAPI is unavailable", async () => {

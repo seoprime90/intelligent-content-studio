@@ -231,16 +231,32 @@ class ContentProjectService:
         brief_content: BriefContentSchema,
         actor: str,
     ) -> ContentBrief:
+        """Create a new immutable draft revision without mutating previous revisions."""
         project = await self._projects.get_project(db, tenant_id=tenant_id, project_id=project_id)
-        brief = await self._projects.get_brief(
+        source_brief = await self._projects.get_brief(
             db, tenant_id=tenant_id, project_id=project.id, brief_id=brief_id
         )
-        brief.brief_json = brief_content.model_dump()
-        brief.version += 1
-        brief.status = "draft"
-        brief.eligible_for_production = False
-        if project.approved_brief_id == brief.id:
-            project.approved_brief_id = None
+        existing_briefs = await self._projects.list_briefs_for_projects(
+            db, tenant_id=tenant_id, project_ids=[project.id]
+        )
+        next_version = (existing_briefs[0].version + 1) if existing_briefs else 1
+
+        new_brief = await self._projects.create_brief(
+            db,
+            tenant_id=tenant_id,
+            project_id=project.id,
+            site_id=project.site_id,
+            version=next_version,
+            brief_json=brief_content.model_dump(),
+            ai_provider_name=source_brief.ai_provider_name,
+            ai_model_key=source_brief.ai_model_key,
+            ai_correlation_id=None,
+            input_tokens=None,
+            output_tokens=None,
+            measured_cost_usd=None,
+            estimated_cost_usd=None,
+            cost_basis="unknown",
+        )
         project.status = "brief_generated"
         await db.flush()
 
@@ -250,11 +266,15 @@ class ContentProjectService:
             site_id=project.site_id,
             event_type=DomainEventType.CONTENT_BRIEF_UPDATED,
             aggregate_type="content_brief",
-            aggregate_id=brief.id,
-            payload={"project_id": project.id, "version": brief.version},
+            aggregate_id=new_brief.id,
+            payload={
+                "project_id": project.id,
+                "source_brief_id": source_brief.id,
+                "version": new_brief.version,
+            },
             actor=actor,
         )
-        return brief
+        return new_brief
 
     async def submit_for_approval(
         self,
@@ -319,13 +339,20 @@ class ContentProjectService:
         brief.decision_note = note.strip() if note and note.strip() else None
 
         if decision == "approved":
+            existing_briefs = await self._projects.list_briefs_for_projects(
+                db, tenant_id=tenant_id, project_ids=[project.id]
+            )
+            for other in existing_briefs:
+                if other.id != brief.id and other.eligible_for_production:
+                    other.eligible_for_production = False
             project.status = "approved"
             project.approved_brief_id = brief.id
             evt_type = DomainEventType.CONTENT_BRIEF_APPROVED
         else:
-            project.status = "rejected"
             if project.approved_brief_id == brief.id:
                 project.approved_brief_id = None
+            if project.approved_brief_id is None:
+                project.status = "rejected"
             evt_type = DomainEventType.CONTENT_BRIEF_REJECTED
 
         await db.flush()

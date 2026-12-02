@@ -8,6 +8,7 @@ from typing import Any
 import pytest
 from httpx import AsyncClient
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from icpe.ai.capabilities import AICapabilityType
@@ -20,7 +21,7 @@ from icpe.ai.contracts import (
 from icpe.ai.exceptions import AIProviderError
 from icpe.ai.registry import ProviderRegistry
 from icpe.db.ai_models import AIUsageRecord
-from icpe.db.models import ContentBrief
+from icpe.db.models import ContentBrief, ContentProject, ContentProjectKeyword
 from icpe.repositories import KeywordRepository, SiteRepository
 from icpe.security import CredentialVault, TenantContext, get_tenant_context
 
@@ -205,7 +206,7 @@ async def test_cp01_project_brief_edit_approval_and_cost_tracking(
     )
     assert premature_decide.status_code == 409
 
-    # 4. Edit & persist brief (increments version)
+    # 4. Edit & persist brief -> creates immutable v2, leaving v1 unchanged
     edited_payload = _valid_brief_payload("عنوان ویرایش‌شده کفش کوهنوردی")
     patch_res = await api_client.patch(
         f"/api/v1/projects/{project_id}/briefs/{brief_id}",
@@ -213,19 +214,31 @@ async def test_cp01_project_brief_edit_approval_and_cost_tracking(
         headers=headers,
     )
     assert patch_res.status_code == 200
-    assert patch_res.json()["version"] == 2
-    assert patch_res.json()["brief"]["suggested_title"] == "عنوان ویرایش‌شده کفش کوهنوردی"
-    assert patch_res.json()["eligible_for_production"] is False
+    v2 = patch_res.json()
+    v2_id = v2["id"]
+    assert v2_id != brief_id
+    assert v2["version"] == 2
+    assert v2["status"] == "draft"
+    assert v2["brief"]["suggested_title"] == "عنوان ویرایش‌شده کفش کوهنوردی"
+    assert v2["eligible_for_production"] is False
+    assert v2["cost_basis"] == "unknown"
 
-    # 5. Submit & Approve
+    # Verify v1 remains completely untouched
+    async with factory() as session:
+        v1_row = await session.get(ContentBrief, brief_id)
+        assert v1_row is not None
+        assert v1_row.version == 1
+        assert v1_row.brief_json["suggested_title"] == "راهنمای خرید کفش کوهنوردی"
+
+    # 5. Submit & Approve v2 -> v2 becomes approved & eligible
     sub_res = await api_client.post(
-        f"/api/v1/projects/{project_id}/briefs/{brief_id}/submit", headers=headers
+        f"/api/v1/projects/{project_id}/briefs/{v2_id}/submit", headers=headers
     )
     assert sub_res.status_code == 200
     assert sub_res.json()["status"] == "pending_approval"
 
     app_res = await api_client.post(
-        f"/api/v1/projects/{project_id}/briefs/{brief_id}/decide",
+        f"/api/v1/projects/{project_id}/briefs/{v2_id}/decide",
         json={"decision": "approved", "note": "تأیید نهایی برای CP-02"},
         headers=headers,
     )
@@ -236,7 +249,53 @@ async def test_cp01_project_brief_edit_approval_and_cost_tracking(
     detail_res = await api_client.get(f"/api/v1/projects/{project_id}", headers=headers)
     assert detail_res.status_code == 200
     assert detail_res.json()["status"] == "approved"
-    assert detail_res.json()["approved_brief_id"] == brief_id
+    assert detail_res.json()["approved_brief_id"] == v2_id
+    assert len(detail_res.json()["briefs"]) == 2
+
+    # 5b. Editing an approved brief creates v3 (not eligible), preserving v2's approval & audit
+    v3_payload = _valid_brief_payload("نسخه سوم پس از تأیید")
+    v3_res = await api_client.patch(
+        f"/api/v1/projects/{project_id}/briefs/{v2_id}",
+        json={"brief": v3_payload},
+        headers=headers,
+    )
+    assert v3_res.status_code == 200
+    v3 = v3_res.json()
+    assert v3["version"] == 3
+    assert v3["status"] == "draft"
+    assert v3["eligible_for_production"] is False
+
+    # v2 still retains its historical approval & audit trail
+    async with factory() as session:
+        v2_row = await session.get(ContentBrief, v2_id)
+        assert v2_row is not None
+        assert v2_row.status == "approved"
+        assert v2_row.decision_note == "تأیید نهایی برای CP-02"
+        assert v2_row.reviewed_by is not None
+        assert v2_row.eligible_for_production is True
+
+    # Approving v3 makes ONLY v3 eligible while keeping v2's historical approved status
+    await api_client.post(
+        f"/api/v1/projects/{project_id}/briefs/{v3['id']}/submit", headers=headers
+    )
+    v3_app = await api_client.post(
+        f"/api/v1/projects/{project_id}/briefs/{v3['id']}/decide",
+        json={"decision": "approved", "note": "تأیید نسخه ۳"},
+        headers=headers,
+    )
+    assert v3_app.status_code == 200
+    assert v3_app.json()["eligible_for_production"] is True
+
+    async with factory() as session:
+        v2_after = await session.get(ContentBrief, v2_id)
+        v3_after = await session.get(ContentBrief, v3["id"])
+        proj_after = await session.get(ContentProject, project_id)
+        assert v2_after is not None and v3_after is not None and proj_after is not None
+        assert v2_after.status == "approved"
+        assert v2_after.decision_note == "تأیید نهایی برای CP-02"
+        assert v2_after.eligible_for_production is False
+        assert v3_after.eligible_for_production is True
+        assert proj_after.approved_brief_id == v3["id"]
 
     # 6. Unavailable usage/cost is preserved as unknown (never fabricated)
     monkeypatch.setattr(
@@ -244,19 +303,19 @@ async def test_cp01_project_brief_edit_approval_and_cost_tracking(
     )
     gen2 = await api_client.post(f"/api/v1/projects/{project_id}/briefs/generate", headers=headers)
     assert gen2.status_code == 201
-    b2 = gen2.json()
-    assert b2["version"] == 3
-    assert b2["input_tokens"] is None
-    assert b2["measured_cost_usd"] is None
-    assert b2["estimated_cost_usd"] is None
-    assert b2["cost_basis"] == "unknown"
+    b4 = gen2.json()
+    assert b4["version"] == 4
+    assert b4["input_tokens"] is None
+    assert b4["measured_cost_usd"] is None
+    assert b4["estimated_cost_usd"] is None
+    assert b4["cost_basis"] == "unknown"
 
-    # Submit & Reject b2
+    # Submit & Reject b4
     await api_client.post(
-        f"/api/v1/projects/{project_id}/briefs/{b2['id']}/submit", headers=headers
+        f"/api/v1/projects/{project_id}/briefs/{b4['id']}/submit", headers=headers
     )
     rej_res = await api_client.post(
-        f"/api/v1/projects/{project_id}/briefs/{b2['id']}/decide",
+        f"/api/v1/projects/{project_id}/briefs/{b4['id']}/decide",
         json={"decision": "rejected", "note": "نیاز به بازبینی"},
         headers=headers,
     )
@@ -360,3 +419,116 @@ async def test_cp01_ai_failures_do_not_persist_brief_and_enforce_isolation_rbac(
         ).status_code == 403
     finally:
         app.dependency_overrides.pop(get_tenant_context, None)
+
+
+@pytest.mark.asyncio
+async def test_cp01_database_composite_fk_rejects_cross_tenant_and_cross_site(
+    db_engine: AsyncEngine,
+) -> None:
+    factory = async_sessionmaker(bind=db_engine, expire_on_commit=False, autoflush=False)
+    async with factory() as session:
+        ids_a = await _seed_site_and_keywords(session, "tenant-fk-a")
+        ids_b = await _seed_site_and_keywords(session, "tenant-fk-b")
+
+        site_repo = SiteRepository(CredentialVault())
+        kw_repo = KeywordRepository()
+        site_a2 = await site_repo.create_site(
+            session, tenant_id="tenant-fk-a", name="Site A2", domain="a2.example"
+        )
+        kw_a2, _ = await kw_repo.upsert_keyword(
+            session, tenant_id="tenant-fk-a", site_id=site_a2.id, keyword_text="کلمه دوم"
+        )
+
+        proj_a = ContentProject(
+            tenant_id="tenant-fk-a",
+            site_id=ids_a["site_id"],
+            title="Valid Project A",
+            status="draft",
+            language="fa",
+        )
+        proj_b = ContentProject(
+            tenant_id="tenant-fk-b",
+            site_id=ids_b["site_id"],
+            title="Valid Project B",
+            status="draft",
+            language="fa",
+        )
+        session.add_all([proj_a, proj_b])
+        await session.flush()
+
+        brief_b = ContentBrief(
+            tenant_id="tenant-fk-b",
+            project_id=proj_b.id,
+            site_id=ids_b["site_id"],
+            version=1,
+            status="approved",
+            eligible_for_production=True,
+            brief_json=_valid_brief_payload(),
+        )
+        session.add(brief_b)
+        await session.commit()
+
+        # 1. Cross-tenant ContentProject -> Site rejected by fk_content_projects_site_tenant
+        with pytest.raises(IntegrityError):
+            async with session.begin_nested():
+                session.add(
+                    ContentProject(
+                        tenant_id="tenant-fk-a",
+                        site_id=ids_b["site_id"],
+                        title="Bad Cross-Tenant Site",
+                        status="draft",
+                        language="fa",
+                    )
+                )
+                await session.flush()
+
+        # 2. Cross-site ContentProjectKeyword rejected by fk_cpk_keyword_tenant_site
+        with pytest.raises(IntegrityError):
+            async with session.begin_nested():
+                session.add(
+                    ContentProjectKeyword(
+                        tenant_id="tenant-fk-a",
+                        project_id=proj_a.id,
+                        site_id=ids_a["site_id"],
+                        keyword_id=kw_a2.id,
+                        role="secondary",
+                    )
+                )
+                await session.flush()
+
+        # 3. Cross-tenant ContentProjectKeyword rejected by fk_cpk_keyword_tenant_site
+        with pytest.raises(IntegrityError):
+            async with session.begin_nested():
+                session.add(
+                    ContentProjectKeyword(
+                        tenant_id="tenant-fk-a",
+                        project_id=proj_a.id,
+                        site_id=ids_a["site_id"],
+                        keyword_id=ids_b["kw1_id"],
+                        role="secondary",
+                    )
+                )
+                await session.flush()
+
+        # 4. Cross-site ContentBrief rejected by fk_content_briefs_project_tenant_site
+        with pytest.raises(IntegrityError):
+            async with session.begin_nested():
+                session.add(
+                    ContentBrief(
+                        tenant_id="tenant-fk-a",
+                        project_id=proj_a.id,
+                        site_id=site_a2.id,
+                        version=1,
+                        status="draft",
+                        eligible_for_production=False,
+                        brief_json=_valid_brief_payload(),
+                    )
+                )
+                await session.flush()
+
+        # 5. Cross-tenant approved_brief_id rejected by fk_content_projects_approved_brief
+        with pytest.raises(IntegrityError):
+            async with session.begin_nested():
+                proj_a.approved_brief_id = brief_b.id
+                await session.flush()
+        await session.rollback()
