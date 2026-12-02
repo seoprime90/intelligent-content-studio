@@ -43,6 +43,80 @@ class AuthRepository:
                 {"tid": tenant_id},
             )
 
+    async def acquire_tenant_bootstrap_lock(self, tenant_id: str) -> None:
+        if self._session.get_bind().dialect.name == "postgresql":
+            await self._session.execute(
+                text("SELECT pg_advisory_xact_lock(hashtextextended(:lock_key, 0))"),
+                {"lock_key": f"icpe_bootstrap_tenant:{tenant_id}"},
+            )
+
+    async def get_tenant_for_update(self, tenant_id: str) -> Tenant | None:
+        result = await self._session.execute(
+            select(Tenant).where(Tenant.id == tenant_id).with_for_update()
+        )
+        return result.scalar_one_or_none()
+
+    async def get_user_by_email_for_update(self, email: str) -> User | None:
+        result = await self._session.execute(
+            select(User).where(func.lower(User.email) == email.strip().lower()).with_for_update()
+        )
+        return result.scalar_one_or_none()
+
+    async def list_tenant_memberships_for_update(self, tenant_id: str) -> list[TenantMembership]:
+        result = await self._session.execute(
+            select(TenantMembership)
+            .where(TenantMembership.tenant_id == tenant_id)
+            .order_by(TenantMembership.id)
+            .with_for_update()
+        )
+        return list(result.scalars().all())
+
+    async def list_user_memberships_for_update(self, user_id: str) -> list[TenantMembership]:
+        result = await self._session.execute(
+            select(TenantMembership)
+            .where(TenantMembership.user_id == user_id)
+            .order_by(TenantMembership.id)
+            .with_for_update()
+        )
+        return list(result.scalars().all())
+
+    async def list_user_memberships(self, user_id: str) -> list[TenantMembership]:
+        result = await self._session.execute(
+            select(TenantMembership)
+            .where(TenantMembership.user_id == user_id)
+            .order_by(TenantMembership.created_at.asc(), TenantMembership.id.asc())
+        )
+        return list(result.scalars().all())
+
+    async def create_tenant_and_owner(
+        self,
+        *,
+        tenant_id: str,
+        tenant_name: str,
+        email: str,
+        display_name: str,
+        password_hash: str,
+        now: datetime,
+    ) -> tuple[Tenant, User, TenantMembership]:
+        tenant = Tenant(id=tenant_id, name=tenant_name, status="active")
+        user = User(
+            email=email.strip().lower(),
+            display_name=display_name.strip(),
+            password_hash=password_hash,
+            status="active",
+            must_change_password=False,
+            token_version=1,
+            password_changed_at=now,
+        )
+        self._session.add_all([tenant, user])
+        await self._session.flush()
+        membership = TenantMembership(
+            tenant_id=tenant_id, user_id=user.id, role="owner", status="active", is_default=True
+        )
+        self._session.add(membership)
+        await self._session.flush()
+        return tenant, user, membership
+
     async def get_user_by_email(self, email: str) -> User | None:
         """Query `users` alone by lowercase email (no `tenants` join prior to GUC bind)."""
         normalized = email.strip().lower()
@@ -472,8 +546,8 @@ class AuthRepository:
 
     async def revoke_all_user_refresh_tokens(
         self, *, user_id: str, reason: str, now: datetime
-    ) -> None:
-        await self._session.execute(
+    ) -> int:
+        result = await self._session.execute(
             update(RefreshToken)
             .where(
                 RefreshToken.user_id == user_id,
@@ -481,6 +555,7 @@ class AuthRepository:
             )
             .values(revoked_at=now, revoke_reason=reason)
         )
+        return int(result.rowcount or 0)  # type: ignore[attr-defined]
 
     async def bump_token_version(self, *, user_id: str) -> int:
         res = await self._session.execute(
@@ -497,6 +572,7 @@ class AuthRepository:
         user_id: str,
         password_hash: str,
         now: datetime,
+        must_change_password: bool = False,
     ) -> int:
         res = await self._session.execute(
             update(User)
@@ -504,7 +580,7 @@ class AuthRepository:
             .values(
                 password_hash=password_hash,
                 password_changed_at=now,
-                must_change_password=False,
+                must_change_password=must_change_password,
                 token_version=User.token_version + 1,
             )
             .returning(User.token_version)

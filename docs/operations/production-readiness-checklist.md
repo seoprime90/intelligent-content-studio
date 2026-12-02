@@ -2,6 +2,8 @@
 
 This document defines the mandatory security, configuration, database, CI, and recovery checks required before deploying ICPE outside local development.
 
+Operator account bootstrap and password recovery procedures are documented in [Operator Authentication CLI](operator-auth-cli.md).
+
 ---
 
 ## 1. Control Implementation Matrix

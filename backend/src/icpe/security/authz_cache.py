@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import json
 import logging
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Annotated
 
@@ -155,6 +156,20 @@ class AuthzCache:
             await self._get_client().set(key, payload, ex=self._ttl_seconds)
         except (RedisError, OSError, TimeoutError):
             logger.warning("Redis unavailable writing authz cache; continuing safely.")
+
+    async def invalidate_user(
+        self, *, user_id: str, tenant_ids: Sequence[str] | None = None
+    ) -> None:
+        """Best-effort cache eviction for a user's authorization entries."""
+        if self._ttl_seconds <= 0:
+            return
+        keys = [self.build_key(user_id=user_id, tenant_id=tid) for tid in (tenant_ids or ())]
+        if not keys:
+            return
+        try:
+            await self._get_client().delete(*keys)
+        except (RedisError, OSError, TimeoutError):
+            logger.warning("Redis unavailable invalidating authz cache; continuing safely.")
 
 
 def get_authz_cache(
