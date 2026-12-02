@@ -21,7 +21,12 @@ from icpe.schemas.sites import (
     SiteUpdate,
     WordPressIntegrationConfig,
 )
-from icpe.security import CredentialVault, TenantContext, get_tenant_context
+from icpe.security import (
+    CredentialVault,
+    TenantContext,
+    get_authoritative_tenant_context,
+    get_tenant_context,
+)
 
 router = APIRouter(prefix="/sites", tags=["sites"])
 
@@ -68,7 +73,7 @@ async def list_sites(
 @router.post("", response_model=SiteRead, status_code=status.HTTP_201_CREATED)
 async def create_site(
     body: SiteCreate,
-    ctx: Annotated[TenantContext, Depends(get_tenant_context)],
+    ctx: Annotated[TenantContext, Depends(get_authoritative_tenant_context)],
     db: Annotated[AsyncSession, Depends(get_db)],
     repo: Annotated[SiteRepository, Depends(get_site_repo)],
 ) -> SiteRead:
@@ -110,7 +115,7 @@ async def get_site(
 async def update_site(
     site_id: str,
     body: SiteUpdate,
-    ctx: Annotated[TenantContext, Depends(get_tenant_context)],
+    ctx: Annotated[TenantContext, Depends(get_authoritative_tenant_context)],
     db: Annotated[AsyncSession, Depends(get_db)],
     repo: Annotated[SiteRepository, Depends(get_site_repo)],
 ) -> SiteRead:
@@ -132,7 +137,7 @@ async def update_site(
 async def configure_wordpress(
     site_id: str,
     body: WordPressIntegrationConfig,
-    ctx: Annotated[TenantContext, Depends(get_tenant_context)],
+    ctx: Annotated[TenantContext, Depends(get_authoritative_tenant_context)],
     db: Annotated[AsyncSession, Depends(get_db)],
     repo: Annotated[SiteRepository, Depends(get_site_repo)],
 ) -> SiteIntegrationRead:
@@ -177,7 +182,7 @@ async def configure_wordpress(
 async def configure_rankmath(
     site_id: str,
     body: RankMathIntegrationConfig,
-    ctx: Annotated[TenantContext, Depends(get_tenant_context)],
+    ctx: Annotated[TenantContext, Depends(get_authoritative_tenant_context)],
     db: Annotated[AsyncSession, Depends(get_db)],
     repo: Annotated[SiteRepository, Depends(get_site_repo)],
 ) -> SiteIntegrationRead:
@@ -198,7 +203,7 @@ async def configure_rankmath(
 async def configure_gsc(
     site_id: str,
     body: GscIntegrationConfig,
-    ctx: Annotated[TenantContext, Depends(get_tenant_context)],
+    ctx: Annotated[TenantContext, Depends(get_authoritative_tenant_context)],
     db: Annotated[AsyncSession, Depends(get_db)],
     repo: Annotated[SiteRepository, Depends(get_site_repo)],
 ) -> SiteIntegrationRead:

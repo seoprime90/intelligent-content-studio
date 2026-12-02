@@ -1,68 +1,172 @@
-"""Tenant-aware authentication and authorization dependencies."""
+"""Hardened Ed25519 tenant authentication and authorization dependencies (AUTH-03)."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Annotated
 
-import jwt
 from fastapi import Depends, Header, HTTPException, status
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from icpe.config import Settings, get_settings
+from icpe.db.base import utcnow
+from icpe.db.session import get_auth_db
+from icpe.repositories.auth import AuthRepository
+from icpe.security.authz_cache import AuthzCache, CachedAuthzState, get_authz_cache
+from icpe.security.tokens import Ed25519KeyRing, TokenValidationError, get_jwt_keyring
 
 
 @dataclass(frozen=True, slots=True)
 class TenantContext:
-    """Verified server-side tenant & actor context. Never trusted from raw body fields."""
+    """Verified server-side tenant & actor context. Never trusted from raw body/header spoof."""
 
     tenant_id: str
     actor: str
     role: str = "editor"
+    user_id: str = ""
 
 
-def get_tenant_context(
-    settings: Annotated[Settings, Depends(get_settings)],
-    authorization: Annotated[str | None, Header()] = None,
-    x_tenant_id: Annotated[str | None, Header(alias="X-Tenant-Id")] = None,
-    x_dev_user: Annotated[str | None, Header(alias="X-Dev-User")] = None,
+def _as_utc(dt: datetime) -> datetime:
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=UTC)
+    return dt.astimezone(UTC)
+
+
+async def _resolve_bearer_context(
+    *,
+    raw_token: str,
+    keyring: Ed25519KeyRing,
+    authz_cache: AuthzCache,
+    auth_db: AsyncSession,
+    authoritative: bool,
 ) -> TenantContext:
-    """Resolve authenticated TenantContext.
+    try:
+        claims = keyring.verify_access_token(raw_token)
+    except TokenValidationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid or expired bearer token",
+            headers={"WWW-Authenticate": "Bearer"},
+        ) from exc
 
-    - In `bearer_jwt` mode: requires a valid Bearer JWT containing `tenant_id` and `sub`.
-    - In `dev_header` mode (local dev/test only): accepts Bearer JWT if provided,
-      otherwise allows `X-Tenant-Id` (defaulting to `icpe_default_tenant_id`).
-      In production (`icpe_env == "production"`), `dev_header` is rejected.
-    """
+    if not authoritative:
+        cached = await authz_cache.get(user_id=claims.user_id, tenant_id=claims.tenant_id)
+        if cached is not None:
+            if cached.token_version > claims.token_version:
+                raise HTTPException(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    detail="Invalid or expired bearer token",
+                    headers={"WWW-Authenticate": "Bearer"},
+                )
+            if cached.token_version == claims.token_version:
+                if cached.user_status != "active" or cached.is_locked:
+                    raise HTTPException(
+                        status_code=status.HTTP_401_UNAUTHORIZED,
+                        detail="Invalid or expired bearer token",
+                        headers={"WWW-Authenticate": "Bearer"},
+                    )
+                if cached.tenant_status != "active" or cached.membership_status != "active":
+                    raise HTTPException(
+                        status_code=status.HTTP_403_FORBIDDEN,
+                        detail="No active tenant membership",
+                    )
+                return TenantContext(
+                    tenant_id=claims.tenant_id,
+                    actor=claims.user_id,
+                    role=cached.role,
+                    user_id=claims.user_id,
+                )
+
+    repo = AuthRepository(auth_db)
+    try:
+        await repo.set_tx_auth_context(user_id=claims.user_id, tenant_id=claims.tenant_id)
+        user = await repo.get_user_by_id(claims.user_id)
+        now = utcnow()
+        if (
+            user is None
+            or user.status != "active"
+            or user.token_version != claims.token_version
+            or (user.locked_until is not None and _as_utc(user.locked_until) > now)
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Invalid or expired bearer token",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+
+        membership_row = await repo.get_active_membership_with_tenant(
+            user_id=claims.user_id, tenant_id=claims.tenant_id
+        )
+    except HTTPException:
+        raise
+    except (SQLAlchemyError, TimeoutError, OSError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Authorization service unavailable",
+            headers={"Retry-After": "1"},
+        ) from exc
+
+    if membership_row is None:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="No active tenant membership",
+        )
+
+    membership, tenant = membership_row
+    if not authoritative:
+        await authz_cache.set(
+            user_id=claims.user_id,
+            tenant_id=claims.tenant_id,
+            state=CachedAuthzState(
+                user_status=user.status,
+                token_version=user.token_version,
+                tenant_status=tenant.status,
+                membership_status=membership.status,
+                role=membership.role,
+                is_locked=False,
+            ),
+        )
+
+    return TenantContext(
+        tenant_id=tenant.id,
+        actor=user.id,
+        role=membership.role,
+        user_id=user.id,
+    )
+
+
+async def _resolve_tenant_context(
+    *,
+    settings: Settings,
+    keyring: Ed25519KeyRing,
+    authz_cache: AuthzCache,
+    auth_db: AsyncSession,
+    authorization: str | None,
+    x_tenant_id: str | None,
+    x_dev_user: str | None,
+    authoritative: bool,
+) -> TenantContext:
     if settings.icpe_env == "production" and settings.icpe_auth_mode != "bearer_jwt":
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Insecure auth configuration in production",
         )
 
-    if authorization and authorization.lower().startswith("bearer "):
-        token = authorization[7:].strip()
-        try:
-            payload = jwt.decode(
-                token,
-                settings.icpe_jwt_secret,
-                algorithms=[settings.icpe_jwt_algorithm],
-            )
-        except jwt.PyJWTError as exc:
+    if authorization is not None and authorization.strip():
+        if not authorization.lower().startswith("bearer "):
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Invalid or expired bearer token",
-            ) from exc
-        tenant_id = payload.get("tenant_id")
-        sub = payload.get("sub")
-        if not isinstance(tenant_id, str) or not tenant_id.strip():
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Token missing tenant_id claim",
+                detail="Authentication required",
+                headers={"WWW-Authenticate": "Bearer"},
             )
-        return TenantContext(
-            tenant_id=tenant_id.strip(),
-            actor=str(sub or "jwt-user"),
-            role=str(payload.get("role", "editor")),
+        return await _resolve_bearer_context(
+            raw_token=authorization[7:].strip(),
+            keyring=keyring,
+            authz_cache=authz_cache,
+            auth_db=auth_db,
+            authoritative=authoritative,
         )
 
     if settings.icpe_auth_mode == "bearer_jwt":
@@ -72,11 +176,56 @@ def get_tenant_context(
             headers={"WWW-Authenticate": "Bearer"},
         )
 
+    # Local development / isolated pytest fallback only (`ICPE_AUTH_MODE=dev_header`).
     tenant = (x_tenant_id or settings.icpe_default_tenant_id).strip()
     if not tenant:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Missing tenant context",
         )
-    actor = (x_dev_user or "dev-operator").strip()
-    return TenantContext(tenant_id=tenant, actor=actor, role="admin")
+    actor = (x_dev_user or "dev-operator").strip() or "dev-operator"
+    return TenantContext(tenant_id=tenant, actor=actor, role="admin", user_id=actor)
+
+
+async def get_tenant_context(
+    settings: Annotated[Settings, Depends(get_settings)],
+    keyring: Annotated[Ed25519KeyRing, Depends(get_jwt_keyring)],
+    authz_cache: Annotated[AuthzCache, Depends(get_authz_cache)],
+    auth_db: Annotated[AsyncSession, Depends(get_auth_db)],
+    authorization: Annotated[str | None, Header()] = None,
+    x_tenant_id: Annotated[str | None, Header(alias="X-Tenant-Id")] = None,
+    x_dev_user: Annotated[str | None, Header(alias="X-Dev-User")] = None,
+) -> TenantContext:
+    """Resolve authenticated TenantContext with bounded Redis authz cache (`<= 30s` TTL)."""
+    return await _resolve_tenant_context(
+        settings=settings,
+        keyring=keyring,
+        authz_cache=authz_cache,
+        auth_db=auth_db,
+        authorization=authorization,
+        x_tenant_id=x_tenant_id,
+        x_dev_user=x_dev_user,
+        authoritative=False,
+    )
+
+
+async def get_authoritative_tenant_context(
+    settings: Annotated[Settings, Depends(get_settings)],
+    keyring: Annotated[Ed25519KeyRing, Depends(get_jwt_keyring)],
+    authz_cache: Annotated[AuthzCache, Depends(get_authz_cache)],
+    auth_db: Annotated[AsyncSession, Depends(get_auth_db)],
+    authorization: Annotated[str | None, Header()] = None,
+    x_tenant_id: Annotated[str | None, Header(alias="X-Tenant-Id")] = None,
+    x_dev_user: Annotated[str | None, Header(alias="X-Dev-User")] = None,
+) -> TenantContext:
+    """Resolve TenantContext authoritatively against PostgreSQL (`0s` cache staleness)."""
+    return await _resolve_tenant_context(
+        settings=settings,
+        keyring=keyring,
+        authz_cache=authz_cache,
+        auth_db=auth_db,
+        authorization=authorization,
+        x_tenant_id=x_tenant_id,
+        x_dev_user=x_dev_user,
+        authoritative=True,
+    )

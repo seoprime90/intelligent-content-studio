@@ -32,6 +32,7 @@ from icpe.security import (
     BoundedArgon2idHasher,
     CredentialVault,
     Ed25519KeyRing,
+    get_jwt_keyring,
 )
 from icpe.services import (
     AnalysisService,
@@ -49,7 +50,7 @@ def get_vault(settings: Annotated[Settings, Depends(get_settings)]) -> Credentia
     allow_ephemeral = settings.icpe_env != "production"
     return CredentialVault(
         key=settings.icpe_credential_encryption_key,
-        fallback_seed=settings.icpe_jwt_secret if allow_ephemeral else "",
+        fallback_seed="icpe-dev-ephemeral-vault" if allow_ephemeral else "",
         allow_ephemeral=allow_ephemeral,
     )
 
@@ -195,17 +196,6 @@ def get_password_hasher(
         hasher = BoundedArgon2idHasher.from_settings(settings)
         request.app.state.password_hasher = hasher
     return hasher
-
-
-def get_jwt_keyring(
-    request: Request,
-    settings: Annotated[Settings, Depends(get_settings)],
-) -> Ed25519KeyRing:
-    keyring: Ed25519KeyRing | None = getattr(request.app.state, "jwt_keyring", None)
-    if keyring is None:
-        keyring = Ed25519KeyRing.from_settings(settings)
-        request.app.state.jwt_keyring = keyring
-    return keyring
 
 
 def get_auth_rate_limiter(

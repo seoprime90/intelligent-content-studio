@@ -9,6 +9,7 @@ import secrets
 import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from typing import Annotated
 
 import jwt
 from cryptography.hazmat.primitives.asymmetric.ed25519 import (
@@ -23,8 +24,9 @@ from cryptography.hazmat.primitives.serialization import (
     load_pem_private_key,
     load_pem_public_key,
 )
+from fastapi import Depends, Request
 
-from icpe.config import Settings, normalize_pem
+from icpe.config import Settings, get_settings, normalize_pem
 
 
 class TokenValidationError(ValueError):
@@ -316,3 +318,15 @@ class Ed25519KeyRing:
             iat=datetime.fromtimestamp(int(payload["iat"]), tz=UTC),
             exp=datetime.fromtimestamp(int(payload["exp"]), tz=UTC),
         )
+
+
+def get_jwt_keyring(
+    request: Request,
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> Ed25519KeyRing:
+    """Return the app-scoped Ed25519 keyring (supports FastAPI dependency overrides)."""
+    keyring: Ed25519KeyRing | None = getattr(request.app.state, "jwt_keyring", None)
+    if keyring is None:
+        keyring = Ed25519KeyRing.from_settings(settings)
+        request.app.state.jwt_keyring = keyring
+    return keyring

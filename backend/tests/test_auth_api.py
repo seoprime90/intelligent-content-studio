@@ -1229,7 +1229,6 @@ async def test_production_cors_hardens_allowed_headers(monkeypatch: pytest.Monke
     monkeypatch.setenv("ICPE_ENV", "production")
     monkeypatch.setenv("ICPE_AUTH_MODE", "bearer_jwt")
     monkeypatch.setenv("ICPE_CORS_ORIGINS", "https://app.example.com")
-    monkeypatch.setenv("ICPE_JWT_SECRET", "prod-verified-jwt-secret-minimum-32-chars")
     monkeypatch.setenv("ICPE_CREDENTIAL_ENCRYPTION_KEY", Fernet.generate_key().decode("utf-8"))
     monkeypatch.setenv(
         "ICPE_AUTH_DATABASE_URL",
@@ -1263,7 +1262,6 @@ async def test_production_cors_hardens_allowed_headers(monkeypatch: pytest.Monke
         monkeypatch.setenv("ICPE_AUTH_MODE", "dev_header")
         for var in (
             "ICPE_CORS_ORIGINS",
-            "ICPE_JWT_SECRET",
             "ICPE_CREDENTIAL_ENCRYPTION_KEY",
             "ICPE_AUTH_DATABASE_URL",
             "ICPE_JWT_ACTIVE_KID",
