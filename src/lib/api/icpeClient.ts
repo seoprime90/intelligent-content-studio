@@ -338,13 +338,36 @@ interface RawKeyword {
   site_id: string;
   tenant_id: string;
   keyword: string;
+  normalized_keyword?: string;
+  source_name?: string;
   status: KeywordStatus;
   cluster_id: string | null;
+  cluster_name?: string | null;
   intent: SearchIntent | null;
   opportunity_score: number;
-  gsc: { clicks: number; impressions: number; ctr: number; position: number } | null;
+  opportunity_breakdown?: Record<string, number>;
+  gsc: {
+    clicks: number;
+    impressions: number;
+    ctr: number;
+    position: number;
+    period_start?: string | null;
+    period_end?: string | null;
+  } | null;
   search_volume: { value: number; source: string } | null;
   mappings: RawPageKeywordLink[];
+}
+
+interface RawKeywordMetricPoint {
+  metric_date: string;
+  period_start: string;
+  period_end: string;
+  page_id: string | null;
+  clicks: number;
+  impressions: number;
+  ctr: number;
+  avg_position: number;
+  source: string;
 }
 
 interface RawIntent {
@@ -644,6 +667,110 @@ export interface AiAuditLogDto {
   occurred_at: string;
 }
 
+export interface KeywordWorkspaceItem extends KeywordRecord {
+  normalizedKeyword?: string | undefined;
+  sourceName?: string | undefined;
+  clusterName: string | null;
+  intent: SearchIntent | null;
+  opportunityBreakdown: Record<string, number>;
+  mappings: PageKeywordMapping[];
+  gscPeriodStart?: string | null;
+  gscPeriodEnd?: string | null;
+}
+
+export interface KeywordListQuery {
+  search?: string | undefined;
+  status?: KeywordStatus | undefined;
+  clusterId?: string | undefined;
+  intent?: SearchIntent | undefined;
+  association?: KeywordAssociation | undefined;
+  positionBand?: "1-3" | "4-10" | "11-20" | "20+" | undefined;
+  sortBy?: "keyword" | "clicks" | "impressions" | "ctr" | "position" | "score" | undefined;
+  sortDir?: "asc" | "desc" | undefined;
+  page?: number | undefined;
+  pageSize?: number | undefined;
+}
+
+export interface PaginatedKeywordsResponse {
+  items: KeywordWorkspaceItem[];
+  total: number;
+  page: number;
+  pageSize: number;
+}
+
+export interface KeywordMetricPoint {
+  metricDate: string;
+  periodStart: string;
+  periodEnd: string;
+  pageId: string | null;
+  clicks: number;
+  impressions: number;
+  ctr: number;
+  avgPosition: number;
+  source: string;
+}
+
+function mapPageKeywordLink(
+  m: RawPageKeywordLink,
+  siteId: string,
+  tenantId = "",
+): PageKeywordMapping {
+  return {
+    id: m.id,
+    siteId,
+    tenantId,
+    pageId: m.page_id,
+    pageTitle: m.page_title,
+    pageUrl: m.page_url,
+    keywordId: m.keyword_id,
+    keyword: m.keyword,
+    role: m.role,
+    source: m.source,
+    confidence: m.confidence,
+    reviewStatus: m.review_status,
+    reviewedBy: m.reviewed_by,
+    reviewedAt: m.reviewed_at,
+  };
+}
+
+function mapKeywordItem(k: RawKeyword): KeywordWorkspaceItem {
+  const primary = k.mappings.find((m) => m.role === "primary" && m.review_status !== "rejected");
+  const anyLink = primary ?? k.mappings[0] ?? null;
+  const association: KeywordAssociation = primary
+    ? "primary"
+    : anyLink
+      ? "secondary"
+      : "unassigned";
+  return {
+    id: k.id,
+    siteId: k.site_id,
+    tenantId: k.tenant_id,
+    keyword: k.keyword,
+    normalizedKeyword: k.normalized_keyword,
+    sourceName: k.source_name,
+    association,
+    contentId: anyLink?.page_id ?? null,
+    clusterId: k.cluster_id,
+    clusterName: k.cluster_name ?? null,
+    intent: k.intent,
+    gsc: k.gsc
+      ? {
+          clicks: k.gsc.clicks,
+          impressions: k.gsc.impressions,
+          ctr: k.gsc.ctr,
+          position: k.gsc.position,
+        }
+      : null,
+    gscPeriodStart: k.gsc?.period_start ?? null,
+    gscPeriodEnd: k.gsc?.period_end ?? null,
+    opportunityScore: Math.round(k.opportunity_score),
+    opportunityBreakdown: k.opportunity_breakdown ?? {},
+    status: k.status,
+    searchVolume: k.search_volume,
+    mappings: k.mappings.map((m) => mapPageKeywordLink(m, k.site_id, k.tenant_id)),
+  };
+}
+
 export const icpeClient = {
   async health() {
     return request<{
@@ -747,41 +874,57 @@ export const icpeClient = {
     }));
   },
 
+  async listKeywordsPage(
+    siteId: string,
+    query: KeywordListQuery = {},
+  ): Promise<PaginatedKeywordsResponse> {
+    const params = new URLSearchParams();
+    if (query.search?.trim()) params.set("search", query.search.trim());
+    if (query.status) params.set("status", query.status);
+    if (query.clusterId) params.set("cluster_id", query.clusterId);
+    if (query.intent) params.set("intent", query.intent);
+    if (query.association) params.set("association", query.association);
+    if (query.positionBand) params.set("position_band", query.positionBand);
+    if (query.sortBy) params.set("sort_by", query.sortBy);
+    if (query.sortDir) params.set("sort_dir", query.sortDir);
+    params.set("page", String(query.page ?? 1));
+    params.set("page_size", String(query.pageSize ?? 25));
+
+    const res = await request<{
+      items: RawKeyword[];
+      total: number;
+      page: number;
+      page_size: number;
+    }>(`/sites/${siteId}/keywords?${params.toString()}`);
+
+    return {
+      items: res.items.map(mapKeywordItem),
+      total: res.total,
+      page: res.page,
+      pageSize: res.page_size,
+    };
+  },
+
   async listKeywords(siteId: string): Promise<KeywordRecord[]> {
-    const res = await request<{ items: RawKeyword[] }>(
-      `/sites/${siteId}/keywords?page=1&page_size=200`,
+    const res = await this.listKeywordsPage(siteId, { page: 1, pageSize: 200 });
+    return res.items;
+  },
+
+  async getKeywordMetrics(siteId: string, keywordId: string): Promise<KeywordMetricPoint[]> {
+    const rows = await request<RawKeywordMetricPoint[]>(
+      `/sites/${siteId}/keywords/${keywordId}/metrics`,
     );
-    return res.items.map((k) => {
-      const primary = k.mappings.find(
-        (m) => m.role === "primary" && m.review_status !== "rejected",
-      );
-      const anyLink = primary ?? k.mappings[0] ?? null;
-      const association: KeywordAssociation = primary
-        ? "primary"
-        : anyLink
-          ? "secondary"
-          : "unassigned";
-      return {
-        id: k.id,
-        siteId: k.site_id,
-        tenantId: k.tenant_id,
-        keyword: k.keyword,
-        association,
-        contentId: anyLink?.page_id ?? null,
-        clusterId: k.cluster_id,
-        gsc: k.gsc
-          ? {
-              clicks: k.gsc.clicks,
-              impressions: k.gsc.impressions,
-              ctr: k.gsc.ctr,
-              position: k.gsc.position,
-            }
-          : null,
-        opportunityScore: Math.round(k.opportunity_score),
-        status: k.status,
-        searchVolume: k.search_volume,
-      };
-    });
+    return rows.map((r) => ({
+      metricDate: r.metric_date,
+      periodStart: r.period_start,
+      periodEnd: r.period_end,
+      pageId: r.page_id,
+      clicks: r.clicks,
+      impressions: r.impressions,
+      ctr: r.ctr,
+      avgPosition: r.avg_position,
+      source: r.source,
+    }));
   },
 
   async updateKeywordStatus(siteId: string, keywordId: string, status: KeywordStatus) {
@@ -793,22 +936,7 @@ export const icpeClient = {
 
   async listMappings(siteId: string): Promise<PageKeywordMapping[]> {
     const rows = await request<RawPageKeywordLink[]>(`/sites/${siteId}/mappings`);
-    return rows.map((m) => ({
-      id: m.id,
-      siteId,
-      tenantId: "",
-      pageId: m.page_id,
-      pageTitle: m.page_title,
-      pageUrl: m.page_url,
-      keywordId: m.keyword_id,
-      keyword: m.keyword,
-      role: m.role,
-      source: m.source,
-      confidence: m.confidence,
-      reviewStatus: m.review_status,
-      reviewedBy: m.reviewed_by,
-      reviewedAt: m.reviewed_at,
-    }));
+    return rows.map((m) => mapPageKeywordLink(m, siteId));
   },
 
   async assignMapping(

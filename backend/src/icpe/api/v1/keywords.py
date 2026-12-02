@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, Query, status
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -41,6 +41,52 @@ from icpe.security import (
 router = APIRouter(prefix="/sites/{site_id}/keywords", tags=["keywords"])
 
 
+_POSITION_BANDS: dict[str, tuple[float, float]] = {
+    "1-3": (1.0, 3.0),
+    "4-10": (3.0001, 10.0),
+    "11-20": (10.0001, 20.0),
+    "20+": (20.0001, float("inf")),
+}
+
+
+def _derive_association(
+    links: list[PageKeywordLinkRead],
+) -> Literal["primary", "secondary", "unassigned"]:
+    if any(lnk.role == "primary" and lnk.review_status != "rejected" for lnk in links):
+        return "primary"
+    if links:
+        return "secondary"
+    return "unassigned"
+
+
+def _sort_key_for_keyword(
+    item: KeywordRead,
+    sort_by: Literal["keyword", "clicks", "impressions", "ctr", "position", "score"],
+    sort_dir: Literal["asc", "desc"],
+) -> tuple[bool, float | str]:
+    raw: float | str | None
+    if sort_by == "keyword":
+        raw = item.keyword.lower()
+    elif sort_by == "score":
+        raw = item.opportunity_score
+    elif item.gsc is None:
+        raw = None
+    elif sort_by == "clicks":
+        raw = float(item.gsc.clicks)
+    elif sort_by == "impressions":
+        raw = float(item.gsc.impressions)
+    elif sort_by == "ctr":
+        raw = item.gsc.ctr
+    else:
+        raw = item.gsc.position
+
+    if raw is None:
+        return (True, 0.0)
+    if isinstance(raw, str):
+        return (False, raw)
+    return (False, -raw if sort_dir == "desc" else raw)
+
+
 @router.get("", response_model=PaginatedResponse[KeywordRead])
 async def list_keywords(
     site_id: str,
@@ -53,6 +99,11 @@ async def list_keywords(
     search: str = "",
     status_filter: str | None = Query(default=None, alias="status"),
     cluster_id: str | None = None,
+    intent: str | None = None,
+    association: Literal["primary", "secondary", "unassigned"] | None = None,
+    position_band: Literal["1-3", "4-10", "11-20", "20+"] | None = None,
+    sort_by: Literal["keyword", "clicks", "impressions", "ctr", "position", "score"] = "score",
+    sort_dir: Literal["asc", "desc"] = "desc",
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=25, ge=1, le=200),
 ) -> PaginatedResponse[KeywordRead]:
@@ -111,20 +162,27 @@ async def list_keywords(
         agg["p_end"] = max(agg["p_end"], m.period_end)
 
     term = search.strip().lower()
-    filtered = [
-        k
-        for k in keywords
-        if (not term or term in k.display_keyword.lower() or term in k.normalized_keyword)
-        and (not status_filter or k.status == status_filter)
-        and (not cluster_id or k.cluster_id == cluster_id)
-    ]
+    band_range = _POSITION_BANDS.get(position_band) if position_band else None
 
-    total = len(filtered)
-    start = (page - 1) * page_size
-    sliced = filtered[start : start + page_size]
+    candidates: list[KeywordRead] = []
+    for k in keywords:
+        if term and term not in k.display_keyword.lower() and term not in k.normalized_keyword:
+            continue
+        if status_filter and k.status != status_filter:
+            continue
+        if cluster_id and k.cluster_id != cluster_id:
+            continue
+        kw_intent = intent_by_kw.get(k.id)
+        if intent and kw_intent != intent:
+            continue
 
-    items: list[KeywordRead] = []
-    for k in sliced:
+        kw_links = [
+            link.model_copy(update={"keyword": k.display_keyword})
+            for link in links_by_kw.get(k.id, [])
+        ]
+        if association and _derive_association(kw_links) != association:
+            continue
+
         agg_opt = metrics_by_kw.get(k.id)
         gsc_summary = None
         if agg_opt and agg_opt["impressions"] > 0:
@@ -138,10 +196,14 @@ async def list_keywords(
                 period_start=agg_opt["p_start"],
                 period_end=agg_opt["p_end"],
             )
-        kw_links = [
-            link.model_copy(update={"keyword": k.display_keyword})
-            for link in links_by_kw.get(k.id, [])
-        ]
+
+        if band_range is not None:
+            if gsc_summary is None:
+                continue
+            low, high = band_range
+            if not (low <= gsc_summary.position <= high):
+                continue
+
         sv = (
             SearchVolumeRead(
                 value=k.search_volume_value, source=k.search_volume_source or "external"
@@ -152,7 +214,7 @@ async def list_keywords(
         opp_breakdown: dict[str, float] = {
             str(bk): float(bv) for bk, bv in (k.opportunity_breakdown_json or {}).items()
         }
-        items.append(
+        candidates.append(
             KeywordRead(
                 id=k.id,
                 site_id=k.site_id,
@@ -163,7 +225,7 @@ async def list_keywords(
                 status=k.status,
                 cluster_id=k.cluster_id,
                 cluster_name=clusters_by_id.get(k.cluster_id) if k.cluster_id else None,
-                intent=intent_by_kw.get(k.id),
+                intent=kw_intent,
                 opportunity_score=k.opportunity_score,
                 opportunity_breakdown=opp_breakdown,
                 gsc=gsc_summary,
@@ -171,6 +233,15 @@ async def list_keywords(
                 mappings=kw_links,
             )
         )
+
+    if sort_by == "keyword":
+        candidates.sort(key=lambda item: item.keyword.lower(), reverse=(sort_dir == "desc"))
+    else:
+        candidates.sort(key=lambda item: _sort_key_for_keyword(item, sort_by, sort_dir))
+
+    total = len(candidates)
+    start = (page - 1) * page_size
+    items = candidates[start : start + page_size]
 
     return PaginatedResponse(items=items, total=total, page=page, page_size=page_size)
 

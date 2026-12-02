@@ -1,0 +1,335 @@
+import { act, type ReactNode } from "react";
+import { createRoot } from "react-dom/client";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { AuthContext } from "@/features/auth/AuthContext";
+import type { AuthContextValue } from "@/features/auth/authTypes";
+import * as demoPolicyModule from "@/features/auth/demoPolicy";
+import { SiteProvider } from "@/features/keywords/SiteContext";
+import { KiDataProvider } from "@/features/keywords/ki/KiDataContext";
+import { KeywordDatabasePage } from "@/features/keywords/ki/KeywordDatabasePage";
+import * as hydratedModule from "@/hooks/use-hydrated";
+import { icpeClient } from "@/lib/api/icpeClient";
+
+vi.mock("@tanstack/react-router", () => ({
+  Link: ({ children, to, ...props }: { children: ReactNode; to?: string }) => (
+    <a href={to ?? "#"} {...props}>
+      {children}
+    </a>
+  ),
+}));
+
+function makeAuthValue(overrides: Partial<AuthContextValue> = {}): AuthContextValue {
+  return {
+    status: "authenticated",
+    user: {
+      id: "user-1",
+      email: "editor@example.com",
+      display_name: "Editor",
+      status: "active",
+      must_change_password: false,
+      is_platform_admin: false,
+      last_login_at: null,
+    },
+    activeTenant: {
+      id: "ten-1",
+      name: "Demo Tenant",
+      role: "editor",
+      status: "active",
+      is_default: true,
+    },
+    memberships: [],
+    mustChangePassword: false,
+    webLocksSupported: true,
+    login: vi.fn(),
+    logout: vi.fn(),
+    logoutAll: vi.fn(),
+    switchTenant: vi.fn(),
+    changePassword: vi.fn(),
+    retryBootstrap: vi.fn(),
+    ...overrides,
+  };
+}
+
+async function flushUi(cycles = 8) {
+  for (let i = 0; i < cycles; i++) {
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 5));
+    });
+  }
+}
+
+describe("KI-01 Live Keyword Workspace", () => {
+  const cleanups: Array<() => void> = [];
+
+  afterEach(() => {
+    while (cleanups.length > 0) {
+      cleanups.pop()?.();
+    }
+    vi.restoreAllMocks();
+  });
+
+  function renderWorkspace(element: ReactNode) {
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    act(() => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <AuthContext.Provider value={makeAuthValue()}>
+            <SiteProvider>
+              <KiDataProvider>{element}</KiDataProvider>
+            </SiteProvider>
+          </AuthContext.Provider>
+        </QueryClientProvider>,
+      );
+    });
+    const unmount = () => {
+      act(() => {
+        root.unmount();
+      });
+      container.remove();
+      queryClient.clear();
+    };
+    cleanups.push(unmount);
+    return { container, unmount };
+  }
+
+  it("renders live paginated keywords, searches via backend, and opens live detail sheet without DemoBadge", async () => {
+    vi.spyOn(hydratedModule, "useHydrated").mockReturnValue(true);
+    vi.spyOn(demoPolicyModule, "isDemoModeAllowed").mockReturnValue(false);
+
+    vi.spyOn(icpeClient, "health").mockResolvedValue({
+      status: "ok",
+      database: "ok",
+      redis: "ok",
+      nine_router_configured: false,
+    });
+    vi.spyOn(icpeClient, "listSites").mockResolvedValue([
+      {
+        siteId: "site-live-1",
+        tenantId: "ten-1",
+        name: "Live Store",
+        domain: "store.example",
+        status: "active",
+        lastSyncAt: "2026-12-01T10:00:00Z",
+        connections: {
+          wordpress: "demo_connected",
+          gsc: "demo_connected",
+          rankmath: "demo_connected",
+        },
+      },
+    ]);
+    vi.spyOn(icpeClient, "listInventory").mockResolvedValue([]);
+    vi.spyOn(icpeClient, "listKeywords").mockResolvedValue([]);
+    vi.spyOn(icpeClient, "listIntents").mockResolvedValue([]);
+    vi.spyOn(icpeClient, "getClusterWorkspace").mockResolvedValue({
+      version: 1,
+      clusters: [
+        {
+          id: "cl-1",
+          siteId: "site-live-1",
+          tenantId: "ten-1",
+          name: "تجهیزات سفر",
+          primaryTopic: "کوله و چادر",
+          keywordIds: ["kw-1"],
+          confidence: 0.9,
+          status: "approved",
+        },
+      ],
+      history: [],
+    });
+
+    const listKeywordsPageSpy = vi
+      .spyOn(icpeClient, "listKeywordsPage")
+      .mockImplementation(async (_siteId, query) => {
+        if (query?.search === "کفش") {
+          return {
+            items: [
+              {
+                id: "kw-2",
+                siteId: "site-live-1",
+                tenantId: "ten-1",
+                keyword: "کفش کوهنوردی",
+                association: "unassigned",
+                contentId: null,
+                clusterId: null,
+                clusterName: null,
+                intent: "informational",
+                gsc: { clicks: 12, impressions: 300, ctr: 4.0, position: 8.5 },
+                gscPeriodStart: "2026-11-01",
+                gscPeriodEnd: "2026-11-28",
+                opportunityScore: 68,
+                opportunityBreakdown: { impressions: 30 },
+                status: "new",
+                searchVolume: null,
+                mappings: [],
+              },
+            ],
+            total: 1,
+            page: 1,
+            pageSize: query.pageSize ?? 10,
+          };
+        }
+
+        if (query?.page === 2) {
+          return {
+            items: [
+              {
+                id: "kw-2",
+                siteId: "site-live-1",
+                tenantId: "ten-1",
+                keyword: "کفش کوهنوردی",
+                association: "unassigned",
+                contentId: null,
+                clusterId: null,
+                clusterName: null,
+                intent: "informational",
+                gsc: { clicks: 12, impressions: 300, ctr: 4.0, position: 8.5 },
+                opportunityScore: 68,
+                opportunityBreakdown: {},
+                status: "new",
+                searchVolume: null,
+                mappings: [],
+              },
+            ],
+            total: 11,
+            page: 2,
+            pageSize: query.pageSize ?? 10,
+          };
+        }
+
+        return {
+          items: [
+            {
+              id: "kw-1",
+              siteId: "site-live-1",
+              tenantId: "ten-1",
+              keyword: "کوله پشتی کوهنوردی",
+              association: "primary",
+              contentId: "pg-1",
+              clusterId: "cl-1",
+              clusterName: "تجهیزات سفر",
+              intent: "commercial",
+              gsc: { clicks: 85, impressions: 1400, ctr: 6.07, position: 4.2 },
+              gscPeriodStart: "2026-11-01",
+              gscPeriodEnd: "2026-11-28",
+              opportunityScore: 84,
+              opportunityBreakdown: { impressions: 44, position: 40 },
+              status: "tracked",
+              searchVolume: null,
+              mappings: [
+                {
+                  id: "map-1",
+                  siteId: "site-live-1",
+                  tenantId: "ten-1",
+                  pageId: "pg-1",
+                  pageTitle: "راهنمای کوله پشتی",
+                  pageUrl: "https://store.example/backpack",
+                  keywordId: "kw-1",
+                  keyword: "کوله پشتی کوهنوردی",
+                  role: "primary",
+                  source: "manual",
+                  confidence: 1,
+                  reviewStatus: "approved",
+                  reviewedBy: null,
+                  reviewedAt: null,
+                },
+              ],
+            },
+          ],
+          total: 11,
+          page: 1,
+          pageSize: 10,
+        };
+      });
+
+    const getMetricsSpy = vi.spyOn(icpeClient, "getKeywordMetrics").mockResolvedValue([
+      {
+        metricDate: "2026-11-15",
+        periodStart: "2026-11-01",
+        periodEnd: "2026-11-28",
+        pageId: "pg-1",
+        clicks: 85,
+        impressions: 1400,
+        ctr: 6.07,
+        avgPosition: 4.2,
+        source: "gsc",
+      },
+    ]);
+
+    const { container } = renderWorkspace(<KeywordDatabasePage />);
+    await flushUi(10);
+
+    expect(container.textContent).toContain("کوله پشتی کوهنوردی");
+    expect(container.textContent).toContain("تجهیزات سفر");
+    expect(container.textContent).not.toContain("داده نمایشی");
+    expect(container.textContent).not.toContain("نمایشی");
+    expect(listKeywordsPageSpy).toHaveBeenCalledWith(
+      "site-live-1",
+      expect.objectContaining({ page: 1, pageSize: 10, sortBy: "score", sortDir: "desc" }),
+    );
+
+    // Click row to open live keyword detail sheet
+    const row = container.querySelector("tbody tr");
+    expect(row).not.toBeNull();
+    await act(async () => {
+      row!.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    await flushUi(6);
+
+    expect(getMetricsSpy).toHaveBeenCalledWith("site-live-1", "kw-1");
+    expect(document.body.textContent).toContain("راهنمای کوله پشتی");
+    expect(document.body.textContent).toContain("جزئیات و معیارهای کلمه کلیدی");
+    expect(document.body.textContent).not.toContain("یک معیار نمایشی است");
+
+    // Close sheet (press Escape)
+    await act(async () => {
+      document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    });
+    await flushUi(4);
+
+    // Click next page
+    const nextBtn = container.querySelector<HTMLButtonElement>('button[aria-label="صفحه بعد"]');
+    expect(nextBtn).not.toBeNull();
+    expect(nextBtn!.disabled).toBe(false);
+    await act(async () => {
+      nextBtn!.click();
+    });
+    await flushUi(6);
+    expect(listKeywordsPageSpy).toHaveBeenCalledWith(
+      "site-live-1",
+      expect.objectContaining({ page: 2, pageSize: 10 }),
+    );
+    expect(container.textContent).toContain("کفش کوهنوردی");
+
+    // Search resets to page 1 and queries backend
+    const searchInput = container.querySelector<HTMLInputElement>('input[aria-label="جستجو"]');
+    expect(searchInput).not.toBeNull();
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
+      setter?.call(searchInput, "کفش");
+      searchInput!.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await flushUi(6);
+    expect(listKeywordsPageSpy).toHaveBeenCalledWith(
+      "site-live-1",
+      expect.objectContaining({ search: "کفش", page: 1 }),
+    );
+  });
+
+  it("falls back to clearly labelled demo mode when backend is unreachable and demo mode is allowed", async () => {
+    vi.spyOn(hydratedModule, "useHydrated").mockReturnValue(true);
+    vi.spyOn(demoPolicyModule, "isDemoModeAllowed").mockReturnValue(true);
+    vi.spyOn(icpeClient, "health").mockRejectedValue(new Error("offline"));
+
+    const { container } = renderWorkspace(<KeywordDatabasePage />);
+    await flushUi(10);
+
+    expect(container.textContent).toContain("داده نمایشی");
+    expect(container.textContent).toContain("بهترین کفش کوهنوردی");
+  });
+});
