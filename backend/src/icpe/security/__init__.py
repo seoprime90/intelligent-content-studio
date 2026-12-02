@@ -1,6 +1,16 @@
 """Security package."""
 
-from icpe.security.auth import TenantContext, get_tenant_context
+from icpe.security.auth import (
+    TenantContext,
+    get_authoritative_tenant_context,
+    get_tenant_context,
+)
+from icpe.security.authz_cache import (
+    MAX_AUTHZ_CACHE_TTL_SECONDS,
+    AuthzCache,
+    CachedAuthzState,
+    get_authz_cache,
+)
 from icpe.security.csrf import (
     AUTH_COOKIE_PATH,
     CSRF_COOKIE_NAME,
@@ -36,6 +46,7 @@ from icpe.security.tokens import (
     extract_ip_prefix,
     generate_ed25519_pem_pair,
     generate_opaque_token,
+    get_jwt_keyring,
     hash_email,
     hash_user_agent,
     sha256_hex,
@@ -44,13 +55,16 @@ from icpe.security.tokens import (
 __all__ = [
     "AUTH_COOKIE_PATH",
     "AuthRateLimiter",
+    "AuthzCache",
     "BoundedArgon2idHasher",
     "CSRF_COOKIE_NAME",
     "CSRF_COOKIE_PATH",
     "CSRF_HEADER_NAME",
+    "CachedAuthzState",
     "CredentialVault",
     "CsrfValidationError",
     "Ed25519KeyRing",
+    "MAX_AUTHZ_CACHE_TTL_SECONDS",
     "PASSWORD_CREATE_MIN_LENGTH",
     "PASSWORD_MAX_LENGTH",
     "PASSWORD_VERIFY_MIN_LENGTH",
@@ -66,6 +80,9 @@ __all__ = [
     "extract_ip_prefix",
     "generate_ed25519_pem_pair",
     "generate_opaque_token",
+    "get_authoritative_tenant_context",
+    "get_authz_cache",
+    "get_jwt_keyring",
     "get_tenant_context",
     "hash_email",
     "hash_user_agent",

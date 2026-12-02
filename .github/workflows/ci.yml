@@ -77,7 +77,6 @@ jobs:
       # Isolated CI-only settings (no repository secrets or production credentials required)
       ICPE_ENV: test
       ICPE_AUTH_MODE: dev_header
-      ICPE_JWT_SECRET: ci-test-only-ephemeral-jwt-secret-32chars
       ICPE_CREDENTIAL_ENCRYPTION_KEY: ""
       ICPE_TEST_DATABASE_URL: postgresql+asyncpg://icpe:icpe_ci_test_password@localhost:5432/icpe_test
       REDIS_URL: redis://localhost:6379/0

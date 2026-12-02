@@ -33,7 +33,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from icpe.api.deps import get_vault
 from icpe.config import (
-    DEFAULT_DEV_JWT_SECRET,
     Settings,
     derive_sync_database_url,
     get_settings,
@@ -134,49 +133,39 @@ def test_test_environment_ignores_dotenv_files(
 
 def test_production_config_rejects_dev_header_mode() -> None:
     fernet_key = Fernet.generate_key().decode("utf-8")
+    kid, priv_pem, vkeys_json = _generate_ed25519_env()
     with pytest.raises(ValidationError, match="bearer_jwt"):
         Settings(
             _env_file=None,
             icpe_env="production",
             icpe_auth_mode="dev_header",
-            icpe_jwt_secret="prod-secret-value-at-least-32-bytes-long",
             icpe_credential_encryption_key=fernet_key,
+            icpe_auth_database_url="postgresql+asyncpg://icpe_auth_login:strong-prod-pass-123@db:5432/icpe_prod",
+            icpe_jwt_active_kid=kid,
+            icpe_jwt_private_key_pem=priv_pem,
+            icpe_jwt_verification_keys=vkeys_json,
         )
 
 
-@pytest.mark.parametrize(
-    "weak_secret",
-    [
-        "",
-        "too-short-secret",
-        DEFAULT_DEV_JWT_SECRET,
-        "change-me-in-production-min-32-chars",
-        "dev-prefix-secret-that-looks-like-dev-only-key",
-    ],
-)
-def test_production_config_rejects_weak_or_default_jwt_secrets(weak_secret: str) -> None:
-    fernet_key = Fernet.generate_key().decode("utf-8")
-    with pytest.raises(ValidationError, match="ICPE_JWT_SECRET") as exc_info:
-        Settings(
-            _env_file=None,
-            icpe_env="production",
-            icpe_auth_mode="bearer_jwt",
-            icpe_jwt_secret=weak_secret,
-            icpe_credential_encryption_key=fernet_key,
-        )
-    if weak_secret:
-        assert weak_secret not in str(exc_info.value)
+@pytest.mark.parametrize("bad_ttl", [-1, 31, 120])
+def test_authz_cache_ttl_bounds_enforced_globally(bad_ttl: int) -> None:
+    with pytest.raises(ValidationError, match="ICPE_AUTHZ_CACHE_TTL_SECONDS"):
+        Settings(_env_file=None, icpe_env="development", icpe_authz_cache_ttl_seconds=bad_ttl)
 
 
 @pytest.mark.parametrize("bad_key", ["", "not-a-valid-fernet-key", "c2hvcnQ="])
 def test_production_config_rejects_missing_or_invalid_encryption_key(bad_key: str) -> None:
+    kid, priv_pem, vkeys_json = _generate_ed25519_env()
     with pytest.raises(ValidationError, match="ICPE_CREDENTIAL_ENCRYPTION_KEY") as exc_info:
         Settings(
             _env_file=None,
             icpe_env="production",
             icpe_auth_mode="bearer_jwt",
-            icpe_jwt_secret="prod-strong-jwt-signing-secret-over-32-chars",
             icpe_credential_encryption_key=bad_key,
+            icpe_auth_database_url="postgresql+asyncpg://icpe_auth_login:strong-prod-pass-123@db:5432/icpe_prod",
+            icpe_jwt_active_kid=kid,
+            icpe_jwt_private_key_pem=priv_pem,
+            icpe_jwt_verification_keys=vkeys_json,
         )
     if bad_key:
         assert bad_key not in str(exc_info.value)
@@ -206,7 +195,6 @@ def test_production_valid_config_and_vault_succeed(monkeypatch: pytest.MonkeyPat
         _env_file=None,
         icpe_env="production",
         icpe_auth_mode="bearer_jwt",
-        icpe_jwt_secret="prod-verified-jwt-secret-minimum-32-chars",
         icpe_credential_encryption_key=fernet_key,
         icpe_auth_database_url=auth_db_url,
         icpe_jwt_active_kid=kid,
@@ -221,7 +209,6 @@ def test_production_valid_config_and_vault_succeed(monkeypatch: pytest.MonkeyPat
 
     monkeypatch.setenv("ICPE_ENV", "production")
     monkeypatch.setenv("ICPE_AUTH_MODE", "bearer_jwt")
-    monkeypatch.setenv("ICPE_JWT_SECRET", "prod-verified-jwt-secret-minimum-32-chars")
     monkeypatch.setenv("ICPE_CREDENTIAL_ENCRYPTION_KEY", fernet_key)
     monkeypatch.setenv("ICPE_AUTH_DATABASE_URL", auth_db_url)
     monkeypatch.setenv("ICPE_JWT_ACTIVE_KID", kid)
@@ -257,7 +244,23 @@ def test_dev_defaults_still_work_without_production_secrets() -> None:
     dev_settings = Settings(_env_file=None, icpe_env="development")
     assert dev_settings.icpe_auth_mode == "dev_header"
     assert dev_settings.icpe_jwt_leeway_seconds == 10
-    assert get_vault(dev_settings).is_ephemeral is True
+    assert dev_settings.icpe_authz_cache_ttl_seconds == 30
+    assert not hasattr(dev_settings, "icpe_jwt_secret")
+    assert not hasattr(dev_settings, "icpe_jwt_algorithm")
+    vault = get_vault(dev_settings)
+    assert vault.is_ephemeral is True
+
+    # Vault development fallback derivation must be independent of JWT signing keys.
+    _kid, priv_pem, vkeys_json = _generate_ed25519_env("dev-k1")
+    dev_with_jwt = Settings(
+        _env_file=None,
+        icpe_env="development",
+        icpe_jwt_active_kid="dev-k1",
+        icpe_jwt_private_key_pem=priv_pem,
+        icpe_jwt_verification_keys=vkeys_json,
+    )
+    ciphertext = vault.encrypt_dict({"secret": "val"})
+    assert get_vault(dev_with_jwt).decrypt_dict(ciphertext) == {"secret": "val"}
 
 
 @pytest.mark.parametrize("bad_leeway", [-1, 16, 60])
@@ -274,7 +277,6 @@ def test_production_config_rejects_missing_or_insecure_auth_db_url() -> None:
             _env_file=None,
             icpe_env="production",
             icpe_auth_mode="bearer_jwt",
-            icpe_jwt_secret="prod-verified-jwt-secret-minimum-32-chars",
             icpe_credential_encryption_key=fernet_key,
             icpe_auth_database_url="",
             icpe_jwt_active_kid=kid,
@@ -288,7 +290,6 @@ def test_production_config_rejects_missing_or_insecure_auth_db_url() -> None:
             _env_file=None,
             icpe_env="production",
             icpe_auth_mode="bearer_jwt",
-            icpe_jwt_secret="prod-verified-jwt-secret-minimum-32-chars",
             icpe_credential_encryption_key=fernet_key,
             icpe_auth_database_url=secret_db_url,
             icpe_jwt_active_kid=kid,
@@ -309,7 +310,6 @@ def test_production_config_rejects_missing_or_mismatched_ed25519_keys() -> None:
             _env_file=None,
             icpe_env="production",
             icpe_auth_mode="bearer_jwt",
-            icpe_jwt_secret="prod-verified-jwt-secret-minimum-32-chars",
             icpe_credential_encryption_key=fernet_key,
             icpe_auth_database_url=auth_db_url,
             icpe_jwt_active_kid=kid,
@@ -322,7 +322,6 @@ def test_production_config_rejects_missing_or_mismatched_ed25519_keys() -> None:
             _env_file=None,
             icpe_env="production",
             icpe_auth_mode="bearer_jwt",
-            icpe_jwt_secret="prod-verified-jwt-secret-minimum-32-chars",
             icpe_credential_encryption_key=fernet_key,
             icpe_auth_database_url=auth_db_url,
             icpe_jwt_active_kid="",

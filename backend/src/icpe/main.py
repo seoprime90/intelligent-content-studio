@@ -22,6 +22,10 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     if limiter is not None:
         await limiter.aclose()
         app.state.auth_rate_limiter = None
+    authz_cache = getattr(app.state, "authz_cache", None)
+    if authz_cache is not None:
+        await authz_cache.aclose()
+        app.state.authz_cache = None
     hasher = getattr(app.state, "password_hasher", None)
     if hasher is not None:
         await hasher.aclose()

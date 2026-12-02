@@ -21,13 +21,10 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import ArgumentError
 
-DEFAULT_DEV_JWT_SECRET = "dev-only-insecure-secret-change-me-32chars"
 _KNOWN_PLACEHOLDER_SECRETS = frozenset(
     {
         "",
-        DEFAULT_DEV_JWT_SECRET,
         "change-me-in-production-min-32-chars",
-        "dev-jwt-secret",
         "secret",
         "changeme",
         "icpe_dev_password",
@@ -102,9 +99,8 @@ class Settings(BaseSettings):
     # Security & multi-tenant auth
     icpe_auth_mode: Literal["dev_header", "bearer_jwt"] = "dev_header"
     icpe_default_tenant_id: str = "tenant-demo-001"
-    icpe_jwt_secret: str = Field(default=DEFAULT_DEV_JWT_SECRET, repr=False)
-    icpe_jwt_algorithm: str = "HS256"
     icpe_credential_encryption_key: str = Field(default="", repr=False)
+    icpe_authz_cache_ttl_seconds: int = 30
 
     # Internal Auth (AUTH-02: Ed25519 + Argon2id + Cookie/CSRF + Auth DB)
     icpe_auth_database_url: str = Field(default="", repr=False)
@@ -164,6 +160,10 @@ class Settings(BaseSettings):
             raise ValueError(
                 "ICPE_JWT_LEEWAY_SECONDS must be between 0 and 15 seconds (ADR-005 cap)."
             )
+        if not (0 <= self.icpe_authz_cache_ttl_seconds <= 30):
+            raise ValueError(
+                "ICPE_AUTHZ_CACHE_TTL_SECONDS must be between 0 and 30 seconds (ADR-005 cap)."
+            )
         if self.icpe_auth_db_pool_size < 1 or self.icpe_auth_db_max_overflow < 0:
             raise ValueError("Invalid auth database pool configuration.")
         if self.icpe_auth_db_pool_timeout <= 0 or self.icpe_auth_db_connect_timeout <= 0:
@@ -190,18 +190,6 @@ class Settings(BaseSettings):
 
         if self.icpe_auth_mode != "bearer_jwt":
             errors.append("ICPE_AUTH_MODE must be 'bearer_jwt' when ICPE_ENV=production.")
-
-        jwt_secret = self.icpe_jwt_secret.strip()
-        if (
-            jwt_secret in _KNOWN_PLACEHOLDER_SECRETS
-            or len(jwt_secret) < 32
-            or jwt_secret.lower().startswith("dev-")
-            or "change-me" in jwt_secret.lower()
-        ):
-            errors.append(
-                "ICPE_JWT_SECRET must be a non-default secret of at least 32 characters "
-                "when ICPE_ENV=production."
-            )
 
         enc_key = self.icpe_credential_encryption_key.strip()
         if not enc_key:
