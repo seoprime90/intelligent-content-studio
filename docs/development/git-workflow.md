@@ -15,9 +15,10 @@ While `main` lacks server-enforced GitHub branch protection, every human contrib
 2. **Dedicated branches and Pull Requests are mandatory.** All code, configuration, CI, and documentation changes MUST be developed on a dedicated feature branch (e.g., `feature/<topic>`, `fix/<topic>`, `docs/<topic>`, `chore/<topic>`) branched from `origin/main` and submitted via a Pull Request targeting `main`.
 3. **CI checks must pass before merge.** Both CI jobs defined in [`.github/workflows/ci.yml`](../../.github/workflows/ci.yml) — `Frontend Lint, Typecheck, Test & Build` and `Backend Lint, Mypy, Migrations & Pytest` — MUST succeed on the exact PR head commit prior to merge.
 4. **Independent technical review is required.** Every Pull Request requires an explicit independent technical review covering security, architecture, and verification evidence before merge.
-5. **Product Owner approval is mandatory before every merge.** No agent or automated workflow may merge a Pull Request without explicit Product Owner approval.
-6. **Force pushes and history rewriting are strictly prohibited.** Never run `git push --force`, `git push --force-with-lease` against `main` or shared branches, never delete `main`, and never `rebase`, `amend`, or `squash` commits that have already been pushed (also required to preserve Lovable sync history per [`AGENTS.md`](../../AGENTS.md)).
+5. **Standing Product Owner delegation.** The Product Owner has delegated routine GitHub operations, PR review and merge, and repository maintenance to the Engineering Manager and authorized engineering agents. Per-PR Product Owner approval is not required. This delegation does not authorize production deployment or high-risk/destructive operations.
+6. **Force pushes and history rewriting are strictly prohibited.** Never force-push, delete `main`, or rewrite published commits by rebasing, amending, or squashing commits that have already been pushed (also required to preserve Lovable sync history per [`AGENTS.md`](../../AGENTS.md)).
 7. **No production deployment without separate explicit authorization.** Merging a Pull Request to `main` does **not** authorize deployment; any production deployment requires separate explicit authorization from the Product Owner.
+8. **High-risk actions require separate authorization.** Destructive or irreversible operations, security/permission changes, sensitive secret access, major architecture changes, network exposure changes, cost-limit changes, and actions risking data loss or service disruption require explicit Product Owner authorization.
 
 ---
 
@@ -31,9 +32,10 @@ git push -u origin <type>/<short-topic>
 gh pr create --base main --head <type>/<short-topic>
 ```
 
-Before requesting Product Owner merge approval on a Pull Request:
+Before merging a Pull Request, the Engineering Manager / authorized agent must:
 
-- Confirm working tree has no unintended modifications or credentials (`.env` remains untracked and ignored).
-- Run relevant local checks (or documentation consistency checks for docs-only PRs) and verify GitHub Actions CI passes on the pushed commit.
-- Obtain and record an independent technical review outcome.
-- Leave the Pull Request **OPEN** until the Product Owner explicitly approves merging.
+- Confirm the working tree has no unintended modifications or credentials (`.env` remains untracked and ignored).
+- Run relevant local checks (or documentation consistency checks for docs-only PRs) and verify GitHub Actions CI passes on the exact pushed commit.
+- Record an independent technical review outcome.
+- Merge using a non-destructive merge strategy and verify the resulting GitHub state.
+- Keep production deployment separate; a merge is never deployment authorization.
