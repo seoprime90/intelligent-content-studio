@@ -31,35 +31,225 @@ import type {
 export const API_BASE_URL =
   (typeof import.meta !== "undefined" &&
     (import.meta as unknown as { env?: Record<string, string> }).env?.["VITE_ICPE_API_URL"]) ||
-  "http://localhost:8000/api/v1";
+  "/api/v1";
+
+export const CSRF_COOKIE_NAME = "icpe_csrf";
+export const CSRF_HEADER_NAME = "X-CSRF-Token";
+
+export interface ValidationErrorDetail {
+  loc?: Array<string | number>;
+  msg?: string;
+  type?: string;
+}
 
 export class IcpeApiError extends Error {
   status: number;
-  constructor(status: number, message: string) {
+  code?: string | undefined;
+  validationErrors?: ValidationErrorDetail[] | undefined;
+
+  constructor(
+    status: number,
+    message: string,
+    options?: {
+      code?: string | undefined;
+      validationErrors?: ValidationErrorDetail[] | undefined;
+    },
+  ) {
     super(message);
+    this.name = "IcpeApiError";
     this.status = status;
+    this.code = options?.code;
+    this.validationErrors = options?.validationErrors;
   }
 }
 
-async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(`${API_BASE_URL}${path}`, {
-    ...init,
-    headers: {
-      "Content-Type": "application/json",
-      ...(init?.headers ?? {}),
-    },
+/* ---------- In-memory Bearer token & coordinated refresh ---------- */
+let inMemoryAccessToken: string | null = null;
+let refreshInFlight: Promise<string | null> | null = null;
+let externalRefreshHandler: (() => Promise<string | null>) | null = null;
+
+export function getAccessToken(): string | null {
+  return inMemoryAccessToken;
+}
+
+export function setAccessToken(token: string | null): void {
+  inMemoryAccessToken = token;
+}
+
+export function clearAccessToken(): void {
+  inMemoryAccessToken = null;
+}
+
+export function setRefreshHandler(handler: (() => Promise<string | null>) | null): void {
+  externalRefreshHandler = handler;
+}
+
+export function readCsrfToken(): string | null {
+  if (typeof document === "undefined" || !document.cookie) {
+    return null;
+  }
+  const prefix = `${CSRF_COOKIE_NAME}=`;
+  for (const rawPart of document.cookie.split(";")) {
+    const part = rawPart.trim();
+    if (part.startsWith(prefix)) {
+      const value = part.slice(prefix.length);
+      try {
+        return decodeURIComponent(value);
+      } catch {
+        return value;
+      }
+    }
+  }
+  return null;
+}
+
+const STATE_CHANGING_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
+const NO_RETRY_PATHS = new Set(["/auth/login", "/auth/refresh", "/auth/invitations/accept"]);
+
+function normalizeErrorDetail(
+  status: number,
+  body: unknown,
+): {
+  message: string;
+  code?: string | undefined;
+  validationErrors?: ValidationErrorDetail[] | undefined;
+} {
+  if (!body || typeof body !== "object") {
+    return { message: `HTTP ${status}` };
+  }
+  const record = body as { detail?: unknown; code?: unknown };
+  const code = typeof record.code === "string" ? record.code : undefined;
+
+  if (typeof record.detail === "string" && record.detail.trim()) {
+    return { message: record.detail, code };
+  }
+  if (Array.isArray(record.detail)) {
+    const items = record.detail.filter((item): item is ValidationErrorDetail =>
+      Boolean(item && typeof item === "object"),
+    );
+    const messages = items
+      .map((item) => {
+        const msg = typeof item.msg === "string" ? item.msg.trim() : "";
+        if (!msg) return "";
+        if (Array.isArray(item.loc) && item.loc.length > 0) {
+          const field = item.loc.filter((part) => part !== "body").join(".");
+          return field ? `${field}: ${msg}` : msg;
+        }
+        return msg;
+      })
+      .filter(Boolean);
+    return {
+      message: messages.length > 0 ? messages.join("؛ ") : `HTTP ${status}`,
+      code,
+      validationErrors: items,
+    };
+  }
+  return { message: `HTTP ${status}`, code };
+}
+
+async function performRawRefresh(): Promise<string | null> {
+  const csrf = readCsrfToken();
+  const headers: Record<string, string> = { "Content-Type": "application/json" };
+  if (csrf) {
+    headers[CSRF_HEADER_NAME] = csrf;
+  }
+
+  const res = await fetch(`${API_BASE_URL}/auth/refresh`, {
+    method: "POST",
+    credentials: "include",
+    headers,
   });
+
   if (!res.ok) {
-    let detail = `HTTP ${res.status}`;
+    if (res.status === 401 || res.status === 403) {
+      clearAccessToken();
+    }
+    return null;
+  }
+
+  const data = (await res.json()) as RefreshResponseDto;
+  setAccessToken(data.access_token);
+  return data.access_token;
+}
+
+export async function refreshAccessTokenCoordinated(): Promise<string | null> {
+  if (refreshInFlight) {
+    return refreshInFlight;
+  }
+  const runner = externalRefreshHandler ?? performRawRefresh;
+  refreshInFlight = runner()
+    .then((token) => {
+      if (token) {
+        setAccessToken(token);
+      }
+      return token;
+    })
+    .finally(() => {
+      refreshInFlight = null;
+    });
+  return refreshInFlight;
+}
+
+interface RequestOptions extends RequestInit {
+  retryOn401?: boolean;
+  skipAuth?: boolean;
+}
+
+async function request<T>(path: string, init?: RequestOptions): Promise<T> {
+  const { retryOn401 = true, skipAuth = false, ...fetchInit } = init ?? {};
+  const method = (fetchInit.method ?? "GET").toUpperCase();
+  const headers = new Headers(fetchInit.headers);
+
+  if (!headers.has("Content-Type")) {
+    headers.set("Content-Type", "application/json");
+  }
+  if (!skipAuth && inMemoryAccessToken && !headers.has("Authorization")) {
+    headers.set("Authorization", `Bearer ${inMemoryAccessToken}`);
+  }
+  if (STATE_CHANGING_METHODS.has(method) && !headers.has(CSRF_HEADER_NAME)) {
+    const csrf = readCsrfToken();
+    if (csrf) {
+      headers.set(CSRF_HEADER_NAME, csrf);
+    }
+  }
+
+  const res = await fetch(`${API_BASE_URL}${path}`, {
+    ...fetchInit,
+    method,
+    credentials: "include",
+    headers,
+  });
+
+  if (res.status === 401 && retryOn401 && !skipAuth && !NO_RETRY_PATHS.has(path)) {
+    const refreshedToken = await refreshAccessTokenCoordinated();
+    if (refreshedToken) {
+      return request<T>(path, { ...init, retryOn401: false });
+    }
+  }
+
+  if (!res.ok) {
+    let parsed: unknown;
     try {
-      const body = (await res.json()) as { detail?: string };
-      if (body.detail) detail = body.detail;
+      parsed = await res.json();
     } catch {
       // ignore non-json error body
     }
-    throw new IcpeApiError(res.status, detail);
+    const normalized = normalizeErrorDetail(res.status, parsed);
+    throw new IcpeApiError(res.status, normalized.message, {
+      code: normalized.code,
+      validationErrors: normalized.validationErrors,
+    });
   }
-  return (await res.json()) as T;
+
+  if (res.status === 204 || res.headers.get("content-length") === "0") {
+    return undefined as T;
+  }
+
+  const text = await res.text();
+  if (!text) {
+    return undefined as T;
+  }
+  return JSON.parse(text) as T;
 }
 
 /* ---------- Raw API DTO shapes ---------- */
@@ -966,4 +1156,172 @@ export const icpeClient = {
   async listAiAuditLogs(limit = 30): Promise<AiAuditLogDto[]> {
     return request<AiAuditLogDto[]>(`/ai/audit-logs?limit=${limit}`);
   },
+
+  /* ---------- Authentication & Session ---------- */
+  async login(body: {
+    email: string;
+    password: string;
+    tenant_id?: string | null;
+  }): Promise<LoginResponseDto> {
+    const res = await request<LoginResponseDto>("/auth/login", {
+      method: "POST",
+      body: JSON.stringify(body),
+      skipAuth: true,
+      retryOn401: false,
+    });
+    setAccessToken(res.access_token);
+    return res;
+  },
+
+  async refresh(): Promise<RefreshResponseDto> {
+    const res = await request<RefreshResponseDto>("/auth/refresh", {
+      method: "POST",
+      skipAuth: true,
+      retryOn401: false,
+    });
+    setAccessToken(res.access_token);
+    return res;
+  },
+
+  async logout(): Promise<void> {
+    try {
+      await request<void>("/auth/logout", {
+        method: "POST",
+        retryOn401: false,
+      });
+    } finally {
+      clearAccessToken();
+    }
+  },
+
+  async logoutAll(): Promise<void> {
+    try {
+      await request<void>("/auth/logout-all", {
+        method: "POST",
+        retryOn401: false,
+      });
+    } finally {
+      clearAccessToken();
+    }
+  },
+
+  async getMe(): Promise<AuthMeResponseDto> {
+    return request<AuthMeResponseDto>("/auth/me");
+  },
+
+  async switchTenant(tenantId: string): Promise<SwitchTenantResponseDto> {
+    const res = await request<SwitchTenantResponseDto>("/auth/switch-tenant", {
+      method: "POST",
+      body: JSON.stringify({ tenant_id: tenantId }),
+    });
+    setAccessToken(res.access_token);
+    return res;
+  },
+
+  async changePassword(body: { current_password: string; new_password: string }): Promise<void> {
+    await request<void>("/auth/password/change", {
+      method: "POST",
+      body: JSON.stringify(body),
+      retryOn401: false,
+    });
+    clearAccessToken();
+  },
+
+  async acceptInvitation(body: {
+    token: string;
+    display_name: string;
+    password: string;
+  }): Promise<InvitationAcceptResponseDto> {
+    return request<InvitationAcceptResponseDto>("/auth/invitations/accept", {
+      method: "POST",
+      body: JSON.stringify(body),
+      skipAuth: true,
+      retryOn401: false,
+    });
+  },
+
+  async listPendingInvitations(): Promise<PendingInvitationDto[]> {
+    return request<PendingInvitationDto[]>("/auth/invitations");
+  },
+
+  async acceptExistingInvitation(
+    invitationId: string,
+  ): Promise<ExistingInvitationAcceptResponseDto> {
+    return request<ExistingInvitationAcceptResponseDto>(
+      `/tenants/invitations/${invitationId}/accept`,
+      { method: "POST" },
+    );
+  },
 };
+
+export interface AuthUserDto {
+  id: string;
+  email: string;
+  display_name: string;
+  status: string;
+  must_change_password: boolean;
+  is_platform_admin: boolean;
+  last_login_at: string | null;
+}
+
+export interface AuthTenantSummaryDto {
+  id: string;
+  name: string;
+  role: "owner" | "admin" | "editor" | "viewer" | string;
+  status: string;
+  is_default: boolean;
+}
+
+export interface LoginResponseDto {
+  access_token: string;
+  token_type: "bearer";
+  expires_in: number;
+  csrf_token: string;
+  user: AuthUserDto;
+  active_tenant: AuthTenantSummaryDto;
+  memberships: AuthTenantSummaryDto[];
+}
+
+export interface RefreshResponseDto {
+  access_token: string;
+  token_type: "bearer";
+  expires_in: number;
+  csrf_token: string;
+}
+
+export interface SwitchTenantResponseDto {
+  access_token: string;
+  token_type: "bearer";
+  expires_in: number;
+  csrf_token: string;
+  active_tenant: AuthTenantSummaryDto;
+}
+
+export interface AuthMeResponseDto {
+  user: AuthUserDto;
+  active_tenant: AuthTenantSummaryDto;
+  memberships: AuthTenantSummaryDto[];
+}
+
+export interface InvitationAcceptResponseDto {
+  user: AuthUserDto;
+  tenant_id: string;
+  role: string;
+}
+
+export interface PendingInvitationDto {
+  id: string;
+  tenant_id: string;
+  tenant_name: string;
+  role: "owner" | "admin" | "editor" | "viewer";
+  invited_by: string | null;
+  expires_at: string;
+  created_at: string;
+}
+
+export interface ExistingInvitationAcceptResponseDto {
+  tenant_id: string;
+  tenant_name: string;
+  role: "owner" | "admin" | "editor" | "viewer";
+  status: "active";
+}
