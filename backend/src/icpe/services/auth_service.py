@@ -25,6 +25,7 @@ from icpe.schemas.auth import (
     SwitchTenantResponse,
 )
 from icpe.schemas.tenants import PendingInvitationRead
+from icpe.security.auth import PasswordChangeRequiredError
 from icpe.security.passwords import BoundedArgon2idHasher, PasswordPolicyError
 from icpe.security.rate_limit import AuthRateLimiter
 from icpe.security.tokens import (
@@ -516,6 +517,8 @@ class AuthService:
             or (user.locked_until is not None and _as_utc(user.locked_until) > now)
         ):
             raise InvalidCredentialsError("Invalid or expired bearer token")
+        if user.must_change_password:
+            raise PasswordChangeRequiredError()
         return user
 
     async def list_pending_invitations(
@@ -546,6 +549,8 @@ class AuthService:
         user_agent: str | None,
     ) -> IssuedAuthResult[SwitchTenantResponse]:
         user, _cur_m, _cur_t = await self._authenticate_bearer(bearer_token)
+        if user.must_change_password:
+            raise PasswordChangeRequiredError()
         await self._rate_limiter.check_switch_tenant(user_id=user.id)
 
         if not raw_refresh_token or not raw_refresh_token.strip():

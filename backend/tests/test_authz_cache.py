@@ -57,6 +57,7 @@ async def test_authz_cache_roundtrip_and_zero_ttl_disabled() -> None:
         tenant_status="active",
         membership_status="active",
         role="editor",
+        must_change_password=True,
     )
     await cache_with_fake.set(user_id="usr_1", tenant_id="ten_1", state=state)
     key = "authz:usr_1:ten_1"
@@ -107,3 +108,26 @@ async def test_authz_cache_handles_corrupt_payload_and_redis_outage() -> None:
             role="viewer",
         ),
     )
+
+
+async def test_authz_cache_treats_legacy_payload_without_must_change_password_as_miss() -> None:
+    fake = _FakeRedisKV()
+    cache = AuthzCache(
+        redis_url="redis://localhost:6380/0",
+        ttl_seconds=30,
+        redis_client=fake,  # type: ignore[arg-type]
+    )
+    legacy_payload = {
+        "user_status": "active",
+        "token_version": 1,
+        "tenant_status": "active",
+        "membership_status": "active",
+        "role": "admin",
+        "is_locked": False,
+    }
+    fake.store["authz:usr_legacy:ten_legacy"] = (json.dumps(legacy_payload), 30)
+    assert await cache.get(user_id="usr_legacy", tenant_id="ten_legacy") is None
+
+    bad_type_payload = {**legacy_payload, "must_change_password": "true"}
+    fake.store["authz:usr_legacy:ten_legacy"] = (json.dumps(bad_type_payload), 30)
+    assert await cache.get(user_id="usr_legacy", tenant_id="ten_legacy") is None

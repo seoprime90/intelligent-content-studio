@@ -30,6 +30,7 @@ class CachedAuthzState:
     membership_status: str
     role: str
     is_locked: bool = False
+    must_change_password: bool = False
 
 
 class AuthzCache:
@@ -112,6 +113,7 @@ class AuthzCache:
         membership_status = parsed.get("membership_status")
         role = parsed.get("role")
         is_locked = parsed.get("is_locked", False)
+        must_change_password = parsed.get("must_change_password")
 
         if (
             not isinstance(user_status, str)
@@ -123,6 +125,7 @@ class AuthzCache:
             or not isinstance(role, str)
             or not role.strip()
             or not isinstance(is_locked, bool)
+            or not isinstance(must_change_password, bool)
         ):
             return None
 
@@ -133,6 +136,7 @@ class AuthzCache:
             membership_status=membership_status,
             role=role,
             is_locked=is_locked,
+            must_change_password=must_change_password,
         )
 
     async def set(self, *, user_id: str, tenant_id: str, state: CachedAuthzState) -> None:
@@ -149,6 +153,7 @@ class AuthzCache:
                 "membership_status": state.membership_status,
                 "role": state.role,
                 "is_locked": state.is_locked,
+                "must_change_password": state.must_change_password,
             },
             separators=(",", ":"),
         )

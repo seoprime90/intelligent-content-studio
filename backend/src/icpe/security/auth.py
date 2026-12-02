@@ -63,6 +63,21 @@ def _as_utc(dt: datetime) -> datetime:
     return dt.astimezone(UTC)
 
 
+PASSWORD_CHANGE_REQUIRED_DETAIL = "Password change required before accessing workspace resources."
+PASSWORD_CHANGE_REQUIRED_CODE = "password_change_required"
+
+
+class PasswordChangeRequiredError(HTTPException):
+    """Raised when an authenticated user must change their password before workspace access."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=PASSWORD_CHANGE_REQUIRED_DETAIL,
+        )
+        self.code = PASSWORD_CHANGE_REQUIRED_CODE
+
+
 async def _resolve_bearer_context(
     *,
     raw_token: str,
@@ -101,6 +116,8 @@ async def _resolve_bearer_context(
                         status_code=status.HTTP_403_FORBIDDEN,
                         detail="No active tenant membership",
                     )
+                if cached.must_change_password:
+                    raise PasswordChangeRequiredError()
                 return TenantContext(
                     tenant_id=claims.tenant_id,
                     actor=claims.user_id,
@@ -155,8 +172,12 @@ async def _resolve_bearer_context(
                 membership_status=membership.status,
                 role=membership.role,
                 is_locked=False,
+                must_change_password=user.must_change_password,
             ),
         )
+
+    if user.must_change_password:
+        raise PasswordChangeRequiredError()
 
     return TenantContext(
         tenant_id=tenant.id,

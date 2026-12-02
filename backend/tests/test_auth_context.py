@@ -534,3 +534,48 @@ async def test_dev_header_mode_preserves_local_dev_access_and_rejects_in_product
     # Production config fail-closed behavior already rejects dev_header in Settings, and
     # _resolve_tenant_context also guards against runtime mutation of settings.icpe_auth_mode.
     assert CachedAuthzState.__name__ == "CachedAuthzState"
+
+
+@pytest.mark.asyncio
+async def test_must_change_password_blocks_domain_routes_on_miss_and_hit(
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    await _seed_identity(db_session, user_id="usr_mcp", tenant_id="ten_mcp", role="admin")
+    u = (await db_session.execute(select(User).where(User.id == "usr_mcp"))).scalar_one()
+    u.must_change_password = True
+    await db_session.commit()
+
+    fake_redis = _InMemoryRedisKV()
+    async with _bearer_app_context(
+        db_session, monkeypatch, cache_client=fake_redis, cache_ttl=30
+    ) as (client, keyring, _cache):
+        tok, _ = keyring.issue_access_token(
+            user_id="usr_mcp", tenant_id="ten_mcp", role="admin", token_version=1
+        )
+        headers = {"Authorization": f"Bearer {tok}"}
+
+        # Cache miss -> 403 password_change_required and caches must_change_password=True.
+        r1 = await client.get("/api/v1/sites", headers=headers)
+        assert r1.status_code == 403
+        assert r1.json() == {
+            "detail": "Password change required before accessing workspace resources.",
+            "code": "password_change_required",
+        }
+        assert (
+            json.loads(fake_redis.store["authz:usr_mcp:ten_mcp"][0])["must_change_password"] is True
+        )
+
+        # Cache hit -> still blocked with 403 password_change_required.
+        r2 = await client.get("/api/v1/sites", headers=headers)
+        assert r2.status_code == 403
+        assert r2.json()["code"] == "password_change_required"
+
+        # Authoritative route -> also blocked.
+        r3 = await client.post(
+            "/api/v1/sites",
+            json={"name": "Blocked Site", "domain": "blocked.example"},
+            headers=headers,
+        )
+        assert r3.status_code == 403
+        assert r3.json()["code"] == "password_change_required"
