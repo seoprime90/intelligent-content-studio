@@ -1,11 +1,19 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { clearAccessToken, getAccessToken, icpeClient, setAccessToken } from "@/lib/api/icpeClient";
+import {
+  clearAccessToken,
+  getAccessToken,
+  icpeClient,
+  refreshAccessTokenCoordinated,
+  setAccessToken,
+  setRefreshHandler,
+} from "@/lib/api/icpeClient";
 import {
   AUTH_BROADCAST_CHANNEL_NAME,
   AUTH_LOCK_NAME,
   createProactiveRefreshController,
   hasWebLocksSupport,
   resetAuthBroadcastForTests,
+  subscribeAuthStateStale,
   withAuthLock,
 } from "@/lib/auth/authCoordinator";
 
@@ -44,6 +52,7 @@ class FakeBroadcastChannel {
 describe("authCoordinator & multi-tab coordination", () => {
   beforeEach(() => {
     clearAccessToken();
+    setRefreshHandler(null);
     resetAuthBroadcastForTests();
     FakeBroadcastChannel.channels.clear();
     document.cookie = "icpe_csrf=; expires=Thu, 01 Jan 1970 00:00:00 GMT; path=/";
@@ -51,6 +60,7 @@ describe("authCoordinator & multi-tab coordination", () => {
 
   afterEach(() => {
     clearAccessToken();
+    setRefreshHandler(null);
     resetAuthBroadcastForTests();
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
@@ -273,5 +283,80 @@ describe("authCoordinator & multi-tab coordination", () => {
     await Promise.all([p1, p2]);
     expect(events).toEqual(["start-1", "end-1", "start-2", "end-2"]);
     setAccessToken(null);
+  });
+
+  it("notifies stale listeners on peer AUTH_LOGIN, AUTH_REFRESHED, and AUTH_TENANT_SWITCHED without exposing tokens", () => {
+    vi.stubGlobal("BroadcastChannel", FakeBroadcastChannel);
+    const peerChannel = new FakeBroadcastChannel(AUTH_BROADCAST_CHANNEL_NAME);
+    const staleEvents: string[] = [];
+    const unsubscribe = subscribeAuthStateStale((event) => {
+      staleEvents.push(event.type);
+    });
+
+    setAccessToken("active-tok");
+    peerChannel.postMessage({ type: "AUTH_LOGIN", ts: Date.now(), tenantId: "ten_1" });
+    peerChannel.postMessage({ type: "AUTH_REFRESHED", ts: Date.now() });
+    peerChannel.postMessage({ type: "AUTH_TENANT_SWITCHED", ts: Date.now(), tenantId: "ten_2" });
+    expect(staleEvents).toEqual(["AUTH_LOGIN", "AUTH_REFRESHED", "AUTH_TENANT_SWITCHED"]);
+    expect(getAccessToken()).toBe("active-tok");
+
+    peerChannel.postMessage({ type: "AUTH_LOGOUT", ts: Date.now(), reason: "logout" });
+    expect(staleEvents).toEqual(["AUTH_LOGIN", "AUTH_REFRESHED", "AUTH_TENANT_SWITCHED"]);
+    expect(getAccessToken()).toBeNull();
+    unsubscribe();
+  });
+
+  it("serializes external refresh handler under a single icpe-auth-refresh Web Lock without nested acquisition", async () => {
+    const lockRequests: string[] = [];
+    let activeLocks = 0;
+
+    Object.defineProperty(navigator, "locks", {
+      configurable: true,
+      value: {
+        request: vi.fn(async (name: string, cb: () => Promise<unknown>) => {
+          lockRequests.push(name);
+          if (activeLocks > 0) {
+            throw new Error("Nested lock acquisition detected");
+          }
+          activeLocks += 1;
+          try {
+            return await cb();
+          } finally {
+            activeLocks -= 1;
+          }
+        }),
+      },
+    });
+
+    setRefreshHandler(async () => "ext-locked-tok");
+    const token = await refreshAccessTokenCoordinated();
+    expect(token).toBe("ext-locked-tok");
+    expect(getAccessToken()).toBe("ext-locked-tok");
+    expect(lockRequests).toEqual([AUTH_LOCK_NAME]);
+
+    // Built-in refresh path also acquires the lock once without nesting.
+    setRefreshHandler(null);
+    document.cookie = "icpe_csrf=csrf-locked; path=/";
+    let observedCsrf: string | null = null;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+        observedCsrf = new Headers(init?.headers).get("X-CSRF-Token");
+        return new Response(
+          JSON.stringify({
+            access_token: "raw-locked-tok",
+            token_type: "bearer",
+            expires_in: 900,
+            csrf_token: "csrf-next",
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }),
+    );
+
+    const rawToken = await refreshAccessTokenCoordinated();
+    expect(rawToken).toBe("raw-locked-tok");
+    expect(observedCsrf).toBe("csrf-locked");
+    expect(lockRequests).toEqual([AUTH_LOCK_NAME, AUTH_LOCK_NAME]);
   });
 });

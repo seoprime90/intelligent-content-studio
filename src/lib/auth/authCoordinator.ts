@@ -21,10 +21,12 @@ export interface AuthBroadcastEvent {
 }
 
 type AuthSyncListener = (event: AuthBroadcastEvent) => void;
+type AuthStaleListener = (event: AuthBroadcastEvent) => void;
 
 let inTabMutex: Promise<void> = Promise.resolve();
 let channelInstance: BroadcastChannel | null = null;
 const listeners = new Set<AuthSyncListener>();
+const staleListeners = new Set<AuthStaleListener>();
 
 export function hasWebLocksSupport(): boolean {
   return typeof navigator !== "undefined" && typeof navigator.locks?.request === "function";
@@ -79,6 +81,15 @@ function getBroadcastChannel(): BroadcastChannel | null {
       for (const listener of listeners) {
         listener(event);
       }
+      if (
+        event.type === "AUTH_LOGIN" ||
+        event.type === "AUTH_REFRESHED" ||
+        event.type === "AUTH_TENANT_SWITCHED"
+      ) {
+        for (const staleListener of staleListeners) {
+          staleListener(event);
+        }
+      }
     };
   }
   return channelInstance;
@@ -107,6 +118,19 @@ export function subscribeAuthEvents(listener: AuthSyncListener): () => void {
   listeners.add(listener);
   return () => {
     listeners.delete(listener);
+  };
+}
+
+/**
+ * Notifies the application when a peer tab mutates session state
+ * (`AUTH_LOGIN`, `AUTH_REFRESHED`, or `AUTH_TENANT_SWITCHED`),
+ * signaling that local auth state is stale and should be re-bootstrapped.
+ */
+export function subscribeAuthStateStale(listener: AuthStaleListener): () => void {
+  getBroadcastChannel();
+  staleListeners.add(listener);
+  return () => {
+    staleListeners.delete(listener);
   };
 }
 

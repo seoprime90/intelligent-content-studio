@@ -155,32 +155,30 @@ function normalizeErrorDetail(
 }
 
 async function performRawRefresh(): Promise<string | null> {
-  return withAuthLock(async () => {
-    const csrf = readCsrfToken();
-    const headers: Record<string, string> = { "Content-Type": "application/json" };
-    if (csrf) {
-      headers[CSRF_HEADER_NAME] = csrf;
-    }
+  const csrf = readCsrfToken();
+  const headers: Record<string, string> = { "Content-Type": "application/json" };
+  if (csrf) {
+    headers[CSRF_HEADER_NAME] = csrf;
+  }
 
-    const res = await fetch(`${API_BASE_URL}/auth/refresh`, {
-      method: "POST",
-      credentials: "include",
-      headers,
-    });
-
-    if (!res.ok) {
-      if (res.status === 401 || res.status === 403) {
-        clearAccessToken();
-        broadcastAuthEvent({ type: "AUTH_LOGOUT", reason: "session_expired" });
-      }
-      return null;
-    }
-
-    const data = (await res.json()) as RefreshResponseDto;
-    setAccessToken(data.access_token);
-    broadcastAuthEvent({ type: "AUTH_REFRESHED" });
-    return data.access_token;
+  const res = await fetch(`${API_BASE_URL}/auth/refresh`, {
+    method: "POST",
+    credentials: "include",
+    headers,
   });
+
+  if (!res.ok) {
+    if (res.status === 401 || res.status === 403) {
+      clearAccessToken();
+      broadcastAuthEvent({ type: "AUTH_LOGOUT", reason: "session_expired" });
+    }
+    return null;
+  }
+
+  const data = (await res.json()) as RefreshResponseDto;
+  setAccessToken(data.access_token);
+  broadcastAuthEvent({ type: "AUTH_REFRESHED" });
+  return data.access_token;
 }
 
 export async function refreshAccessTokenCoordinated(): Promise<string | null> {
@@ -188,7 +186,7 @@ export async function refreshAccessTokenCoordinated(): Promise<string | null> {
     return refreshInFlight;
   }
   const runner = externalRefreshHandler ?? performRawRefresh;
-  refreshInFlight = runner()
+  refreshInFlight = withAuthLock(() => runner())
     .then((token) => {
       if (token) {
         setAccessToken(token);
