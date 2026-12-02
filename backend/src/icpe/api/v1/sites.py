@@ -24,8 +24,7 @@ from icpe.schemas.sites import (
 from icpe.security import (
     CredentialVault,
     TenantContext,
-    get_authoritative_tenant_context,
-    get_tenant_context,
+    require_roles,
 )
 
 router = APIRouter(prefix="/sites", tags=["sites"])
@@ -62,7 +61,7 @@ def _to_site_read(s: Site) -> SiteRead:
 
 @router.get("", response_model=list[SiteRead])
 async def list_sites(
-    ctx: Annotated[TenantContext, Depends(get_tenant_context)],
+    ctx: Annotated[TenantContext, Depends(require_roles("owner", "admin", "editor", "viewer"))],
     db: Annotated[AsyncSession, Depends(get_db)],
     repo: Annotated[SiteRepository, Depends(get_site_repo)],
 ) -> list[SiteRead]:
@@ -73,7 +72,7 @@ async def list_sites(
 @router.post("", response_model=SiteRead, status_code=status.HTTP_201_CREATED)
 async def create_site(
     body: SiteCreate,
-    ctx: Annotated[TenantContext, Depends(get_authoritative_tenant_context)],
+    ctx: Annotated[TenantContext, Depends(require_roles("owner", "admin", authoritative=True))],
     db: Annotated[AsyncSession, Depends(get_db)],
     repo: Annotated[SiteRepository, Depends(get_site_repo)],
 ) -> SiteRead:
@@ -103,7 +102,7 @@ async def create_site(
 @router.get("/{site_id}", response_model=SiteRead)
 async def get_site(
     site_id: str,
-    ctx: Annotated[TenantContext, Depends(get_tenant_context)],
+    ctx: Annotated[TenantContext, Depends(require_roles("owner", "admin", "editor", "viewer"))],
     db: Annotated[AsyncSession, Depends(get_db)],
     repo: Annotated[SiteRepository, Depends(get_site_repo)],
 ) -> SiteRead:
@@ -115,7 +114,7 @@ async def get_site(
 async def update_site(
     site_id: str,
     body: SiteUpdate,
-    ctx: Annotated[TenantContext, Depends(get_authoritative_tenant_context)],
+    ctx: Annotated[TenantContext, Depends(require_roles("owner", "admin", authoritative=True))],
     db: Annotated[AsyncSession, Depends(get_db)],
     repo: Annotated[SiteRepository, Depends(get_site_repo)],
 ) -> SiteRead:
@@ -137,7 +136,7 @@ async def update_site(
 async def configure_wordpress(
     site_id: str,
     body: WordPressIntegrationConfig,
-    ctx: Annotated[TenantContext, Depends(get_authoritative_tenant_context)],
+    ctx: Annotated[TenantContext, Depends(require_roles("owner", "admin", authoritative=True))],
     db: Annotated[AsyncSession, Depends(get_db)],
     repo: Annotated[SiteRepository, Depends(get_site_repo)],
 ) -> SiteIntegrationRead:
@@ -182,7 +181,7 @@ async def configure_wordpress(
 async def configure_rankmath(
     site_id: str,
     body: RankMathIntegrationConfig,
-    ctx: Annotated[TenantContext, Depends(get_authoritative_tenant_context)],
+    ctx: Annotated[TenantContext, Depends(require_roles("owner", "admin", authoritative=True))],
     db: Annotated[AsyncSession, Depends(get_db)],
     repo: Annotated[SiteRepository, Depends(get_site_repo)],
 ) -> SiteIntegrationRead:
@@ -203,7 +202,7 @@ async def configure_rankmath(
 async def configure_gsc(
     site_id: str,
     body: GscIntegrationConfig,
-    ctx: Annotated[TenantContext, Depends(get_authoritative_tenant_context)],
+    ctx: Annotated[TenantContext, Depends(require_roles("owner", "admin", authoritative=True))],
     db: Annotated[AsyncSession, Depends(get_db)],
     repo: Annotated[SiteRepository, Depends(get_site_repo)],
 ) -> SiteIntegrationRead:

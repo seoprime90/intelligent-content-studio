@@ -31,7 +31,12 @@ from icpe.schemas.intelligence import (
     RecommendationRead,
     SiteDashboardSummaryRead,
 )
-from icpe.security import TenantContext, get_tenant_context
+from icpe.security import (
+    ALL_ROLES,
+    EDITOR_ROLES,
+    TenantContext,
+    require_roles,
+)
 from icpe.services import AnalysisService, ApprovalService
 
 router = APIRouter(prefix="/sites/{site_id}/intelligence", tags=["intelligence"])
@@ -40,7 +45,7 @@ router = APIRouter(prefix="/sites/{site_id}/intelligence", tags=["intelligence"]
 @router.get("/dashboard", response_model=SiteDashboardSummaryRead)
 async def get_site_dashboard(
     site_id: str,
-    ctx: Annotated[TenantContext, Depends(get_tenant_context)],
+    ctx: Annotated[TenantContext, Depends(require_roles(*ALL_ROLES))],
     db: Annotated[AsyncSession, Depends(get_db)],
     site_repo: Annotated[SiteRepository, Depends(get_site_repo)],
     content_repo: Annotated[ContentPageRepository, Depends(get_content_repo)],
@@ -123,7 +128,7 @@ async def get_site_dashboard(
 @router.post("/analyze", response_model=dict[str, int])
 async def run_analysis(
     site_id: str,
-    ctx: Annotated[TenantContext, Depends(get_tenant_context)],
+    ctx: Annotated[TenantContext, Depends(require_roles(*EDITOR_ROLES))],
     db: Annotated[AsyncSession, Depends(get_db)],
     site_repo: Annotated[SiteRepository, Depends(get_site_repo)],
     analysis_svc: Annotated[AnalysisService, Depends(get_analysis_service)],
@@ -139,7 +144,7 @@ async def run_analysis(
 @router.get("/results", response_model=list[AnalysisResultRead])
 async def list_analysis_results(
     site_id: str,
-    ctx: Annotated[TenantContext, Depends(get_tenant_context)],
+    ctx: Annotated[TenantContext, Depends(require_roles(*ALL_ROLES))],
     db: Annotated[AsyncSession, Depends(get_db)],
     site_repo: Annotated[SiteRepository, Depends(get_site_repo)],
     intel_repo: Annotated[IntelligenceRepository, Depends(get_intel_repo)],
@@ -172,7 +177,7 @@ async def list_analysis_results(
 @router.get("/recommendations", response_model=list[RecommendationRead])
 async def list_recommendations(
     site_id: str,
-    ctx: Annotated[TenantContext, Depends(get_tenant_context)],
+    ctx: Annotated[TenantContext, Depends(require_roles(*ALL_ROLES))],
     db: Annotated[AsyncSession, Depends(get_db)],
     site_repo: Annotated[SiteRepository, Depends(get_site_repo)],
     intel_repo: Annotated[IntelligenceRepository, Depends(get_intel_repo)],
@@ -207,7 +212,7 @@ async def decide_recommendation(
     site_id: str,
     recommendation_id: str,
     body: RecommendationDecisionRequest,
-    ctx: Annotated[TenantContext, Depends(get_tenant_context)],
+    ctx: Annotated[TenantContext, Depends(require_roles(*EDITOR_ROLES))],
     db: Annotated[AsyncSession, Depends(get_db)],
     site_repo: Annotated[SiteRepository, Depends(get_site_repo)],
     approval_svc: Annotated[ApprovalService, Depends(get_approval_service)],
@@ -246,7 +251,7 @@ async def decide_recommendation(
 @router.get("/events", response_model=list[DomainEventRead])
 async def list_domain_events(
     site_id: str,
-    ctx: Annotated[TenantContext, Depends(get_tenant_context)],
+    ctx: Annotated[TenantContext, Depends(require_roles(*ALL_ROLES))],
     db: Annotated[AsyncSession, Depends(get_db)],
     site_repo: Annotated[SiteRepository, Depends(get_site_repo)],
     intel_repo: Annotated[IntelligenceRepository, Depends(get_intel_repo)],

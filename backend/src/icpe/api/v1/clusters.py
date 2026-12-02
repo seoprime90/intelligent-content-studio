@@ -26,7 +26,12 @@ from icpe.schemas.intelligence import (
     ClusterWorkspaceRead,
     TopicClusterRead,
 )
-from icpe.security import TenantContext, get_tenant_context
+from icpe.security import (
+    ALL_ROLES,
+    EDITOR_ROLES,
+    TenantContext,
+    require_roles,
+)
 from icpe.services import ClusteringService
 
 router = APIRouter(prefix="/sites/{site_id}/clusters", tags=["clusters"])
@@ -77,7 +82,7 @@ async def _build_workspace(
 @router.get("", response_model=ClusterWorkspaceRead)
 async def get_cluster_workspace(
     site_id: str,
-    ctx: Annotated[TenantContext, Depends(get_tenant_context)],
+    ctx: Annotated[TenantContext, Depends(require_roles(*ALL_ROLES))],
     db: Annotated[AsyncSession, Depends(get_db)],
     site_repo: Annotated[SiteRepository, Depends(get_site_repo)],
     intel_repo: Annotated[IntelligenceRepository, Depends(get_intel_repo)],
@@ -89,7 +94,7 @@ async def get_cluster_workspace(
 @router.post("/auto", response_model=ClusterWorkspaceRead)
 async def auto_cluster(
     site_id: str,
-    ctx: Annotated[TenantContext, Depends(get_tenant_context)],
+    ctx: Annotated[TenantContext, Depends(require_roles(*EDITOR_ROLES))],
     db: Annotated[AsyncSession, Depends(get_db)],
     site_repo: Annotated[SiteRepository, Depends(get_site_repo)],
     intel_repo: Annotated[IntelligenceRepository, Depends(get_intel_repo)],
@@ -107,7 +112,7 @@ async def auto_cluster(
 async def create_cluster(
     site_id: str,
     body: ClusterCreateRequest,
-    ctx: Annotated[TenantContext, Depends(get_tenant_context)],
+    ctx: Annotated[TenantContext, Depends(require_roles(*EDITOR_ROLES))],
     db: Annotated[AsyncSession, Depends(get_db)],
     site_repo: Annotated[SiteRepository, Depends(get_site_repo)],
     intel_repo: Annotated[IntelligenceRepository, Depends(get_intel_repo)],
@@ -131,7 +136,7 @@ async def edit_cluster(
     site_id: str,
     cluster_id: str,
     body: ClusterEditRequest,
-    ctx: Annotated[TenantContext, Depends(get_tenant_context)],
+    ctx: Annotated[TenantContext, Depends(require_roles(*EDITOR_ROLES))],
     db: Annotated[AsyncSession, Depends(get_db)],
     site_repo: Annotated[SiteRepository, Depends(get_site_repo)],
     intel_repo: Annotated[IntelligenceRepository, Depends(get_intel_repo)],
@@ -159,7 +164,7 @@ async def update_cluster_status(
     site_id: str,
     cluster_id: str,
     body: ClusterStatusRequest,
-    ctx: Annotated[TenantContext, Depends(get_tenant_context)],
+    ctx: Annotated[TenantContext, Depends(require_roles(*EDITOR_ROLES))],
     db: Annotated[AsyncSession, Depends(get_db)],
     site_repo: Annotated[SiteRepository, Depends(get_site_repo)],
     intel_repo: Annotated[IntelligenceRepository, Depends(get_intel_repo)],
@@ -184,7 +189,7 @@ async def update_cluster_status(
 async def move_keyword(
     site_id: str,
     body: ClusterMoveKeywordRequest,
-    ctx: Annotated[TenantContext, Depends(get_tenant_context)],
+    ctx: Annotated[TenantContext, Depends(require_roles(*EDITOR_ROLES))],
     db: Annotated[AsyncSession, Depends(get_db)],
     site_repo: Annotated[SiteRepository, Depends(get_site_repo)],
     intel_repo: Annotated[IntelligenceRepository, Depends(get_intel_repo)],
@@ -207,7 +212,7 @@ async def move_keyword(
 async def merge_clusters(
     site_id: str,
     body: ClusterMergeRequest,
-    ctx: Annotated[TenantContext, Depends(get_tenant_context)],
+    ctx: Annotated[TenantContext, Depends(require_roles(*EDITOR_ROLES))],
     db: Annotated[AsyncSession, Depends(get_db)],
     site_repo: Annotated[SiteRepository, Depends(get_site_repo)],
     intel_repo: Annotated[IntelligenceRepository, Depends(get_intel_repo)],
@@ -231,7 +236,7 @@ async def split_cluster(
     site_id: str,
     cluster_id: str,
     body: ClusterSplitRequest,
-    ctx: Annotated[TenantContext, Depends(get_tenant_context)],
+    ctx: Annotated[TenantContext, Depends(require_roles(*EDITOR_ROLES))],
     db: Annotated[AsyncSession, Depends(get_db)],
     site_repo: Annotated[SiteRepository, Depends(get_site_repo)],
     intel_repo: Annotated[IntelligenceRepository, Depends(get_intel_repo)],
@@ -254,7 +259,7 @@ async def split_cluster(
 @router.post("/undo", response_model=ClusterWorkspaceRead)
 async def undo_cluster_change(
     site_id: str,
-    ctx: Annotated[TenantContext, Depends(get_tenant_context)],
+    ctx: Annotated[TenantContext, Depends(require_roles(*EDITOR_ROLES))],
     db: Annotated[AsyncSession, Depends(get_db)],
     site_repo: Annotated[SiteRepository, Depends(get_site_repo)],
     intel_repo: Annotated[IntelligenceRepository, Depends(get_intel_repo)],

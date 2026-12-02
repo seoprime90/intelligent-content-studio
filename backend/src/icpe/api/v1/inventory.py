@@ -13,7 +13,11 @@ from icpe.db import get_db
 from icpe.repositories import ContentPageRepository, KeywordRepository, SiteRepository
 from icpe.schemas.common import PaginatedResponse
 from icpe.schemas.content import ContentPageRead
-from icpe.security import TenantContext, get_tenant_context
+from icpe.security import (
+    ALL_ROLES,
+    TenantContext,
+    require_roles,
+)
 
 router = APIRouter(prefix="/sites/{site_id}/inventory", tags=["inventory"])
 
@@ -21,7 +25,7 @@ router = APIRouter(prefix="/sites/{site_id}/inventory", tags=["inventory"])
 @router.get("", response_model=PaginatedResponse[ContentPageRead])
 async def list_inventory(
     site_id: str,
-    ctx: Annotated[TenantContext, Depends(get_tenant_context)],
+    ctx: Annotated[TenantContext, Depends(require_roles(*ALL_ROLES))],
     db: Annotated[AsyncSession, Depends(get_db)],
     site_repo: Annotated[SiteRepository, Depends(get_site_repo)],
     content_repo: Annotated[ContentPageRepository, Depends(get_content_repo)],

@@ -15,7 +15,12 @@ from icpe.schemas.keywords import (
     PageKeywordLinkRead,
     PageKeywordReviewRequest,
 )
-from icpe.security import TenantContext, get_tenant_context
+from icpe.security import (
+    ALL_ROLES,
+    EDITOR_ROLES,
+    TenantContext,
+    require_roles,
+)
 from icpe.services import MappingService
 
 router = APIRouter(prefix="/sites/{site_id}/mappings", tags=["mappings"])
@@ -24,7 +29,7 @@ router = APIRouter(prefix="/sites/{site_id}/mappings", tags=["mappings"])
 @router.get("", response_model=list[PageKeywordLinkRead])
 async def list_mappings(
     site_id: str,
-    ctx: Annotated[TenantContext, Depends(get_tenant_context)],
+    ctx: Annotated[TenantContext, Depends(require_roles(*ALL_ROLES))],
     db: Annotated[AsyncSession, Depends(get_db)],
     site_repo: Annotated[SiteRepository, Depends(get_site_repo)],
     content_repo: Annotated[ContentPageRepository, Depends(get_content_repo)],
@@ -69,7 +74,7 @@ async def list_mappings(
 async def assign_mapping(
     site_id: str,
     body: PageKeywordAssignRequest,
-    ctx: Annotated[TenantContext, Depends(get_tenant_context)],
+    ctx: Annotated[TenantContext, Depends(require_roles(*EDITOR_ROLES))],
     db: Annotated[AsyncSession, Depends(get_db)],
     mapping_svc: Annotated[MappingService, Depends(get_mapping_service)],
     content_repo: Annotated[ContentPageRepository, Depends(get_content_repo)],
@@ -116,7 +121,7 @@ async def review_mapping(
     site_id: str,
     mapping_id: str,
     body: PageKeywordReviewRequest,
-    ctx: Annotated[TenantContext, Depends(get_tenant_context)],
+    ctx: Annotated[TenantContext, Depends(require_roles(*EDITOR_ROLES))],
     db: Annotated[AsyncSession, Depends(get_db)],
     mapping_svc: Annotated[MappingService, Depends(get_mapping_service)],
     content_repo: Annotated[ContentPageRepository, Depends(get_content_repo)],

@@ -14,11 +14,13 @@ from icpe.api.v1 import (
     mappings,
     sites,
     sync,
+    tenants,
 )
 
 api_v1_router = APIRouter(prefix="/api/v1")
 api_v1_router.include_router(health.router)
 api_v1_router.include_router(auth.router)
+api_v1_router.include_router(tenants.router)
 api_v1_router.include_router(ai.router)
 api_v1_router.include_router(sites.router)
 api_v1_router.include_router(sync.router)

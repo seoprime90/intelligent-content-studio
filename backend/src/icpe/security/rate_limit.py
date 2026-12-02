@@ -262,6 +262,69 @@ class AuthRateLimiter:
                 "Invitation rate limiter is temporarily unavailable."
             ) from exc
 
+    async def check_invitation_create(
+        self, *, tenant_id: str, actor_user_id: str, client_ip: str | None
+    ) -> None:
+        """Fail closed when tenant invitation creation cannot be rate limited."""
+        ip_key = self._ip_bucket_key(client_ip)
+        checks = [
+            (
+                f"rl:tenant-invite:create:tenant:{tenant_id}",
+                self._invite_ip_limit,
+                self._invite_window_seconds,
+            ),
+            (
+                f"rl:tenant-invite:create:actor:{actor_user_id}",
+                self._invite_token_limit,
+                self._invite_window_seconds,
+            ),
+            (
+                f"rl:tenant-invite:create:ip:{ip_key}",
+                self._invite_ip_limit,
+                self._invite_window_seconds,
+            ),
+        ]
+        try:
+            await self._enforce_redis_limits(checks)
+        except (RedisError, OSError, TimeoutError) as exc:
+            raise RateLimiterUnavailableError(
+                "Invitation rate limiter is temporarily unavailable."
+            ) from exc
+
+    async def check_invitation_resend(
+        self, *, tenant_id: str, actor_user_id: str, invitation_id: str, client_ip: str | None
+    ) -> None:
+        """Fail closed when invitation resend cannot be rate limited."""
+        ip_key = self._ip_bucket_key(client_ip)
+        checks = [
+            (
+                f"rl:tenant-invite:resend:tenant:{tenant_id}",
+                self._invite_ip_limit,
+                self._invite_window_seconds,
+            ),
+            (
+                f"rl:tenant-invite:resend:actor:{actor_user_id}",
+                self._invite_token_limit,
+                self._invite_window_seconds,
+            ),
+            (
+                f"rl:tenant-invite:resend:invitation:{invitation_id}",
+                self._invite_token_limit,
+                self._invite_window_seconds,
+            ),
+            (
+                f"rl:tenant-invite:resend:ip:{ip_key}",
+                self._invite_ip_limit,
+                self._invite_window_seconds,
+            ),
+        ]
+        try:
+            await self._enforce_redis_limits(checks)
+        except (RedisError, OSError, TimeoutError) as exc:
+            raise RateLimiterUnavailableError(
+                "Invitation rate limiter is temporarily unavailable."
+            ) from exc
+
     async def check_switch_tenant(self, *, user_id: str) -> None:
         checks = [
             (

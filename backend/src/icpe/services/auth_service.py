@@ -24,6 +24,7 @@ from icpe.schemas.auth import (
     RefreshResponse,
     SwitchTenantResponse,
 )
+from icpe.schemas.tenants import PendingInvitationRead
 from icpe.security.passwords import BoundedArgon2idHasher, PasswordPolicyError
 from icpe.security.rate_limit import AuthRateLimiter
 from icpe.security.tokens import (
@@ -496,6 +497,44 @@ class AuthService:
             active_tenant=_to_tenant_summary(active_membership, active_tenant),
             memberships=[_to_tenant_summary(m, t) for m, t in membership_rows],
         )
+
+    async def authenticate_identity(self, bearer_token: str | None) -> User:
+        """Validate the bearer identity without requiring its active tenant membership."""
+        if not bearer_token or not bearer_token.lower().startswith("bearer "):
+            raise InvalidCredentialsError("Authentication required")
+        try:
+            claims = self._keyring.verify_access_token(bearer_token[7:].strip())
+        except TokenValidationError as exc:
+            raise InvalidCredentialsError("Invalid or expired bearer token") from exc
+        await self._repo.set_tx_auth_context(user_id=claims.user_id)
+        user = await self._repo.get_user_by_id(claims.user_id)
+        now = utcnow()
+        if (
+            user is None
+            or user.status != "active"
+            or user.token_version != claims.token_version
+            or (user.locked_until is not None and _as_utc(user.locked_until) > now)
+        ):
+            raise InvalidCredentialsError("Invalid or expired bearer token")
+        return user
+
+    async def list_pending_invitations(
+        self, bearer_token: str | None
+    ) -> list[PendingInvitationRead]:
+        user = await self.authenticate_identity(bearer_token)
+        rows = await self._repo.list_pending_invitations_for_user(user.id, utcnow())
+        return [
+            PendingInvitationRead(
+                id=invitation.id,
+                tenant_id=tenant.id,
+                tenant_name=tenant.name,
+                role=invitation.role,
+                invited_by=invitation.invited_by,
+                expires_at=invitation.expires_at,
+                created_at=invitation.created_at,
+            )
+            for invitation, tenant in rows
+        ]
 
     async def switch_tenant(
         self,
