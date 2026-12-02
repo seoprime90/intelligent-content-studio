@@ -16,6 +16,11 @@ from icpe.api.router import api_v1_router
 from icpe.config import get_settings
 from icpe.db import dispose_engine
 from icpe.repositories import EntityNotFoundError, ValidationConflictError
+from icpe.security.auth import (
+    PASSWORD_CHANGE_REQUIRED_CODE,
+    PASSWORD_CHANGE_REQUIRED_DETAIL,
+    PasswordChangeRequiredError,
+)
 
 _SENSITIVE_VALIDATION_FIELDS = frozenset(
     {
@@ -120,6 +125,18 @@ def create_app() -> FastAPI:
     @app.exception_handler(ValidationConflictError)
     async def conflict_handler(_req: Request, exc: ValidationConflictError) -> JSONResponse:
         return JSONResponse(status_code=status.HTTP_409_CONFLICT, content={"detail": str(exc)})
+
+    @app.exception_handler(PasswordChangeRequiredError)
+    async def password_change_required_handler(
+        _req: Request, _exc: PasswordChangeRequiredError
+    ) -> JSONResponse:
+        return JSONResponse(
+            status_code=status.HTTP_403_FORBIDDEN,
+            content={
+                "detail": PASSWORD_CHANGE_REQUIRED_DETAIL,
+                "code": PASSWORD_CHANGE_REQUIRED_CODE,
+            },
+        )
 
     @app.exception_handler(Exception)
     async def unhandled_exception_handler(_req: Request, _exc: Exception) -> JSONResponse:

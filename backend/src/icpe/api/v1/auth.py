@@ -23,6 +23,11 @@ from icpe.schemas.auth import (
     SwitchTenantResponse,
 )
 from icpe.schemas.tenants import PendingInvitationRead
+from icpe.security.auth import (
+    PASSWORD_CHANGE_REQUIRED_CODE,
+    PASSWORD_CHANGE_REQUIRED_DETAIL,
+    PasswordChangeRequiredError,
+)
 from icpe.security.csrf import (
     REFRESH_COOKIE_NAME,
     CsrfValidationError,
@@ -97,6 +102,12 @@ def handle_common_auth_exception(
             )
     if isinstance(exc, PasswordPolicyError):
         return _error_response(status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc))
+    if isinstance(exc, PasswordChangeRequiredError):
+        return _error_response(
+            status.HTTP_403_FORBIDDEN,
+            PASSWORD_CHANGE_REQUIRED_DETAIL,
+            code=PASSWORD_CHANGE_REQUIRED_CODE,
+        )
     if isinstance(exc, NoTenantMembershipError):
         return _error_response(status.HTTP_403_FORBIDDEN, str(exc))
     if isinstance(exc, RefreshRaceRetryError):

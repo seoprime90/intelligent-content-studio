@@ -1443,6 +1443,12 @@ async def test_two_owner_self_removals_serialize_on_real_postgresql(
             )
             assert len(remaining_before) == 2
             ids = [m.user_id for m in remaining_before]
+            # Provisioned Owner C starts with must_change_password=True; clear it so both
+            # owners can exercise concurrent PATCH self-demote/self-suspend serialization.
+            for uid in ids:
+                user_row = (await db.execute(select(User).where(User.id == uid))).scalar_one()
+                user_row.must_change_password = False
+            await db.commit()
         auth_p1 = {"Authorization": _bearer(keyring, ids[0], "owner", "ten_owners_auth04")}
         auth_p2 = {"Authorization": _bearer(keyring, ids[1], "owner", "ten_owners_auth04")}
         async with AsyncClient(

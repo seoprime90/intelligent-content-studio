@@ -1368,3 +1368,168 @@ async def test_refresh_outside_grace_window_or_ua_mismatch_revokes_family_and_ex
                 "/api/v1/auth/refresh", headers={CSRF_HEADER_NAME: csrf_2}
             )
             assert r_rt2_after.status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_must_change_password_enforcement_exceptions_and_cache_invalidation(
+    test_db_url: str,
+) -> None:
+    async with _multi_session_pg_app(test_db_url) as (_engine, factory, hasher, _limiter, app):
+        strong_hash = hasher._hasher.hash("TempPassword!123")
+        async with factory() as seed:
+            seed.add_all(
+                [
+                    Tenant(id="ten_mcp_1", name="MCP Tenant 1", status="active"),
+                    Tenant(id="ten_mcp_2", name="MCP Tenant 2", status="active"),
+                    Tenant(id="ten_mcp_3", name="MCP Tenant 3", status="active"),
+                ]
+            )
+            seed.add(
+                User(
+                    id="usr_mcp_api",
+                    email="mcp@example.com",
+                    display_name="MCP User",
+                    password_hash=strong_hash,
+                    status="active",
+                    must_change_password=True,
+                )
+            )
+            await seed.flush()
+            seed.add_all(
+                [
+                    TenantMembership(
+                        id="mem_mcp_1",
+                        user_id="usr_mcp_api",
+                        tenant_id="ten_mcp_1",
+                        role="owner",
+                        status="active",
+                        is_default=True,
+                    ),
+                    TenantMembership(
+                        id="mem_mcp_2",
+                        user_id="usr_mcp_api",
+                        tenant_id="ten_mcp_2",
+                        role="editor",
+                        status="active",
+                        is_default=False,
+                    ),
+                    TenantInvitation(
+                        id="inv_mcp_3",
+                        tenant_id="ten_mcp_3",
+                        user_id="usr_mcp_api",
+                        email="mcp@example.com",
+                        role="viewer",
+                        token_hash=sha256_hex("mcp-invite-tok"),
+                        expires_at=datetime.now(UTC) + timedelta(hours=1),
+                    ),
+                ]
+            )
+            await seed.commit()
+
+        transport = ASGITransport(app=app, client=("203.0.113.25", 5000))
+        async with AsyncClient(
+            transport=transport,
+            base_url=_TEST_ORIGIN,
+            headers={"Origin": _TEST_ORIGIN, "User-Agent": _DEFAULT_UA},
+        ) as client:
+            r_login = await client.post(
+                "/api/v1/auth/login",
+                json={"email": "mcp@example.com", "password": "TempPassword!123"},
+            )
+            assert r_login.status_code == 200
+            login_body = r_login.json()
+            assert login_body["user"]["must_change_password"] is True
+            access_tok = login_body["access_token"]
+            csrf_tok = client.cookies.get(CSRF_COOKIE_NAME)
+            assert csrf_tok
+
+            auth_headers = {"Authorization": f"Bearer {access_tok}"}
+
+            # Blocked endpoints (cache miss + cache hit + AuthService routes).
+            for _ in range(2):
+                r_sites = await client.get("/api/v1/sites", headers=auth_headers)
+                assert r_sites.status_code == 403
+                assert r_sites.json()["code"] == "password_change_required"
+
+            r_switch = await client.post(
+                "/api/v1/auth/switch-tenant",
+                json={"tenant_id": "ten_mcp_2"},
+                headers={**auth_headers, CSRF_HEADER_NAME: csrf_tok},
+            )
+            assert r_switch.status_code == 403
+            assert r_switch.json()["code"] == "password_change_required"
+
+            r_invites = await client.get("/api/v1/auth/invitations", headers=auth_headers)
+            assert r_invites.status_code == 403
+            assert r_invites.json()["code"] == "password_change_required"
+
+            r_accept = await client.post(
+                "/api/v1/tenants/invitations/inv_mcp_3/accept",
+                headers=auth_headers,
+            )
+            assert r_accept.status_code == 403
+            assert r_accept.json()["code"] == "password_change_required"
+
+            # Allowlisted endpoints remain accessible while must_change_password=True.
+            assert (await client.get("/api/v1/health")).status_code == 200
+            r_me = await client.get("/api/v1/auth/me", headers=auth_headers)
+            assert r_me.status_code == 200
+            assert r_me.json()["user"]["must_change_password"] is True
+
+            r_ref = await client.post("/api/v1/auth/refresh", headers={CSRF_HEADER_NAME: csrf_tok})
+            assert r_ref.status_code == 200
+            ref_tok = r_ref.json()["access_token"]
+            csrf_tok_2 = client.cookies.get(CSRF_COOKIE_NAME)
+            assert csrf_tok_2
+
+            # Logout and logout-all also remain allowed.
+            r_logout_all = await client.post(
+                "/api/v1/auth/logout-all",
+                headers={"Authorization": f"Bearer {ref_tok}"},
+            )
+            assert r_logout_all.status_code == 204
+
+            # Re-login, populate cache with must_change_password=True, then change password.
+            r_login_2 = await client.post(
+                "/api/v1/auth/login",
+                json={"email": "mcp@example.com", "password": "TempPassword!123"},
+            )
+            assert r_login_2.status_code == 200
+            tok_2 = r_login_2.json()["access_token"]
+            assert (
+                await client.get("/api/v1/sites", headers={"Authorization": f"Bearer {tok_2}"})
+            ).status_code == 403
+
+            r_pw = await client.post(
+                "/api/v1/auth/password/change",
+                json={
+                    "current_password": "TempPassword!123",
+                    "new_password": "NewStrongPassword!456",
+                },
+                headers={"Authorization": f"Bearer {tok_2}"},
+            )
+            assert r_pw.status_code == 204
+
+            # Login with new password -> cache invalidated & workspace access restored.
+            r_login_3 = await client.post(
+                "/api/v1/auth/login",
+                json={"email": "mcp@example.com", "password": "NewStrongPassword!456"},
+            )
+            assert r_login_3.status_code == 200
+            assert r_login_3.json()["user"]["must_change_password"] is False
+            tok_3 = r_login_3.json()["access_token"]
+            csrf_tok_3 = client.cookies.get(CSRF_COOKIE_NAME)
+            assert csrf_tok_3
+
+            assert (
+                await client.get("/api/v1/sites", headers={"Authorization": f"Bearer {tok_3}"})
+            ).status_code == 200
+            r_switch_ok = await client.post(
+                "/api/v1/auth/switch-tenant",
+                json={"tenant_id": "ten_mcp_2"},
+                headers={
+                    "Authorization": f"Bearer {tok_3}",
+                    CSRF_HEADER_NAME: csrf_tok_3,
+                },
+            )
+            assert r_switch_ok.status_code == 200
