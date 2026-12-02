@@ -1,7 +1,8 @@
-import { useState } from "react";
+import { useContext, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Activity, Cpu, Plus, RefreshCw, Settings2, ShieldCheck, Zap } from "lucide-react";
 import { useHydrated } from "@/hooks/use-hydrated";
+import { AuthContext } from "@/features/auth/AuthContext";
 import { isDemoModeAllowed } from "@/features/auth/demoPolicy";
 import { DemoBadge } from "@/components/common/DemoBadge";
 import { SectionCard } from "@/components/common/SectionCard";
@@ -69,15 +70,19 @@ const HEALTH_TONE: Record<string, "success" | "warning" | "danger" | "neutral"> 
 
 export function AiProvidersPanel() {
   const hydrated = useHydrated();
+  const auth = useContext(AuthContext);
+  const isAuthReady = auth
+    ? hydrated && auth.status === "authenticated" && !auth.mustChangePassword
+    : hydrated;
   const queryClient = useQueryClient();
   const healthQ = useQuery({
     queryKey: ["icpe", "health"],
     queryFn: () => icpeClient.health(),
-    enabled: hydrated,
+    enabled: isAuthReady,
     retry: false,
     staleTime: 20_000,
   });
-  const isLive = hydrated && healthQ.isSuccess && healthQ.data?.database === "ok";
+  const isLive = isAuthReady && healthQ.isSuccess && healthQ.data?.database === "ok";
 
   const providersQ = useQuery({
     queryKey: ["icpe", "ai", "providers"],
