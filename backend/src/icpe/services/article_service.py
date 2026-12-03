@@ -161,6 +161,21 @@ class ArticleService:
         project = await self._projects.get_project_for_update(
             db, tenant_id=tenant_id, project_id=project.id
         )
+        if project.approved_brief_id != approved_brief.id:
+            raise ValidationConflictError(
+                "Approved ContentBrief changed during article generation; please retry"
+            )
+        current_brief = await self._projects.get_brief(
+            db,
+            tenant_id=tenant_id,
+            project_id=project.id,
+            brief_id=approved_brief.id,
+        )
+        await db.refresh(current_brief)
+        if current_brief.status != "approved" or not current_brief.eligible_for_production:
+            raise ValidationConflictError(
+                "Source ContentBrief revision is no longer approved for production"
+            )
         next_version = await self._articles.get_next_version(
             db, tenant_id=tenant_id, project_id=project.id
         )

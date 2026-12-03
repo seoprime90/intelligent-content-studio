@@ -639,3 +639,110 @@ async def test_cp02_concurrent_article_edits_and_conflict_handling(
 
     versions = await asyncio.gather(_edit_in_tx("A"), _edit_in_tx("B"))
     assert sorted(versions) == [2, 3]
+
+
+@pytest.mark.asyncio
+async def test_generate_article_rejects_stale_approved_brief_after_ai_call(
+    api_client: AsyncClient, db_engine: AsyncEngine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tenant_id = "tenant-cp02-stale-brief"
+    factory = async_sessionmaker(bind=db_engine, expire_on_commit=False, autoflush=False)
+    async with factory() as session:
+        ids = await _seed_project(session, tenant_id, approve_brief=True)
+
+    headers = {"X-Tenant-Id": tenant_id}
+    await _enable_nine_router(api_client, headers)
+
+    class _ConcurrentBriefReplaceLLM(_MockArticleLLM):
+        def __init__(self, action: str) -> None:
+            super().__init__("success")
+            self._action = action
+
+        async def generate_text(
+            self,
+            *,
+            model_key: str,
+            system_prompt: str,
+            user_prompt: str,
+            json_mode: bool = False,
+            temperature: float = 0.2,
+            timeout_seconds: float = 20.0,
+        ) -> LLMTextResponse:
+            async with factory() as s:
+                proj = await s.get(ContentProject, ids["project_id"])
+                assert proj is not None
+                if self._action == "replace_with_v2":
+                    old_brief = await s.get(ContentBrief, ids["brief_id"])
+                    assert old_brief is not None
+                    old_brief.status = "superseded"
+                    old_brief.eligible_for_production = False
+                    v2 = ContentBrief(
+                        tenant_id=tenant_id,
+                        project_id=ids["project_id"],
+                        site_id=ids["site_id"],
+                        version=2,
+                        status="approved",
+                        eligible_for_production=True,
+                        brief_json=_valid_brief_payload("عنوان نسخه ۲"),
+                    )
+                    s.add(v2)
+                    await s.flush()
+                    proj.approved_brief_id = v2.id
+                    ids["brief_v2_id"] = v2.id
+                    await s.commit()
+                elif self._action == "revoke_v2":
+                    v2_brief = await s.get(ContentBrief, ids["brief_v2_id"])
+                    assert v2_brief is not None
+                    v2_brief.status = "draft"
+                    v2_brief.eligible_for_production = False
+                    await s.commit()
+            return await super().generate_text(
+                model_key=model_key,
+                system_prompt=system_prompt,
+                user_prompt=user_prompt,
+                json_mode=json_mode,
+                temperature=temperature,
+                timeout_seconds=timeout_seconds,
+            )
+
+    # Case 1: Approved brief replaced during in-flight AI call -> 409 Conflict
+    monkeypatch.setattr(
+        ProviderRegistry,
+        "build_adapter",
+        lambda _self, _p: _ConcurrentBriefReplaceLLM("replace_with_v2"),
+    )
+    res_replaced = await api_client.post(
+        f"/api/v1/projects/{ids['project_id']}/articles/generate",
+        headers=headers,
+    )
+    assert res_replaced.status_code == 409
+    assert "changed" in res_replaced.json()["detail"].lower()
+
+    # Case 2: Active approved brief revoked during in-flight AI call -> 409 Conflict
+    monkeypatch.setattr(
+        ProviderRegistry,
+        "build_adapter",
+        lambda _self, _p: _ConcurrentBriefReplaceLLM("revoke_v2"),
+    )
+    res_revoked = await api_client.post(
+        f"/api/v1/projects/{ids['project_id']}/articles/generate",
+        headers=headers,
+    )
+    assert res_revoked.status_code == 409
+    assert "no longer approved" in res_revoked.json()["detail"].lower()
+
+    # Verify zero articles were persisted for this project
+    async with factory() as session:
+        rows = (
+            (
+                await session.execute(
+                    select(Article).where(
+                        Article.tenant_id == tenant_id,
+                        Article.project_id == ids["project_id"],
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        assert rows == []

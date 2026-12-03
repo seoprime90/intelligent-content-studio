@@ -112,6 +112,7 @@ class ContentProjectRepository:
                 ContentProject.tenant_id == tenant_id,
             )
             .with_for_update()
+            .execution_options(populate_existing=True)
         )
         project = res.scalar_one_or_none()
         if project is None:
