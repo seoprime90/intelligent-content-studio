@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { Link } from "@tanstack/react-router";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { CheckCircle2, FolderKanban, Loader2, Plus, Send, Sparkles, XCircle } from "lucide-react";
 import { EmptyState } from "@/components/common/EmptyState";
@@ -393,6 +394,13 @@ function ProjectDetailPanel({
         actions={
           <div className="flex flex-wrap items-center gap-2">
             <StatusBadge tone={projMeta.tone}>{projMeta.label}</StatusBadge>
+            {project.approved_brief_id && (
+              <Button size="sm" variant="outline" asChild>
+                <Link to="/production" search={{ projectId: project.id } as never}>
+                  تولید مقاله (CP-02)
+                </Link>
+              </Button>
+            )}
             <Button
               size="sm"
               disabled={busyAction !== null}

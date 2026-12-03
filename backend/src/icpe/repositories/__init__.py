@@ -1,5 +1,6 @@
 """Repository package exports."""
 
+from icpe.repositories.articles import ArticleRepository
 from icpe.repositories.auth import AuthRepository
 from icpe.repositories.base import (
     EntityNotFoundError,
@@ -14,6 +15,7 @@ from icpe.repositories.projects import ContentProjectRepository
 from icpe.repositories.sites import SiteRepository
 
 __all__ = [
+    "ArticleRepository",
     "AuthRepository",
     "ContentPageRepository",
     "ContentProjectRepository",

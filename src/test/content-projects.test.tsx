@@ -14,6 +14,14 @@ import {
   type ContentProjectDetailDto,
 } from "@/lib/api/icpeClient";
 
+vi.mock("@tanstack/react-router", () => ({
+  Link: ({ children, to, ...props }: { children: ReactNode; to?: string }) => (
+    <a href={to ?? "#"} {...props}>
+      {children}
+    </a>
+  ),
+}));
+
 function makeAuthValue(): AuthContextValue {
   return {
     status: "authenticated",

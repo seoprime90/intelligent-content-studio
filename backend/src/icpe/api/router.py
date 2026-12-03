@@ -4,6 +4,7 @@ from fastapi import APIRouter
 
 from icpe.api.v1 import (
     ai,
+    articles,
     auth,
     clusters,
     health,
@@ -32,3 +33,4 @@ api_v1_router.include_router(intent.router)
 api_v1_router.include_router(clusters.router)
 api_v1_router.include_router(intelligence.router)
 api_v1_router.include_router(projects.router)
+api_v1_router.include_router(articles.router)

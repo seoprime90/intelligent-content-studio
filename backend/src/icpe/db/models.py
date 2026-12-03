@@ -518,6 +518,12 @@ class ContentProject(Base, TimestampMixin, TenantScopedMixin):
             name="fk_content_projects_approved_brief",
             use_alter=True,
         ),
+        ForeignKeyConstraint(
+            ["approved_article_id", "id", "tenant_id"],
+            ["articles.id", "articles.project_id", "articles.tenant_id"],
+            name="fk_content_projects_approved_article",
+            use_alter=True,
+        ),
         Index("ix_content_projects_tenant_site", "tenant_id", "site_id"),
     )
 
@@ -531,6 +537,7 @@ class ContentProject(Base, TimestampMixin, TenantScopedMixin):
     language: Mapped[str] = mapped_column(String(16), default="fa", nullable=False)
     created_by: Mapped[str | None] = mapped_column(String(128), nullable=True)
     approved_brief_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    approved_article_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
 
     keyword_links: Mapped[list[ContentProjectKeyword]] = relationship(
         back_populates="project",
@@ -541,6 +548,11 @@ class ContentProject(Base, TimestampMixin, TenantScopedMixin):
         back_populates="project",
         cascade="all, delete-orphan",
         foreign_keys="[ContentBrief.project_id]",
+    )
+    articles: Mapped[list[Article]] = relationship(
+        back_populates="project",
+        cascade="all, delete-orphan",
+        foreign_keys="[Article.project_id]",
     )
 
 
@@ -646,6 +658,84 @@ class ContentBrief(Base, TimestampMixin, TenantScopedMixin):
 
     project: Mapped[ContentProject] = relationship(
         back_populates="briefs", foreign_keys=[project_id]
+    )
+
+
+class Article(Base, TimestampMixin, TenantScopedMixin):
+    __tablename__ = "articles"
+    __table_args__ = (
+        UniqueConstraint("id", "project_id", "tenant_id", name="uq_articles_id_project_tenant"),
+        UniqueConstraint("project_id", "version", name="uq_articles_project_version"),
+        ForeignKeyConstraint(
+            ["project_id", "tenant_id", "site_id"],
+            [
+                "content_projects.id",
+                "content_projects.tenant_id",
+                "content_projects.site_id",
+            ],
+            name="fk_articles_project_tenant_site",
+            ondelete="CASCADE",
+        ),
+        ForeignKeyConstraint(
+            ["brief_id", "project_id", "tenant_id"],
+            [
+                "content_briefs.id",
+                "content_briefs.project_id",
+                "content_briefs.tenant_id",
+            ],
+            name="fk_articles_brief_project_tenant",
+            ondelete="RESTRICT",
+        ),
+        ForeignKeyConstraint(
+            ["site_id", "tenant_id"],
+            ["sites.id", "sites.tenant_id"],
+            name="fk_articles_site_tenant",
+            ondelete="CASCADE",
+        ),
+        Index("ix_articles_tenant_project", "tenant_id", "project_id"),
+    )
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True, default=lambda: new_id("art"))
+    project_id: Mapped[str] = mapped_column(
+        String(64),
+        ForeignKey("content_projects.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    site_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("sites.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    brief_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("content_briefs.id", ondelete="RESTRICT"), nullable=False, index=True
+    )
+    version: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    status: Mapped[str] = mapped_column(String(32), default="draft", nullable=False)
+    ready_for_handoff: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    title: Mapped[str] = mapped_column(String(400), nullable=False)
+    slug: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    excerpt: Mapped[str | None] = mapped_column(Text, nullable=True)
+    language: Mapped[str] = mapped_column(String(16), default="fa", nullable=False)
+    blocks_json: Mapped[list[Any]] = mapped_column(JSONVariant, default=list, nullable=False)
+    serialized_html: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    word_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+
+    ai_provider_name: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    ai_model_key: Mapped[str | None] = mapped_column(String(160), nullable=True)
+    ai_correlation_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    input_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    output_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    measured_cost_usd: Mapped[float | None] = mapped_column(Float, nullable=True)
+    estimated_cost_usd: Mapped[float | None] = mapped_column(Float, nullable=True)
+    cost_basis: Mapped[str] = mapped_column(String(32), default="unknown", nullable=False)
+
+    submitted_by: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    submitted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    reviewed_by: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    reviewed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    decision_note: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+    project: Mapped[ContentProject] = relationship(
+        back_populates="articles", foreign_keys=[project_id]
     )
 
 

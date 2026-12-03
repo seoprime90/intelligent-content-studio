@@ -1,27 +1,29 @@
 import { createFileRoute } from "@tanstack/react-router";
-import { PenLine } from "lucide-react";
-import { PlaceholderPage } from "@/components/common/PlaceholderPage";
+import { SiteProvider } from "@/features/keywords/SiteContext";
+import { ProductionPage } from "@/features/production/ProductionPage";
 
 export const Route = createFileRoute("/production")({
+  validateSearch: (search: Record<string, unknown>): { projectId?: string } =>
+    typeof search["projectId"] === "string" ? { projectId: search["projectId"] } : {},
   head: () => ({
     meta: [
       { title: "تولید محتوا | ICPE" },
-      { name: "description", content: "نگارش و ویرایش مقالات با کمک هوش مصنوعی." },
+      { name: "description", content: "تولید و ویرایش مقالات ساختاریافته از بریف تأییدشده." },
       { property: "og:title", content: "تولید محتوا | ICPE" },
-      { property: "og:description", content: "نگارش و ویرایش مقالات با کمک هوش مصنوعی." },
+      {
+        property: "og:description",
+        content: "تولید و ویرایش مقالات ساختاریافته از بریف تأییدشده.",
+      },
     ],
   }),
   component: Page,
 });
 
 function Page() {
+  const { projectId } = Route.useSearch();
   return (
-    <PlaceholderPage
-      title="تولید محتوا"
-      description="نگارش و ویرایش مقالات با کمک هوش مصنوعی."
-      icon={PenLine}
-      capabilities={["تولید پیش\u200cنویس با عامل\u200cها", "ویرایشگر فارسی", "بازبینی و تأیید"]}
-      dependsOn={["ICPE API", "LangGraph", "9Router"]}
-    />
+    <SiteProvider>
+      <ProductionPage initialProjectId={projectId} />
+    </SiteProvider>
   );
 }
