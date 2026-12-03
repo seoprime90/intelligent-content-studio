@@ -693,6 +693,12 @@ class Article(Base, TimestampMixin, TenantScopedMixin):
             ondelete="CASCADE",
         ),
         Index("ix_articles_tenant_project", "tenant_id", "project_id"),
+        Index(
+            "uq_articles_one_ready_per_project",
+            "project_id",
+            unique=True,
+            postgresql_where=text("ready_for_handoff IS TRUE"),
+        ),
     )
 
     id: Mapped[str] = mapped_column(String(64), primary_key=True, default=lambda: new_id("art"))

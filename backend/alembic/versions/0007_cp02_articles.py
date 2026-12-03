@@ -92,6 +92,13 @@ def upgrade() -> None:
     op.create_index("ix_articles_site_id", "articles", ["site_id"])
     op.create_index("ix_articles_brief_id", "articles", ["brief_id"])
     op.create_index("ix_articles_tenant_project", "articles", ["tenant_id", "project_id"])
+    op.create_index(
+        "uq_articles_one_ready_per_project",
+        "articles",
+        ["project_id"],
+        unique=True,
+        postgresql_where=sa.text("ready_for_handoff IS TRUE"),
+    )
 
     op.add_column(
         "content_projects",
@@ -151,6 +158,7 @@ def downgrade() -> None:
     )
     op.drop_column("content_projects", "approved_article_id")
 
+    op.drop_index("uq_articles_one_ready_per_project", table_name="articles")
     op.drop_index("ix_articles_tenant_project", table_name="articles")
     op.drop_index("ix_articles_brief_id", table_name="articles")
     op.drop_index("ix_articles_site_id", table_name="articles")

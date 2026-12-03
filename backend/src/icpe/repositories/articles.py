@@ -4,15 +4,28 @@ from __future__ import annotations
 
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from icpe.db.models import Article
-from icpe.repositories.base import EntityNotFoundError
+from icpe.repositories.base import EntityNotFoundError, ValidationConflictError
 
 
 class ArticleRepository:
     """All queries strictly scoped by tenant_id."""
+
+    async def get_next_version(
+        self, session: AsyncSession, *, tenant_id: str, project_id: str
+    ) -> int:
+        res = await session.execute(
+            select(func.coalesce(func.max(Article.version), 0)).where(
+                Article.tenant_id == tenant_id,
+                Article.project_id == project_id,
+            )
+        )
+        current_max = int(res.scalar_one())
+        return current_max + 1
 
     async def list_articles(
         self, session: AsyncSession, *, tenant_id: str, project_id: str
@@ -92,5 +105,10 @@ class ArticleRepository:
             cost_basis=cost_basis,
         )
         session.add(article)
-        await session.flush()
+        try:
+            await session.flush()
+        except IntegrityError as exc:
+            raise ValidationConflictError(
+                "Concurrent article revision or handoff conflict; please retry"
+            ) from exc
         return article

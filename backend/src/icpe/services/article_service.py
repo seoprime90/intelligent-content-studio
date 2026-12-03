@@ -85,11 +85,6 @@ class ArticleService:
         primary_kws = [kw.display_keyword for link, kw in kw_links if link.role == "primary"]
         secondary_kws = [kw.display_keyword for link, kw in kw_links if link.role != "primary"]
 
-        existing_articles = await self._articles.list_articles(
-            db, tenant_id=tenant_id, project_id=project.id
-        )
-        next_version = (existing_articles[0].version + 1) if existing_articles else 1
-
         task_key = (
             "persian_article_generation" if project.language == "fa" else "content_generation"
         )
@@ -162,6 +157,14 @@ class ArticleService:
         )
         usage_rec = usage_res.scalar_one_or_none()
 
+        # Lock parent project row after external AI call to serialize version allocation
+        project = await self._projects.get_project_for_update(
+            db, tenant_id=tenant_id, project_id=project.id
+        )
+        next_version = await self._articles.get_next_version(
+            db, tenant_id=tenant_id, project_id=project.id
+        )
+
         article = await self._articles.create_article(
             db,
             tenant_id=tenant_id,
@@ -217,14 +220,15 @@ class ArticleService:
         actor: str,
     ) -> Article:
         """Create a new immutable draft article revision without mutating previous revisions."""
-        project = await self._projects.get_project(db, tenant_id=tenant_id, project_id=project_id)
+        project = await self._projects.get_project_for_update(
+            db, tenant_id=tenant_id, project_id=project_id
+        )
         source = await self._articles.get_article(
             db, tenant_id=tenant_id, project_id=project.id, article_id=article_id
         )
-        existing_articles = await self._articles.list_articles(
+        next_version = await self._articles.get_next_version(
             db, tenant_id=tenant_id, project_id=project.id
         )
-        next_version = (existing_articles[0].version + 1) if existing_articles else 1
 
         blocks_dicts = [b.model_dump() for b in body.blocks]
         serialized = serialize_gutenberg_blocks(body.blocks)
@@ -318,7 +322,9 @@ class ArticleService:
         note: str | None,
         actor: str,
     ) -> Article:
-        project = await self._projects.get_project(db, tenant_id=tenant_id, project_id=project_id)
+        project = await self._projects.get_project_for_update(
+            db, tenant_id=tenant_id, project_id=project_id
+        )
         article = await self._articles.get_article(
             db, tenant_id=tenant_id, project_id=project.id, article_id=article_id
         )
@@ -328,12 +334,6 @@ class ArticleService:
                 f"(current: '{article.status}')"
             )
 
-        article.status = decision
-        article.ready_for_handoff = decision == "approved"
-        article.reviewed_by = actor
-        article.reviewed_at = utcnow()
-        article.decision_note = note.strip() if note and note.strip() else None
-
         if decision == "approved":
             existing_articles = await self._articles.list_articles(
                 db, tenant_id=tenant_id, project_id=project.id
@@ -341,12 +341,19 @@ class ArticleService:
             for other in existing_articles:
                 if other.id != article.id and other.ready_for_handoff:
                     other.ready_for_handoff = False
+            await db.flush()
             project.approved_article_id = article.id
             evt_type = DomainEventType.CONTENT_ARTICLE_APPROVED
         else:
             if project.approved_article_id == article.id:
                 project.approved_article_id = None
             evt_type = DomainEventType.CONTENT_ARTICLE_REJECTED
+
+        article.status = decision
+        article.ready_for_handoff = decision == "approved"
+        article.reviewed_by = actor
+        article.reviewed_at = utcnow()
+        article.decision_note = note.strip() if note and note.strip() else None
 
         await db.flush()
         await event_bus.publish(

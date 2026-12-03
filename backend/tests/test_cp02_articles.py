@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from typing import Any
 
@@ -20,11 +21,19 @@ from icpe.ai.contracts import (
 )
 from icpe.ai.exceptions import AIProviderError
 from icpe.ai.registry import ProviderRegistry
+from icpe.ai.router import TaskRouter
 from icpe.db.ai_models import AIUsageRecord
 from icpe.db.models import Article, ContentBrief, ContentProject
-from icpe.repositories import KeywordRepository, SiteRepository
-from icpe.schemas.articles import HeadingBlock, ParagraphBlock
+from icpe.repositories import (
+    ArticleRepository,
+    ContentProjectRepository,
+    KeywordRepository,
+    SiteRepository,
+    ValidationConflictError,
+)
+from icpe.schemas.articles import ArticleUpdateRequest, HeadingBlock, ParagraphBlock
 from icpe.security import CredentialVault, TenantContext, get_tenant_context
+from icpe.services.article_service import ArticleService
 from icpe.services.gutenberg import compute_word_count, serialize_gutenberg_blocks
 
 
@@ -387,6 +396,28 @@ async def test_cp02_article_generation_immutable_revisions_approval_and_cost(
         assert v3_row.ready_for_handoff is True
         assert proj_row.approved_article_id == v3["id"]
 
+    # 5b. Submitting and rejecting older v1 preserves approved v3 pointer & ready_for_handoff
+    sub_v1 = await api_client.post(
+        f"/api/v1/projects/{project_id}/articles/{v1['id']}/submit", headers=headers
+    )
+    assert sub_v1.status_code == 200
+    rej_v1 = await api_client.post(
+        f"/api/v1/projects/{project_id}/articles/{v1['id']}/decide",
+        json={"decision": "rejected", "note": "نسخه قدیمی رد شد"},
+        headers=headers,
+    )
+    assert rej_v1.status_code == 200
+    assert rej_v1.json()["status"] == "rejected"
+    assert rej_v1.json()["ready_for_handoff"] is False
+
+    async with factory() as session:
+        v3_after = await session.get(Article, v3["id"])
+        proj_after = await session.get(ContentProject, project_id)
+        assert v3_after is not None and proj_after is not None
+        assert v3_after.status == "approved"
+        assert v3_after.ready_for_handoff is True
+        assert proj_after.approved_article_id == v3["id"]
+
     # 6. Unavailable usage/cost remains unknown
     monkeypatch.setattr(
         ProviderRegistry, "build_adapter", lambda _self, _p: _MockArticleLLM("no_usage")
@@ -488,5 +519,123 @@ async def test_cp02_tenant_isolation_rbac_and_composite_fks(
                 },
             )
         ).status_code == 403
+        assert (
+            await api_client.post(
+                f"/api/v1/projects/{ids_a['project_id']}/articles/{art_a_id}/submit"
+            )
+        ).status_code == 403
+        assert (
+            await api_client.post(
+                f"/api/v1/projects/{ids_a['project_id']}/articles/{art_a_id}/decide",
+                json={"decision": "approved"},
+            )
+        ).status_code == 403
     finally:
         app.dependency_overrides.pop(get_tenant_context, None)
+
+    # Same editor can submit & approve per ICPE EDITOR_ROLES policy
+    app.dependency_overrides[get_tenant_context] = lambda: TenantContext(
+        tenant_id="tenant-art-a", actor="editor-1", role="editor", user_id="editor-1"
+    )
+    try:
+        sub_ed = await api_client.post(
+            f"/api/v1/projects/{ids_a['project_id']}/articles/{art_a_id}/submit"
+        )
+        assert sub_ed.status_code == 200
+        app_ed = await api_client.post(
+            f"/api/v1/projects/{ids_a['project_id']}/articles/{art_a_id}/decide",
+            json={"decision": "approved"},
+        )
+        assert app_ed.status_code == 200
+        assert app_ed.json()["ready_for_handoff"] is True
+    finally:
+        app.dependency_overrides.pop(get_tenant_context, None)
+
+
+@pytest.mark.asyncio
+async def test_cp02_concurrent_article_edits_and_conflict_handling(
+    db_engine: AsyncEngine,
+) -> None:
+    tenant_id = "tenant-cp02-conc"
+    factory = async_sessionmaker(bind=db_engine, expire_on_commit=False, autoflush=False)
+    async with factory() as session:
+        ids = await _seed_project(session, tenant_id, approve_brief=True)
+        art_repo = ArticleRepository()
+        v1 = await art_repo.create_article(
+            session,
+            tenant_id=tenant_id,
+            project_id=ids["project_id"],
+            site_id=ids["site_id"],
+            brief_id=ids["brief_id"],
+            version=1,
+            title="Base v1",
+            slug=None,
+            excerpt=None,
+            language="fa",
+            blocks_json=[{"type": "core/paragraph", "content": "اول"}],
+            serialized_html="<!-- wp:paragraph -->\n<p>اول</p>\n<!-- /wp:paragraph -->",
+            word_count=1,
+            ai_provider_name=None,
+            ai_model_key=None,
+            ai_correlation_id=None,
+            input_tokens=None,
+            output_tokens=None,
+            measured_cost_usd=None,
+            estimated_cost_usd=None,
+            cost_basis="unknown",
+        )
+        await session.commit()
+        v1_id = v1.id
+
+        # Duplicate version insert raises controlled ValidationConflictError (not IntegrityError)
+        with pytest.raises(ValidationConflictError):
+            async with session.begin_nested():
+                await art_repo.create_article(
+                    session,
+                    tenant_id=tenant_id,
+                    project_id=ids["project_id"],
+                    site_id=ids["site_id"],
+                    brief_id=ids["brief_id"],
+                    version=1,
+                    title="Dup v1",
+                    slug=None,
+                    excerpt=None,
+                    language="fa",
+                    blocks_json=[{"type": "core/paragraph", "content": "تکراری"}],
+                    serialized_html="",
+                    word_count=1,
+                    ai_provider_name=None,
+                    ai_model_key=None,
+                    ai_correlation_id=None,
+                    input_tokens=None,
+                    output_tokens=None,
+                    measured_cost_usd=None,
+                    estimated_cost_usd=None,
+                    cost_basis="unknown",
+                )
+
+    # Simultaneous edits across two independent PostgreSQL sessions serialize cleanly
+    svc = ArticleService(
+        project_repo=ContentProjectRepository(),
+        article_repo=ArticleRepository(),
+        task_router=TaskRouter.__new__(TaskRouter),
+    )
+
+    async def _edit_in_tx(label: str) -> int:
+        async with factory() as s:
+            created = await svc.update_article(
+                s,
+                tenant_id=tenant_id,
+                project_id=ids["project_id"],
+                article_id=v1_id,
+                body=ArticleUpdateRequest(
+                    title=f"Concurrent {label}",
+                    blocks=[ParagraphBlock(content=f"متن {label}")],
+                ),
+                actor=f"editor-{label}",
+            )
+            await s.commit()
+            return created.version
+
+    versions = await asyncio.gather(_edit_in_tx("A"), _edit_in_tx("B"))
+    assert sorted(versions) == [2, 3]
