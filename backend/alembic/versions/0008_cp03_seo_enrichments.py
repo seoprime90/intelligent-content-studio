@@ -170,6 +170,7 @@ def upgrade() -> None:
 
     for tbl in ("trusted_external_sources", "article_seo_enrichments"):
         op.execute(f"ALTER TABLE {tbl} ENABLE ROW LEVEL SECURITY;")
+        op.execute(f"ALTER TABLE {tbl} FORCE ROW LEVEL SECURITY;")
         op.execute(
             f"""
             CREATE POLICY {tbl}_tenant_isolation ON {tbl}
@@ -178,22 +179,95 @@ def upgrade() -> None:
             WITH CHECK (tenant_id = NULLIF(current_setting('app.current_tenant_id', true), ''));
             """
         )
-        op.execute(
-            f"""
-            DO $$
-            BEGIN
-                IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'icpe_app_runtime') THEN
-                    GRANT SELECT, INSERT, UPDATE, DELETE ON {tbl} TO icpe_app_runtime;
+
+    op.execute(
+        """
+        DO $$
+        BEGIN
+            IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'icpe_app_runtime') THEN
+                GRANT SELECT, INSERT, UPDATE, DELETE
+                    ON trusted_external_sources TO icpe_app_runtime;
+                GRANT SELECT, INSERT, UPDATE ON article_seo_enrichments TO icpe_app_runtime;
+            END IF;
+            IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'icpe_mcp_readonly') THEN
+                GRANT SELECT ON trusted_external_sources TO icpe_mcp_readonly;
+                GRANT SELECT ON article_seo_enrichments TO icpe_mcp_readonly;
+            END IF;
+        END $$;
+        """
+    )
+
+    op.execute(
+        """
+        CREATE OR REPLACE FUNCTION prevent_article_seo_enrichment_mutation()
+        RETURNS TRIGGER AS $$
+        BEGIN
+            IF TG_OP = 'DELETE' THEN
+                IF EXISTS (SELECT 1 FROM articles WHERE id = OLD.article_id) THEN
+                    RAISE EXCEPTION
+                        'article_seo_enrichments revisions are immutable and cannot be deleted'
+                        USING ERRCODE = '42501';
                 END IF;
-                IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'icpe_mcp_readonly') THEN
-                    GRANT SELECT ON {tbl} TO icpe_mcp_readonly;
-                END IF;
-            END $$;
-            """
-        )
+                RETURN OLD;
+            END IF;
+
+            IF (
+                NEW.id IS DISTINCT FROM OLD.id
+                OR NEW.tenant_id IS DISTINCT FROM OLD.tenant_id
+                OR NEW.project_id IS DISTINCT FROM OLD.project_id
+                OR NEW.site_id IS DISTINCT FROM OLD.site_id
+                OR NEW.article_id IS DISTINCT FROM OLD.article_id
+                OR NEW.version IS DISTINCT FROM OLD.version
+                OR NEW.created_at IS DISTINCT FROM OLD.created_at
+                OR NEW.seo_title IS DISTINCT FROM OLD.seo_title
+                OR NEW.meta_description IS DISTINCT FROM OLD.meta_description
+                OR NEW.slug IS DISTINCT FROM OLD.slug
+                OR NEW.canonical_url IS DISTINCT FROM OLD.canonical_url
+                OR NEW.robots_json IS DISTINCT FROM OLD.robots_json
+                OR NEW.focus_keyword IS DISTINCT FROM OLD.focus_keyword
+                OR NEW.secondary_keywords_json IS DISTINCT FROM OLD.secondary_keywords_json
+                OR NEW.internal_links_json IS DISTINCT FROM OLD.internal_links_json
+                OR NEW.external_links_json IS DISTINCT FROM OLD.external_links_json
+                OR NEW.schema_json IS DISTINCT FROM OLD.schema_json
+                OR NEW.rank_math_payload_json IS DISTINCT FROM OLD.rank_math_payload_json
+                OR NEW.seo_score IS DISTINCT FROM OLD.seo_score
+                OR NEW.validation_results_json IS DISTINCT FROM OLD.validation_results_json
+                OR NEW.validation_passed IS DISTINCT FROM OLD.validation_passed
+                OR NEW.ai_provider_name IS DISTINCT FROM OLD.ai_provider_name
+                OR NEW.ai_model_key IS DISTINCT FROM OLD.ai_model_key
+                OR NEW.ai_correlation_id IS DISTINCT FROM OLD.ai_correlation_id
+                OR NEW.input_tokens IS DISTINCT FROM OLD.input_tokens
+                OR NEW.output_tokens IS DISTINCT FROM OLD.output_tokens
+                OR NEW.measured_cost_usd IS DISTINCT FROM OLD.measured_cost_usd
+                OR NEW.estimated_cost_usd IS DISTINCT FROM OLD.estimated_cost_usd
+                OR NEW.cost_basis IS DISTINCT FROM OLD.cost_basis
+            ) THEN
+                RAISE EXCEPTION
+                    'Immutable SEO revision fields in article_seo_enrichments cannot be modified'
+                    USING ERRCODE = '42501';
+            END IF;
+
+            RETURN NEW;
+        END;
+        $$ LANGUAGE plpgsql;
+        """
+    )
+    op.execute(
+        """
+        CREATE TRIGGER trg_article_seo_enrichments_immutable
+        BEFORE UPDATE OR DELETE ON article_seo_enrichments
+        FOR EACH ROW
+        EXECUTE FUNCTION prevent_article_seo_enrichment_mutation();
+        """
+    )
 
 
 def downgrade() -> None:
+    op.execute(
+        "DROP TRIGGER IF EXISTS trg_article_seo_enrichments_immutable ON article_seo_enrichments;"
+    )
+    op.execute("DROP FUNCTION IF EXISTS prevent_article_seo_enrichment_mutation();")
+
     for tbl in ("article_seo_enrichments", "trusted_external_sources"):
         op.execute(
             f"""
@@ -209,6 +283,7 @@ def downgrade() -> None:
             """
         )
         op.execute(f"DROP POLICY IF EXISTS {tbl}_tenant_isolation ON {tbl};")
+        op.execute(f"ALTER TABLE {tbl} NO FORCE ROW LEVEL SECURITY;")
         op.execute(f"ALTER TABLE {tbl} DISABLE ROW LEVEL SECURITY;")
 
     op.drop_constraint("fk_content_projects_approved_seo", "content_projects", type_="foreignkey")

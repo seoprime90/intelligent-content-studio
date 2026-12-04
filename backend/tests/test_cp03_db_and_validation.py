@@ -12,7 +12,7 @@ from alembic import command
 from alembic.config import Config
 from sqlalchemy import select, text
 from sqlalchemy.engine import make_url
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
@@ -420,8 +420,9 @@ async def test_cp03_alembic_0008_rls_and_downgrade_cycle() -> None:
         command.upgrade(cfg, "head")
 
         engine = create_async_engine(mig_async_url)
+        rls_role = "icpe_cp03_rls_tester"
         try:
-            async with engine.connect() as conn:
+            async with engine.begin() as conn:
                 rls_rows = (
                     await conn.execute(
                         text(
@@ -458,7 +459,260 @@ async def test_cp03_alembic_0008_rls_and_downgrade_cycle() -> None:
                         "ALL",
                     ),
                 }
+
+                # Verify FORCE ROW LEVEL SECURITY is enabled on both tables
+                force_rows = (
+                    await conn.execute(
+                        text(
+                            "SELECT relname, relforcerowsecurity FROM pg_class "
+                            "WHERE relname IN "
+                            "('article_seo_enrichments', 'trusted_external_sources')"
+                        )
+                    )
+                ).all()
+                assert {r[0]: r[1] for r in force_rows} == {
+                    "article_seo_enrichments": True,
+                    "trusted_external_sources": True,
+                }
+
+                # Create isolated non-owner NOBYPASSRLS role with exact runtime privileges
+                await conn.execute(
+                    text(
+                        f"DO $$ BEGIN "
+                        f"IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{rls_role}') "
+                        f"THEN CREATE ROLE {rls_role} NOSUPERUSER NOCREATEDB NOCREATEROLE "
+                        f"NOBYPASSRLS; END IF; END $$;"
+                    )
+                )
+                for grant_sql in (
+                    f"GRANT USAGE ON SCHEMA public TO {rls_role}",
+                    f"GRANT SELECT ON sites, content_projects, articles TO {rls_role}",
+                    (
+                        f"GRANT SELECT, INSERT, UPDATE, DELETE "
+                        f"ON trusted_external_sources TO {rls_role}"
+                    ),
+                    f"GRANT SELECT, INSERT, UPDATE ON article_seo_enrichments TO {rls_role}",
+                ):
+                    await conn.execute(text(grant_sql))
+
+                # Verify icpe_app_runtime (if present) lacks DELETE on article_seo_enrichments
+                has_runtime = (
+                    await conn.execute(
+                        text("SELECT 1 FROM pg_roles WHERE rolname = 'icpe_app_runtime'")
+                    )
+                ).scalar_one_or_none()
+                if has_runtime:
+                    privs = (
+                        await conn.execute(
+                            text(
+                                "SELECT has_table_privilege('icpe_app_runtime', "
+                                "'article_seo_enrichments', 'DELETE'), "
+                                "rolbypassrls FROM pg_roles WHERE rolname = 'icpe_app_runtime'"
+                            )
+                        )
+                    ).one()
+                    assert privs[0] is False
+                    assert privs[1] is False
+
+            # Seed Tenant A and Tenant B data in separate tenant-scoped sessions
+            mig_factory = async_sessionmaker(bind=engine, expire_on_commit=False, autoflush=False)
+            async with mig_factory() as s_a:
+                await s_a.execute(text("SET LOCAL app.current_tenant_id = 'tenant-rls-a'"))
+                ids_a = await _seed_article_graph(s_a, "tenant-rls-a")
+            async with mig_factory() as s_b:
+                await s_b.execute(text("SET LOCAL app.current_tenant_id = 'tenant-rls-b'"))
+                ids_b = await _seed_article_graph(s_b, "tenant-rls-b")
+
+            seo_repo = SeoEnrichmentRepository()
+            src_repo = TrustedSourceRepository()
+            async with mig_factory() as s_a:
+                await s_a.execute(text("SET LOCAL app.current_tenant_id = 'tenant-rls-a'"))
+                seo_a = await seo_repo.create_enrichment(
+                    s_a,
+                    tenant_id="tenant-rls-a",
+                    project_id=ids_a["project_id"],
+                    site_id=ids_a["site_id"],
+                    article_id=ids_a["article_id"],
+                    version=1,
+                    seo_title="عنوان سئو الف",
+                    meta_description="توضیحات الف",
+                    slug="slug-a",
+                    canonical_url=None,
+                    robots_json={"index": True, "follow": True},
+                    focus_keyword="کلیدواژه الف",
+                    secondary_keywords_json=[],
+                    internal_links_json=[],
+                    external_links_json=[],
+                    schema_json={"@context": "https://schema.org", "@graph": []},
+                    rank_math_payload_json={},
+                    seo_score=80,
+                    validation_results_json=[],
+                    validation_passed=True,
+                )
+                src_a = await src_repo.create_source(
+                    s_a,
+                    tenant_id="tenant-rls-a",
+                    site_id=ids_a["site_id"],
+                    domain="example-a.ir",
+                    label="Source A",
+                )
+                await s_a.commit()
+
+            async with mig_factory() as s_b:
+                await s_b.execute(text("SET LOCAL app.current_tenant_id = 'tenant-rls-b'"))
+                seo_b = await seo_repo.create_enrichment(
+                    s_b,
+                    tenant_id="tenant-rls-b",
+                    project_id=ids_b["project_id"],
+                    site_id=ids_b["site_id"],
+                    article_id=ids_b["article_id"],
+                    version=1,
+                    seo_title="عنوان سئو ب",
+                    meta_description="توضیحات ب",
+                    slug="slug-b",
+                    canonical_url=None,
+                    robots_json={"index": True, "follow": True},
+                    focus_keyword="کلیدواژه ب",
+                    secondary_keywords_json=[],
+                    internal_links_json=[],
+                    external_links_json=[],
+                    schema_json={"@context": "https://schema.org", "@graph": []},
+                    rank_math_payload_json={},
+                    seo_score=85,
+                    validation_results_json=[],
+                    validation_passed=True,
+                )
+                src_b = await src_repo.create_source(
+                    s_b,
+                    tenant_id="tenant-rls-b",
+                    site_id=ids_b["site_id"],
+                    domain="example-b.ir",
+                    label="Source B",
+                )
+                await s_b.commit()
+
+            # Enforce immutability & live RLS as non-owner NOBYPASSRLS role in Tenant A context
+            async with engine.begin() as conn:
+                await conn.execute(text(f"SET LOCAL ROLE {rls_role}"))
+                await conn.execute(text("SET LOCAL app.current_tenant_id = 'tenant-rls-a'"))
+
+                # 1. Tenant A sees only Tenant A rows
+                visible_seo = (
+                    (await conn.execute(text("SELECT id FROM article_seo_enrichments")))
+                    .scalars()
+                    .all()
+                )
+                assert visible_seo == [seo_a.id]
+                visible_src = (
+                    (await conn.execute(text("SELECT id FROM trusted_external_sources")))
+                    .scalars()
+                    .all()
+                )
+                assert visible_src == [src_a.id]
+
+                # 2. Tenant A cannot insert rows for Tenant B
+                with pytest.raises(DBAPIError):
+                    async with conn.begin_nested():
+                        await conn.execute(
+                            text(
+                                "INSERT INTO trusted_external_sources "
+                                "(id, tenant_id, site_id, domain, label, category, language, "
+                                "is_active, created_at, updated_at) "
+                                "VALUES ('tes_bad', 'tenant-rls-b', NULL, 'bad.ir', 'Bad', "
+                                "'general', 'fa', true, now(), now())"
+                            )
+                        )
+
+                with pytest.raises(DBAPIError):
+                    async with conn.begin_nested():
+                        await conn.execute(
+                            text(
+                                "INSERT INTO article_seo_enrichments "
+                                "(id, tenant_id, project_id, site_id, article_id, version, "
+                                "status, ready_for_handoff, seo_title, meta_description, slug, "
+                                "robots_json, focus_keyword, secondary_keywords_json, "
+                                "internal_links_json, external_links_json, schema_json, "
+                                "rank_math_payload_json, seo_score, validation_results_json, "
+                                "validation_passed, cost_basis, created_at, updated_at) "
+                                "VALUES ('seo_bad', 'tenant-rls-b', :p, :s, :a, 2, 'draft', "
+                                "false, 'x', 'y', 'z', '{}', 'k', '[]', '[]', '[]', '{}', '{}', "
+                                "0, '[]', false, 'unknown', now(), now())"
+                            ),
+                            {
+                                "p": ids_b["project_id"],
+                                "s": ids_b["site_id"],
+                                "a": ids_b["article_id"],
+                            },
+                        )
+
+                # 3. Tenant A cannot update Tenant B rows
+                upd_other_seo = await conn.execute(
+                    text("UPDATE article_seo_enrichments SET status = 'rejected' WHERE id = :id"),
+                    {"id": seo_b.id},
+                )
+                assert upd_other_seo.rowcount == 0
+                upd_other_src = await conn.execute(
+                    text("UPDATE trusted_external_sources SET label = 'hacked' WHERE id = :id"),
+                    {"id": src_b.id},
+                )
+                assert upd_other_src.rowcount == 0
+
+                # 4. Tenant A can update its own mutable trusted source
+                upd_own_src = await conn.execute(
+                    text("UPDATE trusted_external_sources SET label = 'Source A+' WHERE id = :id"),
+                    {"id": src_a.id},
+                )
+                assert upd_own_src.rowcount == 1
+
+                # 5. Immutability: Tenant A cannot modify immutable SEO fields or delete revisions
+                with pytest.raises(DBAPIError):
+                    async with conn.begin_nested():
+                        await conn.execute(
+                            text(
+                                "UPDATE article_seo_enrichments "
+                                "SET seo_title = 'tampered' WHERE id = :id"
+                            ),
+                            {"id": seo_a.id},
+                        )
+                with pytest.raises(DBAPIError):
+                    async with conn.begin_nested():
+                        await conn.execute(
+                            text(
+                                "UPDATE article_seo_enrichments "
+                                "SET schema_json = '{}' WHERE id = :id"
+                            ),
+                            {"id": seo_a.id},
+                        )
+                with pytest.raises(DBAPIError):
+                    async with conn.begin_nested():
+                        await conn.execute(
+                            text("DELETE FROM article_seo_enrichments WHERE id = :id"),
+                            {"id": seo_a.id},
+                        )
+
+                # 6. Permitted workflow/audit transition succeeds on own row
+                upd_workflow = await conn.execute(
+                    text(
+                        "UPDATE article_seo_enrichments "
+                        "SET status = 'approved', ready_for_handoff = true, "
+                        "reviewed_by = 'editor-1', decision_note = 'approved' "
+                        "WHERE id = :id"
+                    ),
+                    {"id": seo_a.id},
+                )
+                assert upd_workflow.rowcount == 1
         finally:
+            async with engine.begin() as conn:
+                await conn.execute(
+                    text(
+                        f"DO $$ BEGIN "
+                        f"IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{rls_role}') THEN "
+                        f"REVOKE ALL PRIVILEGES ON ALL TABLES IN SCHEMA public FROM {rls_role}; "
+                        f"REVOKE USAGE ON SCHEMA public FROM {rls_role}; "
+                        f"DROP ROLE {rls_role}; "
+                        f"END IF; END $$;"
+                    )
+                )
             await engine.dispose()
 
         command.downgrade(cfg, "0007_cp02_articles")
