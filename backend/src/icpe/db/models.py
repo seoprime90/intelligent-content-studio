@@ -524,6 +524,17 @@ class ContentProject(Base, TimestampMixin, TenantScopedMixin):
             name="fk_content_projects_approved_article",
             use_alter=True,
         ),
+        ForeignKeyConstraint(
+            ["approved_seo_enrichment_id", "approved_article_id", "id", "tenant_id"],
+            [
+                "article_seo_enrichments.id",
+                "article_seo_enrichments.article_id",
+                "article_seo_enrichments.project_id",
+                "article_seo_enrichments.tenant_id",
+            ],
+            name="fk_content_projects_approved_seo",
+            use_alter=True,
+        ),
         Index("ix_content_projects_tenant_site", "tenant_id", "site_id"),
     )
 
@@ -538,6 +549,7 @@ class ContentProject(Base, TimestampMixin, TenantScopedMixin):
     created_by: Mapped[str | None] = mapped_column(String(128), nullable=True)
     approved_brief_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
     approved_article_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    approved_seo_enrichment_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
 
     keyword_links: Mapped[list[ContentProjectKeyword]] = relationship(
         back_populates="project",
@@ -742,6 +754,151 @@ class Article(Base, TimestampMixin, TenantScopedMixin):
 
     project: Mapped[ContentProject] = relationship(
         back_populates="articles", foreign_keys=[project_id]
+    )
+    seo_enrichments: Mapped[list[ArticleSeoEnrichment]] = relationship(
+        back_populates="article",
+        cascade="all, delete-orphan",
+        foreign_keys="[ArticleSeoEnrichment.article_id]",
+    )
+
+
+class TrustedExternalSource(Base, TimestampMixin, TenantScopedMixin):
+    __tablename__ = "trusted_external_sources"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["site_id", "tenant_id"],
+            ["sites.id", "sites.tenant_id"],
+            name="fk_trusted_sources_site_tenant",
+            ondelete="CASCADE",
+        ),
+        Index("ix_trusted_sources_tenant_site", "tenant_id", "site_id"),
+        Index(
+            "uq_trusted_sources_site_domain",
+            "tenant_id",
+            "site_id",
+            "domain",
+            unique=True,
+            postgresql_where=text("site_id IS NOT NULL"),
+        ),
+        Index(
+            "uq_trusted_sources_tenant_domain",
+            "tenant_id",
+            "domain",
+            unique=True,
+            postgresql_where=text("site_id IS NULL"),
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True, default=lambda: new_id("tes"))
+    site_id: Mapped[str | None] = mapped_column(
+        String(64), ForeignKey("sites.id", ondelete="CASCADE"), nullable=True, index=True
+    )
+    domain: Mapped[str] = mapped_column(String(255), nullable=False)
+    label: Mapped[str] = mapped_column(String(255), nullable=False)
+    category: Mapped[str] = mapped_column(String(64), default="general", nullable=False)
+    language: Mapped[str] = mapped_column(String(16), default="fa", nullable=False)
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+
+
+class ArticleSeoEnrichment(Base, TimestampMixin, TenantScopedMixin):
+    __tablename__ = "article_seo_enrichments"
+    __table_args__ = (
+        UniqueConstraint(
+            "id",
+            "article_id",
+            "project_id",
+            "tenant_id",
+            name="uq_seo_id_article_project_tenant",
+        ),
+        UniqueConstraint("article_id", "version", name="uq_seo_article_version"),
+        ForeignKeyConstraint(
+            ["article_id", "project_id", "tenant_id"],
+            ["articles.id", "articles.project_id", "articles.tenant_id"],
+            name="fk_seo_article_project_tenant",
+            ondelete="CASCADE",
+        ),
+        ForeignKeyConstraint(
+            ["project_id", "tenant_id", "site_id"],
+            ["content_projects.id", "content_projects.tenant_id", "content_projects.site_id"],
+            name="fk_seo_project_tenant_site",
+            ondelete="CASCADE",
+        ),
+        ForeignKeyConstraint(
+            ["site_id", "tenant_id"],
+            ["sites.id", "sites.tenant_id"],
+            name="fk_seo_site_tenant",
+            ondelete="CASCADE",
+        ),
+        Index("ix_seo_tenant_article", "tenant_id", "article_id"),
+        Index(
+            "uq_seo_one_ready_per_article",
+            "article_id",
+            unique=True,
+            postgresql_where=text("ready_for_handoff IS TRUE"),
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True, default=lambda: new_id("seo"))
+    project_id: Mapped[str] = mapped_column(
+        String(64),
+        ForeignKey("content_projects.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    site_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("sites.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    article_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("articles.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    version: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    status: Mapped[str] = mapped_column(String(32), default="draft", nullable=False)
+    ready_for_handoff: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+
+    seo_title: Mapped[str] = mapped_column(String(400), nullable=False)
+    meta_description: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    slug: Mapped[str] = mapped_column(String(255), nullable=False)
+    canonical_url: Mapped[str | None] = mapped_column(String(1000), nullable=True)
+    robots_json: Mapped[dict[str, Any]] = mapped_column(JSONVariant, default=dict, nullable=False)
+    focus_keyword: Mapped[str] = mapped_column(String(300), default="", nullable=False)
+    secondary_keywords_json: Mapped[list[Any]] = mapped_column(
+        JSONVariant, default=list, nullable=False
+    )
+
+    internal_links_json: Mapped[list[Any]] = mapped_column(
+        JSONVariant, default=list, nullable=False
+    )
+    external_links_json: Mapped[list[Any]] = mapped_column(
+        JSONVariant, default=list, nullable=False
+    )
+    schema_json: Mapped[dict[str, Any]] = mapped_column(JSONVariant, default=dict, nullable=False)
+    rank_math_payload_json: Mapped[dict[str, Any]] = mapped_column(
+        JSONVariant, default=dict, nullable=False
+    )
+
+    seo_score: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    validation_results_json: Mapped[list[Any]] = mapped_column(
+        JSONVariant, default=list, nullable=False
+    )
+    validation_passed: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+
+    ai_provider_name: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    ai_model_key: Mapped[str | None] = mapped_column(String(160), nullable=True)
+    ai_correlation_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    input_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    output_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    measured_cost_usd: Mapped[float | None] = mapped_column(Float, nullable=True)
+    estimated_cost_usd: Mapped[float | None] = mapped_column(Float, nullable=True)
+    cost_basis: Mapped[str] = mapped_column(String(32), default="unknown", nullable=False)
+
+    submitted_by: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    submitted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    reviewed_by: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    reviewed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    decision_note: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+    article: Mapped[Article] = relationship(
+        back_populates="seo_enrichments", foreign_keys=[article_id]
     )
 
 

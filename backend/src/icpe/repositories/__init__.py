@@ -12,6 +12,7 @@ from icpe.repositories.content import ContentPageRepository, DiscoveredPageInput
 from icpe.repositories.intelligence import IntelligenceRepository
 from icpe.repositories.keywords import KeywordRepository, normalize_keyword
 from icpe.repositories.projects import ContentProjectRepository
+from icpe.repositories.seo import SeoEnrichmentRepository, TrustedSourceRepository
 from icpe.repositories.sites import SiteRepository
 
 __all__ = [
@@ -23,7 +24,9 @@ __all__ = [
     "EntityNotFoundError",
     "IntelligenceRepository",
     "KeywordRepository",
+    "SeoEnrichmentRepository",
     "SiteRepository",
+    "TrustedSourceRepository",
     "ValidationConflictError",
     "ensure_tenant",
     "get_scoped_site",
