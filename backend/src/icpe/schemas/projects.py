@@ -103,6 +103,7 @@ class ContentProjectRead(BaseModel):
     language: str
     created_by: str | None = None
     approved_brief_id: str | None = None
+    approved_article_id: str | None = None
     keywords: list[ContentProjectKeywordRead] = Field(default_factory=list)
     latest_brief: ContentBriefRead | None = None
     created_at: datetime

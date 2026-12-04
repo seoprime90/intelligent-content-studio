@@ -106,6 +106,7 @@ def _to_project_read(
         language=p.language,
         created_by=p.created_by,
         approved_brief_id=p.approved_brief_id,
+        approved_article_id=p.approved_article_id,
         keywords=_to_keyword_reads(links),
         latest_brief=_to_brief_read(briefs[0]) if briefs else None,
         created_at=p.created_at,

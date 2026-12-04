@@ -102,6 +102,23 @@ class ContentProjectRepository:
             raise EntityNotFoundError(f"ContentProject '{project_id}' not found in tenant scope")
         return project
 
+    async def get_project_for_update(
+        self, session: AsyncSession, *, tenant_id: str, project_id: str
+    ) -> ContentProject:
+        res = await session.execute(
+            select(ContentProject)
+            .where(
+                ContentProject.id == project_id,
+                ContentProject.tenant_id == tenant_id,
+            )
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        project = res.scalar_one_or_none()
+        if project is None:
+            raise EntityNotFoundError(f"ContentProject '{project_id}' not found in tenant scope")
+        return project
+
     async def list_projects(
         self,
         session: AsyncSession,

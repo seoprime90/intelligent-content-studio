@@ -21,6 +21,7 @@ from icpe.config import Settings, get_settings
 from icpe.db import get_auth_db
 from icpe.integrations.nine_router import NineRouterAdapter
 from icpe.repositories import (
+    ArticleRepository,
     AuthRepository,
     ContentPageRepository,
     ContentProjectRepository,
@@ -41,6 +42,7 @@ __all__ = ["get_tenant_db"]
 from icpe.services import (
     AnalysisService,
     ApprovalService,
+    ArticleService,
     AuthService,
     ClusteringService,
     ContentProjectService,
@@ -205,6 +207,22 @@ def get_content_project_service(
     return ContentProjectService(
         project_repo=project_repo,
         content_repo=content_repo,
+        task_router=task_router,
+    )
+
+
+def get_article_repo() -> ArticleRepository:
+    return ArticleRepository()
+
+
+def get_article_service(
+    project_repo: Annotated[ContentProjectRepository, Depends(get_content_project_repo)],
+    article_repo: Annotated[ArticleRepository, Depends(get_article_repo)],
+    task_router: Annotated[TaskRouter, Depends(get_task_router)],
+) -> ArticleService:
+    return ArticleService(
+        project_repo=project_repo,
+        article_repo=article_repo,
         task_router=task_router,
     )
 

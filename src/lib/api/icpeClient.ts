@@ -1489,6 +1489,54 @@ export const icpeClient = {
       body: JSON.stringify({ decision, note }),
     });
   },
+
+  async listArticles(projectId: string): Promise<ArticleDto[]> {
+    return request<ArticleDto[]>(`/projects/${projectId}/articles`);
+  },
+
+  async getArticle(projectId: string, articleId: string): Promise<ArticleDto> {
+    return request<ArticleDto>(`/projects/${projectId}/articles/${articleId}`);
+  },
+
+  async generateArticle(projectId: string): Promise<ArticleDto> {
+    return request<ArticleDto>(`/projects/${projectId}/articles/generate`, {
+      method: "POST",
+    });
+  },
+
+  async updateArticle(
+    projectId: string,
+    articleId: string,
+    body: {
+      title: string;
+      slug?: string | null | undefined;
+      excerpt?: string | null | undefined;
+      blocks: GutenbergBlockDto[];
+    },
+  ): Promise<ArticleDto> {
+    return request<ArticleDto>(`/projects/${projectId}/articles/${articleId}`, {
+      method: "PATCH",
+      body: JSON.stringify(body),
+    });
+  },
+
+  async submitArticle(projectId: string, articleId: string): Promise<ArticleDto> {
+    return request<ArticleDto>(`/projects/${projectId}/articles/${articleId}/submit`, {
+      method: "POST",
+    });
+  },
+
+  async decideArticle(
+    projectId: string,
+    articleId: string,
+    decision: "approved" | "rejected",
+    note?: string,
+  ): Promise<ArticleDto> {
+    return request<ArticleDto>(`/projects/${projectId}/articles/${articleId}/decide`, {
+      method: "POST",
+      body: JSON.stringify({ decision, note }),
+    });
+  },
 };
 
 export interface AuthUserDto {
@@ -1638,6 +1686,7 @@ export interface ContentProjectDto {
   language: string;
   created_by: string | null;
   approved_brief_id: string | null;
+  approved_article_id?: string | null;
   keywords: ContentProjectKeywordDto[];
   latest_brief: ContentBriefDto | null;
   created_at: string;
@@ -1646,4 +1695,47 @@ export interface ContentProjectDto {
 
 export interface ContentProjectDetailDto extends ContentProjectDto {
   briefs: ContentBriefDto[];
+}
+
+export type ArticleStatus = "draft" | "pending_approval" | "approved" | "rejected";
+
+export type GutenbergBlockDto =
+  | { type: "core/heading"; level: 2 | 3 | 4; content: string }
+  | { type: "core/paragraph"; content: string }
+  | { type: "core/list"; ordered: boolean; items: string[] }
+  | { type: "core/quote"; content: string; citation?: string }
+  | { type: "core/code"; content: string; language?: string }
+  | { type: "core/separator"; style?: "default" | "wide" | "dots" };
+
+export interface ArticleDto {
+  id: string;
+  project_id: string;
+  site_id: string;
+  tenant_id: string;
+  brief_id: string;
+  version: number;
+  status: ArticleStatus;
+  ready_for_handoff: boolean;
+  title: string;
+  slug: string | null;
+  excerpt: string | null;
+  language: string;
+  blocks: GutenbergBlockDto[];
+  serialized_html: string;
+  word_count: number;
+  ai_provider_name: string | null;
+  ai_model_key: string | null;
+  ai_correlation_id: string | null;
+  input_tokens: number | null;
+  output_tokens: number | null;
+  measured_cost_usd: number | null;
+  estimated_cost_usd: number | null;
+  cost_basis: "measured" | "estimated" | "unknown";
+  submitted_by: string | null;
+  submitted_at: string | null;
+  reviewed_by: string | null;
+  reviewed_at: string | null;
+  decision_note: string | null;
+  created_at: string;
+  updated_at: string;
 }

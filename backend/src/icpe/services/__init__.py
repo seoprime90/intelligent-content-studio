@@ -2,6 +2,7 @@
 
 from icpe.services.analysis_service import AnalysisService, compute_opportunity_score
 from icpe.services.approval_service import ApprovalService
+from icpe.services.article_service import ArticleGenerationError, ArticleService
 from icpe.services.auth_service import AuthService
 from icpe.services.clustering_service import ClusteringService
 from icpe.services.content_project_service import BriefGenerationError, ContentProjectService
@@ -14,6 +15,8 @@ from icpe.services.sync_service import SyncService
 __all__ = [
     "AnalysisService",
     "ApprovalService",
+    "ArticleGenerationError",
+    "ArticleService",
     "AuthService",
     "BriefGenerationError",
     "ClusteringService",
