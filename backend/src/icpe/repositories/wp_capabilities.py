@@ -71,3 +71,18 @@ class WordPressCapabilityRepository:
         existing.discovered_at = discovered.discovered_at
         await db.flush()
         return existing
+
+    async def mark_correlation_meta_verified(
+        self,
+        db: AsyncSession,
+        *,
+        tenant_id: str,
+        site_id: str,
+    ) -> bool:
+        """Promote `icpe_correlation_meta_verified=True` after authenticated write + read-back."""
+        existing = await self.get_by_site(db, tenant_id=tenant_id, site_id=site_id)
+        if existing is None:
+            return False
+        existing.icpe_correlation_meta_verified = True
+        await db.flush()
+        return True

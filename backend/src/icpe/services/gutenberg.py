@@ -417,6 +417,19 @@ def serialize_raw_gutenberg_blocks(
     )
 
 
+def normalize_gutenberg_content(raw_html: str) -> str:
+    """Normalize line endings and surrounding blank lines for deterministic read-back comparison.
+
+    WordPress `context=edit` may normalize CRLF to LF or trim surrounding whitespace; this
+    function normalizes line endings, strips per-line leading/trailing whitespace, and collapses
+    empty lines while preserving all Gutenberg block comments, HTML tags, attributes, and text.
+    """
+    normalized_lines = [
+        line.strip() for line in raw_html.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    ]
+    return "\n".join(line for line in normalized_lines if line)
+
+
 def compute_word_count(blocks: list[GutenbergBlock]) -> int:
     """Compute deterministic word count across textual Gutenberg blocks."""
     total = 0

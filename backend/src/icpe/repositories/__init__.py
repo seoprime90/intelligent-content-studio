@@ -15,6 +15,7 @@ from icpe.repositories.projects import ContentProjectRepository
 from icpe.repositories.seo import SeoEnrichmentRepository, TrustedSourceRepository
 from icpe.repositories.sites import SiteRepository
 from icpe.repositories.wp_capabilities import WordPressCapabilityRepository
+from icpe.repositories.wp_sync import WordPressSyncRepository
 
 __all__ = [
     "ArticleRepository",
@@ -30,6 +31,7 @@ __all__ = [
     "TrustedSourceRepository",
     "ValidationConflictError",
     "WordPressCapabilityRepository",
+    "WordPressSyncRepository",
     "ensure_tenant",
     "get_scoped_site",
     "normalize_keyword",
