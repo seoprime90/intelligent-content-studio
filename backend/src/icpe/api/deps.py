@@ -31,6 +31,7 @@ from icpe.repositories import (
     SiteRepository,
     TrustedSourceRepository,
     WordPressCapabilityRepository,
+    WordPressSyncRepository,
 )
 from icpe.security import (
     AuthRateLimiter,
@@ -42,6 +43,8 @@ from icpe.security import (
 )
 from icpe.services.wp_discovery_service import WordPressDiscoveryService
 from icpe.services.wp_preflight_service import WpPreflightService
+from icpe.services.wp_publish_service import WpPublishService
+from icpe.services.wp_wakeup import WordPressWakeupBus
 
 __all__ = ["get_tenant_db"]
 from icpe.services import (
@@ -334,6 +337,32 @@ def get_wp_preflight_service(
         trusted_source_repo=trusted_source_repo,
         site_repo=site_repo,
         capability_repo=capability_repo,
+    )
+
+
+def get_wp_sync_repo() -> WordPressSyncRepository:
+    return WordPressSyncRepository()
+
+
+def get_wp_wakeup_bus() -> WordPressWakeupBus:
+    return WordPressWakeupBus()
+
+
+def get_wp_publish_service(
+    project_repo: Annotated[ContentProjectRepository, Depends(get_content_project_repo)],
+    article_repo: Annotated[ArticleRepository, Depends(get_article_repo)],
+    site_repo: Annotated[SiteRepository, Depends(get_site_repo)],
+    sync_repo: Annotated[WordPressSyncRepository, Depends(get_wp_sync_repo)],
+    preflight_service: Annotated[WpPreflightService, Depends(get_wp_preflight_service)],
+    wakeup_bus: Annotated[WordPressWakeupBus, Depends(get_wp_wakeup_bus)],
+) -> WpPublishService:
+    return WpPublishService(
+        project_repo=project_repo,
+        article_repo=article_repo,
+        site_repo=site_repo,
+        sync_repo=sync_repo,
+        preflight_service=preflight_service,
+        wakeup_bus=wakeup_bus,
     )
 
 
