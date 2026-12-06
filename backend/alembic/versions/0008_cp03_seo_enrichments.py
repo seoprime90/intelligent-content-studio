@@ -136,6 +136,10 @@ def upgrade() -> None:
             name="uq_seo_id_article_project_tenant",
         ),
         sa.UniqueConstraint("article_id", "version", name="uq_seo_article_version"),
+        sa.CheckConstraint(
+            "NOT ready_for_handoff OR (status = 'approved' AND validation_passed IS TRUE)",
+            name="ck_seo_ready_requires_approved_and_validated",
+        ),
     )
     op.create_index(
         "ix_article_seo_enrichments_tenant_id", "article_seo_enrichments", ["tenant_id"]

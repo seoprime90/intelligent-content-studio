@@ -690,7 +690,7 @@ async def test_cp03_alembic_0008_rls_and_downgrade_cycle() -> None:
                             {"id": seo_a.id},
                         )
 
-                # 6. Permitted workflow/audit transition succeeds on own row
+                # 6. Permitted workflow/audit transition succeeds on validated, approved own row
                 upd_workflow = await conn.execute(
                     text(
                         "UPDATE article_seo_enrichments "
@@ -701,6 +701,63 @@ async def test_cp03_alembic_0008_rls_and_downgrade_cycle() -> None:
                     {"id": seo_a.id},
                 )
                 assert upd_workflow.rowcount == 1
+
+                # 7. Already-ready revision cannot transition to a non-approved state
+                with pytest.raises(IntegrityError):
+                    async with conn.begin_nested():
+                        await conn.execute(
+                            text(
+                                "UPDATE article_seo_enrichments "
+                                "SET status = 'rejected' WHERE id = :id"
+                            ),
+                            {"id": seo_a.id},
+                        )
+
+                # 8. Unvalidated revision cannot become ready_for_handoff
+                with pytest.raises(IntegrityError):
+                    async with conn.begin_nested():
+                        await conn.execute(
+                            text(
+                                "INSERT INTO article_seo_enrichments "
+                                "(id, tenant_id, project_id, site_id, article_id, version, "
+                                "status, ready_for_handoff, seo_title, meta_description, slug, "
+                                "robots_json, focus_keyword, secondary_keywords_json, "
+                                "internal_links_json, external_links_json, schema_json, "
+                                "rank_math_payload_json, seo_score, validation_results_json, "
+                                "validation_passed, cost_basis, created_at, updated_at) "
+                                "VALUES ('seo_unval', 'tenant-rls-a', :p, :s, :a, 2, 'approved', "
+                                "true, 'x', 'y', 'z', '{}', 'k', '[]', '[]', '[]', '{}', '{}', "
+                                "0, '[]', false, 'unknown', now(), now())"
+                            ),
+                            {
+                                "p": ids_a["project_id"],
+                                "s": ids_a["site_id"],
+                                "a": ids_a["article_id"],
+                            },
+                        )
+
+                # 9. Non-approved revision (even if validated) cannot become ready_for_handoff
+                with pytest.raises(IntegrityError):
+                    async with conn.begin_nested():
+                        await conn.execute(
+                            text(
+                                "INSERT INTO article_seo_enrichments "
+                                "(id, tenant_id, project_id, site_id, article_id, version, "
+                                "status, ready_for_handoff, seo_title, meta_description, slug, "
+                                "robots_json, focus_keyword, secondary_keywords_json, "
+                                "internal_links_json, external_links_json, schema_json, "
+                                "rank_math_payload_json, seo_score, validation_results_json, "
+                                "validation_passed, cost_basis, created_at, updated_at) "
+                                "VALUES ('seo_nonapp', 'tenant-rls-a', :p, :s, :a, 3, 'draft', "
+                                "true, 'x', 'y', 'z', '{}', 'k', '[]', '[]', '[]', '{}', '{}', "
+                                "90, '[]', true, 'unknown', now(), now())"
+                            ),
+                            {
+                                "p": ids_a["project_id"],
+                                "s": ids_a["site_id"],
+                                "a": ids_a["article_id"],
+                            },
+                        )
         finally:
             async with engine.begin() as conn:
                 await conn.execute(

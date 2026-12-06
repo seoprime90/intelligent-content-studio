@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import (
     Boolean,
+    CheckConstraint,
     Date,
     DateTime,
     Float,
@@ -835,6 +836,10 @@ class ArticleSeoEnrichment(Base, TimestampMixin, TenantScopedMixin):
             "article_id",
             unique=True,
             postgresql_where=text("ready_for_handoff IS TRUE"),
+        ),
+        CheckConstraint(
+            "NOT ready_for_handoff OR (status = 'approved' AND validation_passed IS TRUE)",
+            name="ck_seo_ready_requires_approved_and_validated",
         ),
     )
 
