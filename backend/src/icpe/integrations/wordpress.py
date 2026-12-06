@@ -3,15 +3,37 @@
 from __future__ import annotations
 
 import html
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import quote
 
 import httpx
 from bs4 import BeautifulSoup
 
+from icpe.config import get_settings
 from icpe.integrations.interfaces import ConnectionCheckResult
 from icpe.repositories.content import DiscoveredPageInput
+from icpe.security.network import SSRFError, build_ssrf_safe_async_client, redact_sensitive_dict
+
+
+@dataclass(slots=True)
+class WordPressDiscoveredCapabilities:
+    """Read-only capability snapshot discovered from a target WordPress site."""
+
+    wp_version: str | None = None
+    rest_api_available: bool = False
+    gutenberg_supported: bool = False
+    post_types: list[dict[str, Any]] = field(default_factory=list)
+    categories: list[dict[str, Any]] = field(default_factory=list)
+    tags: list[dict[str, Any]] = field(default_factory=list)
+    media_upload_supported: bool = False
+    rankmath_detected: bool = False
+    rankmath_advertised_mode: Literal["rest_meta", "rankmath_api", "none"] = "none"
+    rankmath_write_verified: bool = False
+    icpe_correlation_meta_advertised: bool = False
+    icpe_correlation_meta_verified: bool = False
+    discovered_at: datetime = field(default_factory=lambda: datetime.now(UTC))
 
 
 def _strip_html(raw: str | None) -> str:
@@ -74,7 +96,10 @@ class WordPressRestAdapter:
         verify_ssl: bool = True,
         timeout_seconds: float = 20.0,
         client: httpx.AsyncClient | None = None,
+        icpe_env: str | None = None,
+        egress_proxy_url: str | None = None,
     ) -> None:
+        settings = get_settings()
         self.base_url = base_url.strip().rstrip("/")
         self.username = username
         self.app_password = app_password
@@ -83,6 +108,10 @@ class WordPressRestAdapter:
         self.verify_ssl = verify_ssl
         self.timeout_seconds = timeout_seconds
         self._external_client = client
+        self.icpe_env = icpe_env or settings.icpe_env
+        self.egress_proxy_url = (
+            egress_proxy_url if egress_proxy_url is not None else settings.wp_egress_proxy_url
+        )
 
     def _auth(self) -> tuple[str, str] | None:
         if self.username and self.app_password:
@@ -92,17 +121,28 @@ class WordPressRestAdapter:
     async def _get_client(self) -> tuple[httpx.AsyncClient, bool]:
         if self._external_client is not None:
             return self._external_client, False
-        client = httpx.AsyncClient(
+        client = build_ssrf_safe_async_client(
             base_url=self.base_url,
+            icpe_env=self.icpe_env,
             auth=self._auth(),
-            verify=self.verify_ssl,
-            timeout=self.timeout_seconds,
+            verify_ssl=self.verify_ssl,
+            timeout_seconds=self.timeout_seconds,
             headers={"Accept": "application/json", "User-Agent": "ICPE-SEO-Bot/0.1"},
+            egress_proxy_url=self.egress_proxy_url,
+            pre_resolve_dns=False,
         )
         return client, True
 
     async def test_connection(self) -> ConnectionCheckResult:
-        client, owns = await self._get_client()
+        try:
+            client, owns = await self._get_client()
+        except SSRFError as exc:
+            return ConnectionCheckResult(
+                ok=False,
+                provider="wordpress",
+                message=f"WordPress connection blocked by SSRF policy: {exc}",
+                details={"error_code": "ssrf_blocked"},
+            )
         try:
             if self._auth() is not None:
                 resp = await client.get(f"{self.base_url}/wp-json/wp/v2/users/me")
@@ -135,7 +175,14 @@ class WordPressRestAdapter:
                 message=f"Unexpected WordPress REST status HTTP {root_resp.status_code}",
                 details={"status_code": root_resp.status_code},
             )
-        except httpx.HTTPError as exc:
+        except (SSRFError, httpx.HTTPError) as exc:
+            if isinstance(exc, SSRFError):
+                return ConnectionCheckResult(
+                    ok=False,
+                    provider="wordpress",
+                    message=f"WordPress connection blocked by SSRF policy: {exc}",
+                    details={"error_code": "ssrf_blocked"},
+                )
             return ConnectionCheckResult(
                 ok=False,
                 provider="wordpress",
@@ -317,3 +364,136 @@ class WordPressRestAdapter:
         finally:
             if owns:
                 await client.aclose()
+
+    async def discover_capabilities(self) -> WordPressDiscoveredCapabilities:
+        """Perform strictly read-only WordPress & Rank Math capability discovery."""
+        client, owns = await self._get_client()
+        caps = WordPressDiscoveredCapabilities(discovered_at=datetime.now(UTC))
+        namespaces: set[str] = set()
+        routes: dict[str, Any] = {}
+
+        try:
+            # 1. Root REST index (/wp-json/)
+            root_resp = await client.get(f"{self.base_url}/wp-json/")
+            if root_resp.status_code == 200:
+                root_data = root_resp.json()
+                if isinstance(root_data, dict):
+                    raw_ns = root_data.get("namespaces") or []
+                    if isinstance(raw_ns, list):
+                        namespaces = {str(n) for n in raw_ns}
+                    raw_routes = root_data.get("routes") or {}
+                    if isinstance(raw_routes, dict):
+                        routes = raw_routes
+                    caps.rest_api_available = "wp/v2" in namespaces or bool(routes)
+                    raw_ver = root_data.get("wp_version") or root_resp.headers.get("X-WP-Version")
+                    if raw_ver:
+                        caps.wp_version = str(raw_ver)
+
+            # 2. Post types (/wp-json/wp/v2/types)
+            types_resp = await client.get(f"{self.base_url}/wp-json/wp/v2/types")
+            if types_resp.status_code == 200:
+                caps.rest_api_available = True
+                types_data = types_resp.json()
+                if isinstance(types_data, dict):
+                    for slug, info in types_data.items():
+                        if not isinstance(info, dict):
+                            continue
+                        supports = info.get("supports") or {}
+                        if isinstance(supports, dict) and supports.get("editor"):
+                            caps.gutenberg_supported = True
+                        caps.post_types.append(
+                            {
+                                "slug": str(slug),
+                                "name": str(info.get("name") or slug),
+                                "rest_base": str(info.get("rest_base") or slug),
+                            }
+                        )
+
+            # 3. Categories & Tags (best-effort read-only)
+            cats_resp = await client.get(
+                f"{self.base_url}/wp-json/wp/v2/categories", params={"per_page": 100}
+            )
+            if cats_resp.status_code == 200 and isinstance(cats_resp.json(), list):
+                caps.categories = [
+                    {
+                        "id": c.get("id"),
+                        "name": str(c.get("name") or ""),
+                        "slug": str(c.get("slug") or ""),
+                        "count": int(c.get("count") or 0),
+                    }
+                    for c in cats_resp.json()
+                    if isinstance(c, dict)
+                ]
+
+            tags_resp = await client.get(
+                f"{self.base_url}/wp-json/wp/v2/tags", params={"per_page": 100}
+            )
+            if tags_resp.status_code == 200 and isinstance(tags_resp.json(), list):
+                caps.tags = [
+                    {
+                        "id": t.get("id"),
+                        "name": str(t.get("name") or ""),
+                        "slug": str(t.get("slug") or ""),
+                        "count": int(t.get("count") or 0),
+                    }
+                    for t in tags_resp.json()
+                    if isinstance(t, dict)
+                ]
+
+            # 4. Authenticated capabilities (media upload)
+            if self._auth() is not None:
+                me_resp = await client.get(
+                    f"{self.base_url}/wp-json/wp/v2/users/me", params={"context": "edit"}
+                )
+                if me_resp.status_code == 200 and isinstance(me_resp.json(), dict):
+                    user_caps = me_resp.json().get("capabilities") or {}
+                    if isinstance(user_caps, dict):
+                        caps.media_upload_supported = bool(user_caps.get("upload_files"))
+
+            # 5. Rank Math & correlation meta read-only schema inspection
+            meta_keys: set[str] = set()
+            opt_resp = await client.request("OPTIONS", f"{self.base_url}/wp-json/wp/v2/posts")
+            if opt_resp.status_code == 200 and isinstance(opt_resp.json(), dict):
+                schema = opt_resp.json().get("schema") or {}
+                props = schema.get("properties") if isinstance(schema, dict) else {}
+                meta_schema = props.get("meta") if isinstance(props, dict) else {}
+                meta_props = meta_schema.get("properties") if isinstance(meta_schema, dict) else {}
+                if isinstance(meta_props, dict):
+                    meta_keys.update(str(k) for k in meta_props)
+
+            if self._auth() is not None and not meta_keys:
+                sample_resp = await client.get(
+                    f"{self.base_url}/wp-json/wp/v2/posts",
+                    params={"per_page": 1, "context": "edit", "status": "publish,draft"},
+                )
+                if sample_resp.status_code == 200 and isinstance(sample_resp.json(), list):
+                    rows = sample_resp.json()
+                    if rows and isinstance(rows[0], dict) and isinstance(rows[0].get("meta"), dict):
+                        meta_keys.update(str(k) for k in rows[0]["meta"])
+
+            has_rm_rest_meta = any(k.startswith("rank_math_") for k in meta_keys)
+            has_rm_namespace = "rankmath/v1" in namespaces or any(
+                k.startswith("/rankmath/v1") for k in routes
+            )
+            if has_rm_rest_meta:
+                caps.rankmath_detected = True
+                caps.rankmath_advertised_mode = "rest_meta"
+            elif has_rm_namespace:
+                caps.rankmath_detected = True
+                caps.rankmath_advertised_mode = "rankmath_api"
+            else:
+                caps.rankmath_detected = False
+                caps.rankmath_advertised_mode = "none"
+
+            caps.icpe_correlation_meta_advertised = "_icpe_idempotency_key" in meta_keys
+            # Read-only discovery never verifies write capability.
+            caps.rankmath_write_verified = False
+            caps.icpe_correlation_meta_verified = False
+            return caps
+        finally:
+            if owns:
+                await client.aclose()
+
+    @staticmethod
+    def redact_details(details: dict[str, Any]) -> dict[str, Any]:
+        return redact_sensitive_dict(details)

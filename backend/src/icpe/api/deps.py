@@ -30,6 +30,7 @@ from icpe.repositories import (
     SeoEnrichmentRepository,
     SiteRepository,
     TrustedSourceRepository,
+    WordPressCapabilityRepository,
 )
 from icpe.security import (
     AuthRateLimiter,
@@ -39,6 +40,7 @@ from icpe.security import (
     get_jwt_keyring,
     get_tenant_db,
 )
+from icpe.services.wp_discovery_service import WordPressDiscoveryService
 
 __all__ = ["get_tenant_db"]
 from icpe.services import (
@@ -299,6 +301,20 @@ def get_auth_service(
         hasher=hasher,
         keyring=keyring,
         rate_limiter=rate_limiter,
+    )
+
+
+def get_wp_capability_repo() -> WordPressCapabilityRepository:
+    return WordPressCapabilityRepository()
+
+
+def get_wp_discovery_service(
+    site_repo: Annotated[SiteRepository, Depends(get_site_repo)],
+    capability_repo: Annotated[WordPressCapabilityRepository, Depends(get_wp_capability_repo)],
+) -> WordPressDiscoveryService:
+    return WordPressDiscoveryService(
+        site_repo=site_repo,
+        capability_repo=capability_repo,
     )
 
 
