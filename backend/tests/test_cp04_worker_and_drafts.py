@@ -30,6 +30,10 @@ from icpe.db.wp_models import (
     WordPressSyncDispatch,
     WordPressSyncJob,
 )
+from icpe.integrations.wordpress_draft_adapter import (
+    WordPressDraftAdapter,
+    _endpoint_for_post_type,
+)
 from icpe.repositories.wp_sync import WordPressSyncRepository
 from icpe.schemas.wordpress import WordPressDraftCreateRequest, WordPressDraftUpdateRequest
 from icpe.security.auth import (
@@ -1058,3 +1062,210 @@ async def test_manual_attach_existing_verifies_remote_draft_and_rejects_invalid(
     # Finding 5: wp_post_type is no longer accepted on draft request schemas
     assert "wp_post_type" not in WordPressDraftCreateRequest.model_fields
     assert "wp_post_type" not in WordPressDraftUpdateRequest.model_fields
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure_mode", ["timeout", "http_500", "http_401"])
+async def test_correlation_lookup_failure_fails_closed_without_create_post(
+    api_client: AsyncClient,
+    db_session: AsyncSession,
+    db_engine: AsyncEngine,
+    failure_mode: str,
+) -> None:
+    ids = await _seed_publish_ready_project(db_session, tenant_id=f"tenant-clf-{failure_mode}")
+    headers_editor = {"X-Tenant-Id": ids["tenant_id"], "X-Dev-User": "editor-1"}
+
+    db_session.add(
+        WordPressSiteCapability(
+            id=f"wpc_clf_{failure_mode}",
+            tenant_id=ids["tenant_id"],
+            site_id=ids["site_id"],
+            rest_api_available=True,
+            gutenberg_supported=True,
+            post_types_json=[],
+            categories_json=[],
+            tags_json=[],
+            media_upload_supported=False,
+            rankmath_detected=False,
+            rankmath_advertised_mode="none",
+            rankmath_write_verified=False,
+            icpe_correlation_meta_advertised=True,
+            icpe_correlation_meta_verified=True,
+        )
+    )
+    await db_session.commit()
+
+    resp = await api_client.post(
+        f"/api/v1/projects/{ids['project_id']}/wordpress/drafts",
+        headers=headers_editor,
+        json={"confirm_draft_only": True},
+    )
+    assert resp.status_code == 202
+    job_id = resp.json()["id"]
+
+    factory = async_sessionmaker(bind=db_engine, expire_on_commit=False, autoflush=False)
+    worker = WordPressSyncWorker(session_factory=factory, worker_id=f"w-clf-{failure_mode}")
+
+    create_post_calls = 0
+    with respx.mock(assert_all_called=False) as mock:
+        if failure_mode == "timeout":
+            mock.get("https://wp-pub.example/wp-json/wp/v2/posts").mock(
+                side_effect=httpx.ReadTimeout("lookup timeout")
+            )
+        elif failure_mode == "http_500":
+            mock.get("https://wp-pub.example/wp-json/wp/v2/posts").mock(
+                return_value=httpx.Response(500, json={"error": "server error"})
+            )
+        else:
+            mock.get("https://wp-pub.example/wp-json/wp/v2/posts").mock(
+                return_value=httpx.Response(401, json={"code": "rest_forbidden"})
+            )
+
+        def _fail_if_called(request: httpx.Request) -> httpx.Response:
+            nonlocal create_post_calls
+            create_post_calls += 1
+            return httpx.Response(201, json={"id": 999})
+
+        mock.post("https://wp-pub.example/wp-json/wp/v2/posts").mock(side_effect=_fail_if_called)
+        assert await worker.poll_once() == 1
+
+    assert create_post_calls == 0
+    job_data = (
+        await api_client.get(f"/api/v1/wordpress/jobs/{job_id}", headers=headers_editor)
+    ).json()
+    assert job_data["status"] == "requires_attention"
+    assert job_data["error_code"] == "correlation_lookup_failed"
+
+
+@pytest.mark.asyncio
+async def test_correlation_lookup_paginates_past_page_one_and_fails_closed_on_incomplete(
+    api_client: AsyncClient, db_session: AsyncSession, db_engine: AsyncEngine
+) -> None:
+    ids = await _seed_publish_ready_project(db_session, tenant_id="tenant-page2")
+    headers_editor = {"X-Tenant-Id": ids["tenant_id"], "X-Dev-User": "editor-1"}
+
+    db_session.add(
+        WordPressSiteCapability(
+            id="wpc_page2",
+            tenant_id=ids["tenant_id"],
+            site_id=ids["site_id"],
+            rest_api_available=True,
+            gutenberg_supported=True,
+            post_types_json=[],
+            categories_json=[],
+            tags_json=[],
+            media_upload_supported=False,
+            rankmath_detected=False,
+            rankmath_advertised_mode="none",
+            rankmath_write_verified=False,
+            icpe_correlation_meta_advertised=True,
+            icpe_correlation_meta_verified=True,
+        )
+    )
+    await db_session.commit()
+
+    resp = await api_client.post(
+        f"/api/v1/projects/{ids['project_id']}/wordpress/drafts",
+        headers=headers_editor,
+        json={"confirm_draft_only": True},
+    )
+    assert resp.status_code == 202
+    job_id = resp.json()["id"]
+    ikey = resp.json()["idempotency_key"]
+
+    factory = async_sessionmaker(bind=db_engine, expire_on_commit=False, autoflush=False)
+    worker = WordPressSyncWorker(session_factory=factory, worker_id="w-page2")
+
+    create_post_calls = 0
+    with respx.mock(assert_all_called=False) as mock:
+
+        def _paged_get(request: httpx.Request) -> httpx.Response:
+            page = request.url.params.get("page", "1")
+            if page == "1":
+                return httpx.Response(
+                    200,
+                    headers={"X-WP-TotalPages": "2"},
+                    json=[
+                        {
+                            "id": 100 + i,
+                            "type": "post",
+                            "status": "draft",
+                            "title": {"raw": f"other-{i}"},
+                            "content": {"raw": "<p>other</p>"},
+                            "meta": {"_icpe_idempotency_key": f"other-{i}"},
+                        }
+                        for i in range(25)
+                    ],
+                )
+            return httpx.Response(
+                200,
+                headers={"X-WP-TotalPages": "2"},
+                json=[
+                    {
+                        "id": 777,
+                        "type": "post",
+                        "status": "draft",
+                        "modified_gmt": "2026-12-06T12:00:00",
+                        "link": "https://wp-pub.example/?p=777&preview=true",
+                        "slug": "persian-wp-draft",
+                        "title": {"raw": "مقاله تستی وردپرس"},
+                        "content": {"raw": "<p>recovered</p>"},
+                        "meta": {"_icpe_idempotency_key": ikey, "_icpe_article_version": 1},
+                    }
+                ],
+            )
+
+        def _fail_create(request: httpx.Request) -> httpx.Response:
+            nonlocal create_post_calls
+            create_post_calls += 1
+            return httpx.Response(201, json={"id": 999})
+
+        mock.get("https://wp-pub.example/wp-json/wp/v2/posts").mock(side_effect=_paged_get)
+        mock.post("https://wp-pub.example/wp-json/wp/v2/posts").mock(side_effect=_fail_create)
+        assert await worker.poll_once() == 1
+
+    assert create_post_calls == 0
+    job_data = (
+        await api_client.get(f"/api/v1/wordpress/jobs/{job_id}", headers=headers_editor)
+    ).json()
+    assert job_data["status"] == "completed"
+    assert job_data["wp_post_id"] == "777"
+
+    # Direct adapter test: page 2 failure or exceeding max_pages fails closed (never returns None)
+    adapter = WordPressDraftAdapter(
+        base_url="https://wp-pub.example", username="wp-bot", app_password="pw"
+    )
+    with respx.mock(assert_all_called=False) as mock:
+
+        def _broken_page2(request: httpx.Request) -> httpx.Response:
+            if request.url.params.get("page") == "1":
+                return httpx.Response(200, headers={"X-WP-TotalPages": "2"}, json=[])
+            return httpx.Response(500)
+
+        mock.get("https://wp-pub.example/wp-json/wp/v2/posts").mock(side_effect=_broken_page2)
+        with pytest.raises(httpx.HTTPStatusError):
+            await adapter.find_draft_by_correlation_meta(idempotency_key=ikey)
+
+    with respx.mock(assert_all_called=False) as mock:
+        mock.get("https://wp-pub.example/wp-json/wp/v2/posts").mock(
+            return_value=httpx.Response(200, headers={"X-WP-TotalPages": "5"}, json=[])
+        )
+        with pytest.raises(ValueError, match="search incomplete"):
+            await adapter.find_draft_by_correlation_meta(idempotency_key=ikey, max_pages=2)
+
+
+def test_endpoint_for_post_type_restricts_to_standard_posts() -> None:
+    assert _endpoint_for_post_type("post") == "posts"
+    assert _endpoint_for_post_type("posts") == "posts"
+
+    for invalid in (
+        "page",
+        "pages",
+        "custom_type",
+        "posts/../../users",
+        "post%2f..%2fusers",
+        "post?x=1",
+        "",
+    ):
+        with pytest.raises(ValueError, match="Unsupported WordPress post type"):
+            _endpoint_for_post_type(invalid)

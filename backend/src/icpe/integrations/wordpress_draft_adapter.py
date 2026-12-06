@@ -41,12 +41,19 @@ class WordPressDraftWriteResult:
 
 
 def _endpoint_for_post_type(wp_post_type: str) -> str:
+    """Allowlist only standard WordPress posts (`post` / `posts`); reject all other types."""
+    if not isinstance(wp_post_type, str) or any(
+        ch in wp_post_type for ch in ("/", "\\", "%", "?", "#")
+    ):
+        raise ValueError(
+            f"Unsupported WordPress post type: {wp_post_type!r}. Only 'post' is permitted."
+        )
     cleaned = wp_post_type.strip().lower()
     if cleaned in ("post", "posts"):
         return "posts"
-    if cleaned in ("page", "pages"):
-        return "pages"
-    return cleaned
+    raise ValueError(
+        f"Unsupported WordPress post type: {wp_post_type!r}. Only 'post' is permitted."
+    )
 
 
 class WordPressDraftAdapter:
@@ -156,30 +163,66 @@ class WordPressDraftAdapter:
                 await client.aclose()
 
     async def find_draft_by_correlation_meta(
-        self, *, idempotency_key: str, wp_post_type: str = "post"
+        self,
+        *,
+        idempotency_key: str,
+        wp_post_type: str = "post",
+        max_pages: int = 50,
     ) -> WordPressRemotePostState | None:
-        """Search existing drafts for a matching `_icpe_idempotency_key` meta value."""
+        """Paginate through all WordPress drafts to find `_icpe_idempotency_key`.
+
+        Fails closed (raises `ValueError` or `httpx.HTTPError`) if any page fails, returns an
+        unexpected payload, or exceeds `max_pages` without completing pagination.
+        """
         endpoint = _endpoint_for_post_type(wp_post_type)
+        per_page = 100
         client, owns = await self._get_client()
         try:
-            resp = await client.get(
-                f"{self.base_url}/wp-json/wp/v2/{endpoint}",
-                params={"status": "draft", "context": "edit", "per_page": 20},
-            )
-            resp.raise_for_status()
-            rows = resp.json()
-            if not isinstance(rows, list):
-                return None
-            for row in rows:
-                if not isinstance(row, dict):
-                    continue
-                meta = row.get("meta")
-                if (
-                    isinstance(meta, dict)
-                    and str(meta.get("_icpe_idempotency_key") or "") == idempotency_key
-                ):
-                    return self._parse_remote_state(row, wp_post_type=wp_post_type)
-            return None
+            page_num = 1
+            while True:
+                resp = await client.get(
+                    f"{self.base_url}/wp-json/wp/v2/{endpoint}",
+                    params={
+                        "status": "draft",
+                        "context": "edit",
+                        "per_page": per_page,
+                        "page": page_num,
+                    },
+                )
+                resp.raise_for_status()
+                rows = resp.json()
+                if not isinstance(rows, list):
+                    raise ValueError("Unexpected WordPress draft list payload.")
+
+                for row in rows:
+                    if not isinstance(row, dict):
+                        continue
+                    meta = row.get("meta")
+                    if (
+                        isinstance(meta, dict)
+                        and str(meta.get("_icpe_idempotency_key") or "") == idempotency_key
+                    ):
+                        return self._parse_remote_state(row, wp_post_type=wp_post_type)
+
+                raw_total_pages = resp.headers.get("X-WP-TotalPages")
+                if raw_total_pages is not None:
+                    try:
+                        total_pages = int(raw_total_pages)
+                    except ValueError as exc:
+                        raise ValueError(
+                            f"Invalid X-WP-TotalPages header: {raw_total_pages!r}"
+                        ) from exc
+                    if page_num >= total_pages:
+                        return None
+                else:
+                    if len(rows) < per_page or not rows:
+                        return None
+
+                if page_num >= max_pages:
+                    raise ValueError(
+                        f"Correlation lookup exceeded max_pages={max_pages}; search incomplete."
+                    )
+                page_num += 1
         finally:
             if owns:
                 await client.aclose()

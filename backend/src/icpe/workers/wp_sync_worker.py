@@ -432,9 +432,36 @@ class WordPressSyncWorker:
                 existing_remote = await adapter.find_draft_by_correlation_meta(
                     idempotency_key=idempotency_key, wp_post_type="post"
                 )
-            except (SSRFError, httpx.HTTPError):
-                existing_remote = None
-            if existing_remote is not None and existing_remote.remote_status == "draft":
+            except (SSRFError, httpx.HTTPError, ValueError) as exc:
+                await self._transition_fenced(
+                    tenant_id=tenant_id,
+                    job_id=job_id,
+                    fencing_token=fencing_token,
+                    new_status="requires_attention",
+                    dispatch_status="done",
+                    step="correlation_lookup_failed",
+                    error_code="correlation_lookup_failed",
+                    error_message=f"Correlation metadata lookup failed: {exc}",
+                )
+                return
+
+            if existing_remote is not None:
+                if existing_remote.remote_status != "draft":
+                    await self._transition_fenced(
+                        tenant_id=tenant_id,
+                        job_id=job_id,
+                        fencing_token=fencing_token,
+                        new_status="requires_attention",
+                        dispatch_status="done",
+                        step="correlation_remote_state_mismatch",
+                        wp_post_id=existing_remote.wp_post_id,
+                        error_code="remote_state_mismatch",
+                        error_message=(
+                            f"Recovered WordPress post {existing_remote.wp_post_id} has "
+                            f"remote_status='{existing_remote.remote_status}' (expected 'draft')."
+                        ),
+                    )
+                    return
                 await self._record_draft_success(
                     tenant_id=tenant_id,
                     site_id=site_id,
