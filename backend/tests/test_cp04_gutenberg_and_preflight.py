@@ -86,6 +86,14 @@ def test_validate_gutenberg_html_detects_malformed_and_unsafe_html() -> None:
     assert validate_gutenberg_html('<a href="javascript:alert(1)">x</a>') != []
     assert validate_gutenberg_html('<p onclick="alert(1)">x</p>') != []
     assert validate_gutenberg_html("<!-- wp:paragraph --><p>ok</p>") != []
+    # Mismatched nested Gutenberg block comments (same open/close multiset, wrong nesting order)
+    mismatched_nested = (
+        "<!-- wp:group --><div><!-- wp:paragraph --><p>hi</p>"
+        "<!-- /wp:group --></div><!-- /wp:paragraph -->"
+    )
+    nested_errors = validate_gutenberg_html(mismatched_nested)
+    assert any("Mismatched Gutenberg block comment" in err for err in nested_errors)
+    assert validate_gutenberg_html("<!-- /wp:paragraph -->") != []
 
 
 async def _seed_preflight_project(
@@ -385,3 +393,55 @@ async def test_preflight_blocks_unapproved_links_and_bad_images(
         "unapproved_external_link",
         "untrusted_external_domain",
     }.issubset(codes)
+
+
+@pytest.mark.asyncio
+async def test_preflight_blocks_internal_link_scheme_and_protocol_relative_bypasses(
+    api_client: AsyncClient, db_session: AsyncSession
+) -> None:
+    tenant_a = "tenant-pf-int-bypass"
+    headers_a = {"X-Tenant-Id": tenant_a, "X-Dev-User": "editor-a"}
+
+    _, project_id, _, _, _ = await _seed_preflight_project(
+        db_session,
+        tenant_id=tenant_a,
+        blocks_json=[{"type": "core/paragraph", "content": "محتوای معتبر"}],
+        internal_links=[
+            {
+                "target_url": "javascript:alert(1)",
+                "target_title": "XSS",
+                "anchor_text": "XSS",
+                "approval_status": "approved",
+            },
+            {
+                "target_url": "//attacker.example/phish",
+                "target_title": "Proto-rel",
+                "anchor_text": "Proto-rel",
+                "approval_status": "approved",
+            },
+            {
+                "target_url": "https://evil.example/steal",
+                "target_title": "External",
+                "anchor_text": "External",
+                "approval_status": "approved",
+            },
+            {
+                "target_url": "/safe-internal-guide/",
+                "target_title": "Safe Relative",
+                "anchor_text": "Safe Relative",
+                "approval_status": "approved",
+            },
+        ],
+    )
+
+    resp = await api_client.post(
+        f"/api/v1/projects/{project_id}/wordpress/preflight", headers=headers_a
+    )
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["ok"] is False
+    by_field = {e["field"]: e["code"] for e in data["blocking_errors"]}
+    assert by_field.get("internal_links_json[0]") == "unsafe_internal_link"
+    assert by_field.get("internal_links_json[1]") == "unsafe_internal_link"
+    assert by_field.get("internal_links_json[2]") == "invalid_internal_link_domain"
+    assert "internal_links_json[3]" not in by_field

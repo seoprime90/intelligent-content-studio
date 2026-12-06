@@ -280,8 +280,48 @@ class WpPreflightService:
                             field=f"internal_links_json[{idx}]",
                         )
                     )
-                parsed_internal = urlsplit(link.target_url.strip())
-                if parsed_internal.scheme and parsed_internal.hostname:
+                raw_target = link.target_url.strip()
+                if not raw_target or raw_target.startswith("\\"):
+                    blocking_errors.append(
+                        WordPressPreflightIssue(
+                            code="unsafe_internal_link",
+                            message=f"Internal link '{link.target_url}' is not a valid safe URL.",
+                            field=f"internal_links_json[{idx}]",
+                        )
+                    )
+                    continue
+
+                parsed_internal = urlsplit(raw_target)
+                scheme_lower = parsed_internal.scheme.lower()
+                if scheme_lower:
+                    if scheme_lower not in ("http", "https"):
+                        blocking_errors.append(
+                            WordPressPreflightIssue(
+                                code="unsafe_internal_link",
+                                message=(
+                                    f"Internal link '{link.target_url}' uses forbidden scheme "
+                                    f"'{scheme_lower}'."
+                                ),
+                                field=f"internal_links_json[{idx}]",
+                            )
+                        )
+                        continue
+                    if (
+                        not parsed_internal.hostname
+                        or parsed_internal.username is not None
+                        or parsed_internal.password is not None
+                    ):
+                        blocking_errors.append(
+                            WordPressPreflightIssue(
+                                code="unsafe_internal_link",
+                                message=(
+                                    f"Internal link '{link.target_url}' has invalid host or "
+                                    "embedded credentials."
+                                ),
+                                field=f"internal_links_json[{idx}]",
+                            )
+                        )
+                        continue
                     link_host = parsed_internal.hostname.strip().lower().removeprefix("www.")
                     if link_host != site_host:
                         blocking_errors.append(
@@ -294,6 +334,27 @@ class WpPreflightService:
                                 field=f"internal_links_json[{idx}]",
                             )
                         )
+                elif parsed_internal.netloc or raw_target.startswith("//"):
+                    blocking_errors.append(
+                        WordPressPreflightIssue(
+                            code="unsafe_internal_link",
+                            message=(
+                                f"Protocol-relative internal link '{link.target_url}' is forbidden."
+                            ),
+                            field=f"internal_links_json[{idx}]",
+                        )
+                    )
+                elif not raw_target.startswith("/"):
+                    blocking_errors.append(
+                        WordPressPreflightIssue(
+                            code="unsafe_internal_link",
+                            message=(
+                                f"Internal link '{link.target_url}' must be an absolute "
+                                "HTTP(S) site URL or a root-relative '/' path."
+                            ),
+                            field=f"internal_links_json[{idx}]",
+                        )
+                    )
 
             try:
                 external_links = _EXTERNAL_LINKS_ADAPTER.validate_python(

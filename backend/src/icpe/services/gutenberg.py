@@ -30,8 +30,7 @@ _VOID_HTML_TAGS: frozenset[str] = frozenset(
     {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "wbr"}
 )
 _FORBIDDEN_HTML_TAGS: frozenset[str] = frozenset({"script", "iframe", "object", "embed", "style"})
-_WP_OPEN_COMMENT_RE = re.compile(r"<!--\s+wp:([a-z0-9/-]+)(?:\s+\{.*?\})?\s+-->")
-_WP_CLOSE_COMMENT_RE = re.compile(r"<!--\s+/wp:([a-z0-9/-]+)\s+-->")
+_WP_COMMENT_RE = re.compile(r"<!--\s*(/?)wp:([a-z0-9/-]+)(?:\s+\{.*?\})?\s*(/?)-->")
 _BLOCK_ADAPTER: TypeAdapter[GutenbergBlock] = TypeAdapter(GutenbergBlock)
 
 
@@ -151,10 +150,28 @@ def validate_gutenberg_html(serialized: str) -> list[str]:
     if parser.stack:
         errors.append(f"Unclosed HTML tags remaining: {', '.join(parser.stack)}.")
 
-    opens = _WP_OPEN_COMMENT_RE.findall(serialized)
-    closes = _WP_CLOSE_COMMENT_RE.findall(serialized)
-    if opens != closes:
-        errors.append(f"Unbalanced Gutenberg block comments (opened={opens!r}, closed={closes!r}).")
+    wp_stack: list[str] = []
+    for match in _WP_COMMENT_RE.finditer(serialized):
+        is_closing = match.group(1) == "/"
+        block_name = match.group(2)
+        is_self_closing = match.group(3) == "/"
+        if is_self_closing and not is_closing:
+            continue
+        if not is_closing:
+            wp_stack.append(block_name)
+        else:
+            if not wp_stack:
+                errors.append(f"Unexpected closing Gutenberg comment <!-- /wp:{block_name} -->.")
+            elif wp_stack[-1] != block_name:
+                errors.append(
+                    f"Mismatched Gutenberg block comment <!-- /wp:{block_name} --> "
+                    f"(expected <!-- /wp:{wp_stack[-1]} -->)."
+                )
+            else:
+                wp_stack.pop()
+
+    if wp_stack:
+        errors.append(f"Unclosed Gutenberg block comments remaining: {', '.join(wp_stack)}.")
 
     return errors
 
