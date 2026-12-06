@@ -775,11 +775,49 @@ class SeoEnrichmentService:
         )
         trusted_domains = {s.domain for s in trusted_sources}
 
-        internal_links = (
-            body.internal_links
-            if body.internal_links is not None
-            else _INTERNAL_LINKS_ADAPTER.validate_python(source.internal_links_json)
-        )
+        if body.internal_links is not None:
+            pages = await self._pages.list_pages(db, tenant_id=tenant_id, site_id=project.site_id)
+            page_by_id = {p.id: p for p in pages}
+            article_slug = normalize_slug(article.slug or article.title)
+            seen_page_ids: set[str] = set()
+            internal_links: list[InternalLinkItem] = []
+            for lnk in body.internal_links:
+                if not lnk.target_page_id or lnk.target_page_id not in page_by_id:
+                    raise ValidationConflictError(
+                        f"Internal link target_page_id '{lnk.target_page_id}' "
+                        "not found in project site inventory"
+                    )
+                if lnk.target_page_id in seen_page_ids:
+                    raise ValidationConflictError(
+                        f"Duplicate internal link target_page_id '{lnk.target_page_id}'"
+                    )
+                page = page_by_id[lnk.target_page_id]
+                if normalize_slug(page.slug) == article_slug:
+                    raise ValidationConflictError(
+                        f"Self-link to article slug '{article_slug}' is not allowed"
+                    )
+                if extract_domain(lnk.target_url) != extract_domain(page.url) or normalize_url_path(
+                    lnk.target_url
+                ) != normalize_url_path(page.url):
+                    raise ValidationConflictError(
+                        f"Internal link URL '{lnk.target_url}' does not match "
+                        f"ContentPage '{page.id}' URL '{page.url}'"
+                    )
+                seen_page_ids.add(page.id)
+                approval_status = "approved" if lnk.origin == "manual" else lnk.approval_status
+                internal_links.append(
+                    InternalLinkItem(
+                        target_page_id=page.id,
+                        target_url=page.url,
+                        target_title=page.title,
+                        anchor_text=lnk.anchor_text.strip(),
+                        origin=lnk.origin,
+                        approval_status=approval_status,
+                        matched_keyword=lnk.matched_keyword or page.focus_keyword,
+                    )
+                )
+        else:
+            internal_links = _INTERNAL_LINKS_ADAPTER.validate_python(source.internal_links_json)
         raw_external = (
             body.external_links
             if body.external_links is not None

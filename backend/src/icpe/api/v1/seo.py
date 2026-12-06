@@ -457,6 +457,8 @@ async def delete_trusted_source(
     source_repo: Annotated[TrustedSourceRepository, Depends(get_trusted_source_repo)],
 ) -> Response:
     await site_repo.get_site(db, tenant_id=ctx.tenant_id, site_id=site_id)
-    await source_repo.delete_source(db, tenant_id=ctx.tenant_id, source_id=source_id)
+    await source_repo.delete_source(
+        db, tenant_id=ctx.tenant_id, site_id=site_id, source_id=source_id
+    )
     await db.commit()
     return Response(status_code=status.HTTP_204_NO_CONTENT)

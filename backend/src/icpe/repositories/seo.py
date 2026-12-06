@@ -83,17 +83,20 @@ class TrustedSourceRepository:
             ) from exc
         return src
 
-    async def delete_source(self, session: AsyncSession, *, tenant_id: str, source_id: str) -> None:
+    async def delete_source(
+        self, session: AsyncSession, *, tenant_id: str, site_id: str, source_id: str
+    ) -> None:
         res = await session.execute(
             select(TrustedExternalSource).where(
                 TrustedExternalSource.id == source_id,
                 TrustedExternalSource.tenant_id == tenant_id,
+                TrustedExternalSource.site_id == site_id,
             )
         )
         src = res.scalar_one_or_none()
         if src is None:
             raise EntityNotFoundError(
-                f"TrustedExternalSource '{source_id}' not found in tenant scope"
+                f"TrustedExternalSource '{source_id}' not found in site '{site_id}'"
             )
         await session.delete(src)
         await session.flush()

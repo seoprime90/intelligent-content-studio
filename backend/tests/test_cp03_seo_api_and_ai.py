@@ -580,3 +580,196 @@ async def test_cp03_tenant_isolation_and_rbac(
         ).status_code == 403
     finally:
         app.dependency_overrides.pop(get_tenant_context, None)
+
+
+@pytest.mark.asyncio
+async def test_cp03_site_scoped_trusted_source_delete_and_internal_link_validation(
+    api_client: AsyncClient, db_engine: AsyncEngine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tenant_id = "tenant-cp03-reg"
+    other_tenant = "tenant-cp03-reg-other"
+    factory = async_sessionmaker(bind=db_engine, expire_on_commit=False, autoflush=False)
+    async with factory() as session:
+        ids_1 = await _seed_seo_fixture(session, tenant_id)
+        site_repo = SiteRepository(CredentialVault())
+        site_2 = await site_repo.create_site(
+            session, tenant_id=tenant_id, name="Site Two", domain="site2.example"
+        )
+        site_2_page = ContentPage(
+            tenant_id=tenant_id,
+            site_id=site_2.id,
+            external_id="201",
+            content_type="post",
+            wp_status="publish",
+            url="https://site2.example/other-site-page",
+            slug="other-site-page",
+            title="صفحه سایت دوم",
+            focus_keyword="سایت دوم",
+            rankmath_source="none",
+        )
+        global_src = TrustedExternalSource(
+            tenant_id=tenant_id,
+            site_id=None,
+            domain="iso.org",
+            label="ISO Global",
+            category="standards",
+            language="en",
+        )
+        session.add_all([site_2_page, global_src])
+        await session.commit()
+        site_2_id = site_2.id
+        site_2_page_id = site_2_page.id
+        global_src_id = global_src.id
+
+    headers = {"X-Tenant-Id": tenant_id}
+    other_headers = {"X-Tenant-Id": other_tenant}
+    await _enable_nine_router(api_client, headers)
+    monkeypatch.setattr(
+        ProviderRegistry,
+        "build_adapter",
+        lambda _self, _p: _MockSeoLLM("success", extra_page_id=ids_1["ai_page_id"]),
+    )
+
+    # 1. Site-scoped trusted-source deletion
+    src_res = await api_client.post(
+        f"/api/v1/sites/{ids_1['site_id']}/trusted-sources",
+        json={"domain": "nih.gov", "label": "NIH"},
+        headers=headers,
+    )
+    assert src_res.status_code == 201
+    src_id = src_res.json()["id"]
+
+    # Wrong site in same tenant -> 404
+    assert (
+        await api_client.delete(
+            f"/api/v1/sites/{site_2_id}/trusted-sources/{src_id}",
+            headers=headers,
+        )
+    ).status_code == 404
+
+    # Tenant-global source (site_id IS NULL) cannot be deleted via site-specific endpoint -> 404
+    assert (
+        await api_client.delete(
+            f"/api/v1/sites/{ids_1['site_id']}/trusted-sources/{global_src_id}",
+            headers=headers,
+        )
+    ).status_code == 404
+
+    # Cross-tenant delete -> 404
+    assert (
+        await api_client.delete(
+            f"/api/v1/sites/{ids_1['site_id']}/trusted-sources/{src_id}",
+            headers=other_headers,
+        )
+    ).status_code == 404
+
+    # Correct site in same tenant -> 204
+    assert (
+        await api_client.delete(
+            f"/api/v1/sites/{ids_1['site_id']}/trusted-sources/{src_id}",
+            headers=headers,
+        )
+    ).status_code == 204
+
+    # 2. User-supplied internal links validation in PATCH
+    gen_res = await api_client.post(
+        f"/api/v1/projects/{ids_1['project_id']}/articles/{ids_1['article_id']}/seo/generate",
+        json={"include_ai_links": False},
+        headers=headers,
+    )
+    assert gen_res.status_code == 201
+    seo_id = gen_res.json()["id"]
+    base_patch = {
+        "seo_title": "راهنمای جامع خرید کفش کوهنوردی حرفه‌ای و ضدآب",
+        "meta_description": (
+            "در این راهنمای جامع با نکات مهم انتخاب و خرید کفش کوهنوردی مناسب "
+            "و بررسی زیره ویبرام آشنا شوید."
+        ),
+        "slug": "راهنمای-خرید-کفش-کوهنوردی",
+        "focus_keyword": "کفش کوهنوردی",
+    }
+
+    # Unknown page ID -> 409
+    bad_unknown = await api_client.patch(
+        f"/api/v1/projects/{ids_1['project_id']}/articles/{ids_1['article_id']}/seo/{seo_id}",
+        json={
+            **base_patch,
+            "internal_links": [
+                {
+                    "target_page_id": "pg_missing",
+                    "target_url": f"https://{tenant_id}.example/backpack-guide",
+                    "target_title": "جعلی",
+                    "anchor_text": "کوله",
+                    "origin": "manual",
+                    "approval_status": "approved",
+                }
+            ],
+        },
+        headers=headers,
+    )
+    assert bad_unknown.status_code == 409
+
+    # Cross-site page ID (same tenant) -> 409
+    bad_cross_site = await api_client.patch(
+        f"/api/v1/projects/{ids_1['project_id']}/articles/{ids_1['article_id']}/seo/{seo_id}",
+        json={
+            **base_patch,
+            "internal_links": [
+                {
+                    "target_page_id": site_2_page_id,
+                    "target_url": "https://site2.example/other-site-page",
+                    "target_title": "صفحه سایت دوم",
+                    "anchor_text": "سایت دوم",
+                    "origin": "manual",
+                    "approval_status": "approved",
+                }
+            ],
+        },
+        headers=headers,
+    )
+    assert bad_cross_site.status_code == 409
+
+    # URL/page-ID mismatch -> 409
+    bad_mismatch = await api_client.patch(
+        f"/api/v1/projects/{ids_1['project_id']}/articles/{ids_1['article_id']}/seo/{seo_id}",
+        json={
+            **base_patch,
+            "internal_links": [
+                {
+                    "target_page_id": ids_1["ai_page_id"],
+                    "target_url": "https://evil.example/phish",
+                    "target_title": "جعلی",
+                    "anchor_text": "کوله پشتی",
+                    "origin": "manual",
+                    "approval_status": "approved",
+                }
+            ],
+        },
+        headers=headers,
+    )
+    assert bad_mismatch.status_code == 409
+
+    # Valid same-site manual internal link -> 200
+    good_patch = await api_client.patch(
+        f"/api/v1/projects/{ids_1['project_id']}/articles/{ids_1['article_id']}/seo/{seo_id}",
+        json={
+            **base_patch,
+            "internal_links": [
+                {
+                    "target_page_id": ids_1["ai_page_id"],
+                    "target_url": f"https://{tenant_id}.example/backpack-guide",
+                    "target_title": "عنوان دلخواه",
+                    "anchor_text": "راهنمای کوله پشتی",
+                    "origin": "manual",
+                    "approval_status": "pending",
+                }
+            ],
+        },
+        headers=headers,
+    )
+    assert good_patch.status_code == 200
+    saved_links = good_patch.json()["internal_links"]
+    assert len(saved_links) == 1
+    assert saved_links[0]["target_page_id"] == ids_1["ai_page_id"]
+    assert saved_links[0]["target_title"] == "راهنمای انتخاب کوله پشتی کوهنوردی"
+    assert saved_links[0]["approval_status"] == "approved"
