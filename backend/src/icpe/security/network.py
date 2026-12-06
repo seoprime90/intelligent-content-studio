@@ -271,9 +271,7 @@ class SSRFAsyncHTTPTransport(httpx.AsyncHTTPTransport):
         network_backend: SSRFNetworkBackend | None = None,
         allowed_ports: frozenset[int] = DEFAULT_ALLOWED_PORTS,
     ) -> None:
-        effective_limits = limits or httpx.Limits(
-            max_connections=100, max_keepalive_connections=20
-        )
+        effective_limits = limits or httpx.Limits(max_connections=100, max_keepalive_connections=20)
         if proxy is not None:
             raise SSRFError(
                 "Explicit outbound HTTP proxies are disabled: fail-closed SSRF policy "

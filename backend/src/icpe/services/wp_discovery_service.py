@@ -43,9 +43,7 @@ class WordPressDiscoveryService:
             db, tenant_id=tenant_id, site_id=site_id, provider="wordpress"
         )
         config = (integration.config_json or {}) if integration is not None else {}
-        creds = (
-            self._site_repo.decrypt_credentials(integration) if integration is not None else {}
-        )
+        creds = self._site_repo.decrypt_credentials(integration) if integration is not None else {}
         base_url = str(config.get("base_url") or site.base_url).strip().rstrip("/")
         username = str(creds.get("username") or config.get("username") or "")
         app_password = str(creds.get("app_password") or "")
