@@ -14,6 +14,7 @@ from icpe.api.v1 import (
     keywords,
     mappings,
     projects,
+    seo,
     sites,
     sync,
     tenants,
@@ -34,3 +35,5 @@ api_v1_router.include_router(clusters.router)
 api_v1_router.include_router(intelligence.router)
 api_v1_router.include_router(projects.router)
 api_v1_router.include_router(articles.router)
+api_v1_router.include_router(seo.seo_router)
+api_v1_router.include_router(seo.trusted_sources_router)
