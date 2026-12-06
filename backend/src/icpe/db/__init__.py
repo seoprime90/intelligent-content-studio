@@ -52,6 +52,13 @@ from icpe.db.session import (
     open_tenant_session,
     tenant_session_scope,
 )
+from icpe.db.wp_models import (
+    WordPressPostMapping,
+    WordPressSiteCapability,
+    WordPressSyncDispatch,
+    WordPressSyncEvent,
+    WordPressSyncJob,
+)
 
 __all__ = [
     "AICapability",
@@ -88,6 +95,11 @@ __all__ = [
     "TenantMembership",
     "TopicCluster",
     "User",
+    "WordPressPostMapping",
+    "WordPressSiteCapability",
+    "WordPressSyncDispatch",
+    "WordPressSyncEvent",
+    "WordPressSyncJob",
     "dispose_engine",
     "get_auth_db",
     "get_auth_engine",

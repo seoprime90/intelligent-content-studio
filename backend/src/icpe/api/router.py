@@ -18,6 +18,7 @@ from icpe.api.v1 import (
     sites,
     sync,
     tenants,
+    wordpress,
 )
 
 api_v1_router = APIRouter(prefix="/api/v1")
@@ -37,3 +38,4 @@ api_v1_router.include_router(projects.router)
 api_v1_router.include_router(articles.router)
 api_v1_router.include_router(seo.seo_router)
 api_v1_router.include_router(seo.trusted_sources_router)
+api_v1_router.include_router(wordpress.router)

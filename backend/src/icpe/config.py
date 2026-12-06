@@ -189,8 +189,9 @@ class Settings(BaseSettings):
     anthropic_api_key: str = Field(default="", repr=False)
     google_ai_api_key: str = Field(default="", repr=False)
 
-    # HTTP integration timeouts
+    # HTTP integration timeouts & optional controlled WordPress egress proxy
     integration_timeout_seconds: float = 20.0
+    wp_egress_proxy_url: str = Field(default="", repr=False)
 
     @model_validator(mode="after")
     def validate_production_security(self) -> Self:

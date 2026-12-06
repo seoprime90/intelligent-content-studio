@@ -908,3 +908,4 @@ class ArticleSeoEnrichment(Base, TimestampMixin, TenantScopedMixin):
 
 
 import icpe.db.auth_models  # noqa: E402, F401
+import icpe.db.wp_models  # noqa: E402, F401
