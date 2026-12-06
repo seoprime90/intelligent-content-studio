@@ -2,15 +2,21 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from urllib.parse import urlsplit
+
+import httpx
 from fastapi import HTTPException, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from icpe.db.wp_models import WordPressPostMapping, WordPressSyncEvent, WordPressSyncJob
+from icpe.integrations.wordpress_draft_adapter import WordPressDraftAdapter
 from icpe.repositories.articles import ArticleRepository
 from icpe.repositories.projects import ContentProjectRepository
 from icpe.repositories.sites import SiteRepository
 from icpe.repositories.wp_sync import WordPressSyncRepository
 from icpe.schemas.wordpress import WordPressJobResolveRequest
+from icpe.security.network import SSRFError
 from icpe.services.wp_preflight_service import WpPreflightService
 from icpe.services.wp_wakeup import WordPressWakeupBus
 
@@ -27,6 +33,7 @@ class WpPublishService:
         sync_repo: WordPressSyncRepository,
         preflight_service: WpPreflightService,
         wakeup_bus: WordPressWakeupBus,
+        adapter_factory: Callable[..., WordPressDraftAdapter] | None = None,
     ) -> None:
         self._project_repo = project_repo
         self._article_repo = article_repo
@@ -34,6 +41,22 @@ class WpPublishService:
         self._sync_repo = sync_repo
         self._preflight = preflight_service
         self._wakeup = wakeup_bus
+        self._adapter_factory = adapter_factory or self._default_adapter_factory
+
+    @staticmethod
+    def _default_adapter_factory(
+        *,
+        base_url: str,
+        username: str,
+        app_password: str,
+        verify_ssl: bool,
+    ) -> WordPressDraftAdapter:
+        return WordPressDraftAdapter(
+            base_url=base_url,
+            username=username,
+            app_password=app_password,
+            verify_ssl=verify_ssl,
+        )
 
     async def enqueue_create_draft(
         self,
@@ -43,7 +66,6 @@ class WpPublishService:
         project_id: str,
         actor: str,
         confirm_draft_only: bool,
-        wp_post_type: str = "post",
     ) -> WordPressSyncJob:
         if not confirm_draft_only:
             raise HTTPException(
@@ -124,7 +146,6 @@ class WpPublishService:
         actor: str,
         expected_wp_post_id: str,
         confirm_draft_only: bool,
-        wp_post_type: str = "post",
     ) -> WordPressSyncJob:
         if not confirm_draft_only:
             raise HTTPException(
@@ -280,13 +301,86 @@ class WpPublishService:
 
         if body.action == "attach_existing":
             wp_post_id = (body.wp_post_id or "").strip()
-            if not wp_post_id:
+            if not wp_post_id or not wp_post_id.isdigit():
                 raise HTTPException(
                     status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                    detail="wp_post_id is required when action is 'attach_existing'.",
+                    detail="wp_post_id must be a numeric WordPress post ID when attaching.",
                 )
             site = await self._site_repo.get_site(db, tenant_id, job.site_id)
-            base_url = site.base_url.strip().rstrip("/")
+            integration = await self._site_repo.get_integration(
+                db, tenant_id=tenant_id, site_id=site.id, provider="wordpress"
+            )
+            if integration is None:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="WordPress integration is not configured for this site.",
+                )
+            config = integration.config_json or {}
+            creds = self._site_repo.decrypt_credentials(integration)
+            base_url = str(config.get("base_url") or site.base_url).strip().rstrip("/")
+            username = str(creds.get("username") or config.get("username") or "")
+            app_password = str(creds.get("app_password") or "")
+            verify_ssl = bool(config.get("verify_ssl", True))
+
+            adapter = self._adapter_factory(
+                base_url=base_url,
+                username=username,
+                app_password=app_password,
+                verify_ssl=verify_ssl,
+            )
+            try:
+                remote = await adapter.get_post_edit_context(
+                    wp_post_id=wp_post_id, wp_post_type="post"
+                )
+            except SSRFError as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=f"WordPress verification blocked by SSRF policy: {exc}",
+                ) from exc
+            except (httpx.HTTPError, ValueError) as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_502_BAD_GATEWAY,
+                    detail=f"Unable to verify WordPress post {wp_post_id}: {exc}",
+                ) from exc
+
+            if remote is None:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail=f"WordPress post {wp_post_id} was not found.",
+                )
+            if remote.wp_post_id != wp_post_id or remote.wp_post_type != "post":
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=(
+                        f"WordPress post {wp_post_id} has unexpected type '{remote.wp_post_type}' "
+                        "(expected 'post')."
+                    ),
+                )
+            if remote.remote_status != "draft":
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=(
+                        f"WordPress post {wp_post_id} has remote_status='{remote.remote_status}'; "
+                        "only 'draft' posts can be attached."
+                    ),
+                )
+            if remote.wp_preview_url:
+                preview_host = (
+                    (urlsplit(remote.wp_preview_url).hostname or "")
+                    .strip()
+                    .lower()
+                    .removeprefix("www.")
+                )
+                site_host = site.domain.strip().lower().removeprefix("www.")
+                if preview_host and site_host and preview_host != site_host:
+                    raise HTTPException(
+                        status_code=status.HTTP_409_CONFLICT,
+                        detail=(
+                            f"WordPress post {wp_post_id} preview host '{preview_host}' "
+                            f"does not match site domain '{site.domain}'."
+                        ),
+                    )
+
             await self._sync_repo.upsert_mapping(
                 db,
                 tenant_id=tenant_id,
@@ -296,12 +390,12 @@ class WpPublishService:
                 article_version=job.article_version,
                 seo_enrichment_id=job.seo_enrichment_id,
                 seo_version=job.seo_version,
-                wp_post_id=wp_post_id,
-                wp_post_type="post",
-                remote_status="draft",
-                remote_modified_gmt=None,
-                wp_edit_url=f"{base_url}/wp-admin/post.php?post={wp_post_id}&action=edit",
-                wp_preview_url=None,
+                wp_post_id=remote.wp_post_id,
+                wp_post_type=remote.wp_post_type,
+                remote_status=remote.remote_status,
+                remote_modified_gmt=remote.remote_modified_gmt,
+                wp_edit_url=remote.wp_edit_url,
+                wp_preview_url=remote.wp_preview_url,
                 sync_status="draft_created",
             )
             resolved = await self._sync_repo.resolve_attention_job(
@@ -309,7 +403,7 @@ class WpPublishService:
                 tenant_id=tenant_id,
                 job=job,
                 new_status="completed",
-                wp_post_id=wp_post_id,
+                wp_post_id=remote.wp_post_id,
                 actor=actor,
                 action=body.action,
                 note=body.note,

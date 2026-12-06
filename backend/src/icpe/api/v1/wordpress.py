@@ -197,7 +197,6 @@ async def create_wordpress_draft(
         project_id=project_id,
         actor=ctx.actor,
         confirm_draft_only=body.confirm_draft_only,
-        wp_post_type=body.wp_post_type,
     )
     return _to_job_read(job)
 
@@ -221,7 +220,6 @@ async def update_wordpress_draft(
         actor=ctx.actor,
         expected_wp_post_id=body.expected_wp_post_id,
         confirm_draft_only=body.confirm_draft_only,
-        wp_post_type=body.wp_post_type,
     )
     return _to_job_read(job)
 

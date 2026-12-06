@@ -67,18 +67,16 @@ class WordPressPreflightReport(BaseModel):
 
 
 class WordPressDraftCreateRequest(BaseModel):
-    """Human-approved request to enqueue idempotent draft-only WordPress creation."""
+    """Human-approved request to enqueue idempotent draft-only WordPress post creation."""
 
     confirm_draft_only: bool
-    wp_post_type: str = Field(default="post", min_length=1, max_length=64)
 
 
 class WordPressDraftUpdateRequest(BaseModel):
-    """Human-approved request to enqueue an update to an existing WordPress draft."""
+    """Human-approved request to enqueue an update to an existing WordPress draft post."""
 
     expected_wp_post_id: str = Field(min_length=1, max_length=64)
     confirm_draft_only: bool
-    wp_post_type: str = Field(default="post", min_length=1, max_length=64)
 
 
 class WordPressJobResolveRequest(BaseModel):

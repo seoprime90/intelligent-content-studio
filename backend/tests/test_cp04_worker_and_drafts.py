@@ -24,8 +24,14 @@ from icpe.db.models import (
     Tenant,
 )
 from icpe.db.session import open_tenant_session
-from icpe.db.wp_models import WordPressPostMapping, WordPressSyncDispatch, WordPressSyncJob
+from icpe.db.wp_models import (
+    WordPressPostMapping,
+    WordPressSiteCapability,
+    WordPressSyncDispatch,
+    WordPressSyncJob,
+)
 from icpe.repositories.wp_sync import WordPressSyncRepository
+from icpe.schemas.wordpress import WordPressDraftCreateRequest, WordPressDraftUpdateRequest
 from icpe.security.auth import (
     TenantContext,
     get_authoritative_tenant_context,
@@ -246,6 +252,27 @@ async def test_idempotent_draft_create_and_worker_execution(
             )
 
         mock.post("https://wp-pub.example/wp-json/wp/v2/posts").mock(side_effect=_handle_create)
+        mock.get("https://wp-pub.example/wp-json/wp/v2/posts/777").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "id": 777,
+                    "type": "post",
+                    "status": "draft",
+                    "modified_gmt": "2026-12-06T12:00:00",
+                    "link": "https://wp-pub.example/?p=777&preview=true",
+                    "slug": "persian-wp-draft",
+                    "title": {"raw": "مقاله تستی وردپرس"},
+                    "content": {
+                        "raw": (
+                            "<!-- wp:paragraph -->\n"
+                            "<p>محتوای فارسی با نیم\u200cفاصله.</p>\n"
+                            "<!-- /wp:paragraph -->"
+                        )
+                    },
+                },
+            )
+        )
         processed = await worker.poll_once()
         assert processed == 1
 
@@ -311,12 +338,28 @@ async def test_first_write_timeout_enters_requires_attention_and_resolve(
     assert job_resp.json()["error_code"] == "unknown_create_outcome"
     assert job_resp.json()["attempt_count"] == 1
 
-    # Resolve by attaching existing remote draft
-    resolve_resp = await api_client.post(
-        f"/api/v1/wordpress/jobs/{job_id}/resolve",
-        headers=headers_editor,
-        json={"action": "attach_existing", "wp_post_id": "888", "note": "Verified in WP admin"},
-    )
+    # Resolve by attaching existing remote draft (verified via context=edit)
+    with respx.mock(assert_all_called=False) as mock:
+        mock.get("https://wp-pub.example/wp-json/wp/v2/posts/888").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "id": 888,
+                    "type": "post",
+                    "status": "draft",
+                    "modified_gmt": "2026-12-06T12:15:00",
+                    "link": "https://wp-pub.example/?p=888&preview=true",
+                    "slug": "persian-wp-draft",
+                    "title": {"raw": "مقاله تستی وردپرس"},
+                    "content": {"raw": "<p>draft</p>"},
+                },
+            )
+        )
+        resolve_resp = await api_client.post(
+            f"/api/v1/wordpress/jobs/{job_id}/resolve",
+            headers=headers_editor,
+            json={"action": "attach_existing", "wp_post_id": "888", "note": "Verified in WP admin"},
+        )
     assert resolve_resp.status_code == 200
     assert resolve_resp.json()["status"] == "completed"
     assert resolve_resp.json()["wp_post_id"] == "888"
@@ -611,3 +654,407 @@ async def test_lease_reclaim_fencing_token_and_untrusted_redis_hint(
     ).scalar_one()
     assert disp.status == "running"
     _ = WordPressSyncJob  # keep import used
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("scenario", "expected_code"),
+    [
+        ("non_draft", "remote_state_mismatch"),
+        ("missing", "create_verification_failed"),
+        ("readback_timeout", "create_verification_failed"),
+    ],
+)
+async def test_create_draft_post_create_readback_failures_enter_requires_attention(
+    api_client: AsyncClient,
+    db_session: AsyncSession,
+    db_engine: AsyncEngine,
+    scenario: str,
+    expected_code: str,
+) -> None:
+    ids = await _seed_publish_ready_project(db_session, tenant_id=f"tenant-f1-{scenario}")
+    headers_editor = {"X-Tenant-Id": ids["tenant_id"], "X-Dev-User": "editor-1"}
+
+    enqueue_resp = await api_client.post(
+        f"/api/v1/projects/{ids['project_id']}/wordpress/drafts",
+        headers=headers_editor,
+        json={"confirm_draft_only": True},
+    )
+    assert enqueue_resp.status_code == 202
+    job_id = enqueue_resp.json()["id"]
+
+    factory = async_sessionmaker(bind=db_engine, expire_on_commit=False, autoflush=False)
+    worker = WordPressSyncWorker(session_factory=factory, worker_id=f"w-f1-{scenario}")
+
+    with respx.mock(assert_all_called=False) as mock:
+        mock.post("https://wp-pub.example/wp-json/wp/v2/posts").mock(
+            return_value=httpx.Response(
+                201,
+                json={
+                    "id": 501,
+                    "type": "post",
+                    "status": "draft",
+                    "title": {"raw": "t"},
+                    "content": {"raw": "c"},
+                },
+            )
+        )
+        if scenario == "non_draft":
+            mock.get("https://wp-pub.example/wp-json/wp/v2/posts/501").mock(
+                return_value=httpx.Response(
+                    200,
+                    json={
+                        "id": 501,
+                        "type": "post",
+                        "status": "publish",
+                        "title": {"raw": "t"},
+                        "content": {"raw": "c"},
+                    },
+                )
+            )
+        elif scenario == "missing":
+            mock.get("https://wp-pub.example/wp-json/wp/v2/posts/501").mock(
+                return_value=httpx.Response(404, json={"code": "rest_post_invalid_id"})
+            )
+        else:
+            mock.get("https://wp-pub.example/wp-json/wp/v2/posts/501").mock(
+                side_effect=httpx.ReadTimeout("readback timeout")
+            )
+
+        assert await worker.poll_once() == 1
+        assert await worker.poll_once() == 0
+
+    job_data = (
+        await api_client.get(f"/api/v1/wordpress/jobs/{job_id}", headers=headers_editor)
+    ).json()
+    assert job_data["status"] == "requires_attention"
+    assert job_data["error_code"] == expected_code
+    assert (
+        await api_client.get(
+            f"/api/v1/projects/{ids['project_id']}/wordpress/mapping", headers=headers_editor
+        )
+    ).status_code == 404
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("mismatch_kind", "expected_code"),
+    [
+        ("wrong_content", "post_update_verification_failed"),
+        ("wrong_version", "post_update_verification_failed"),
+        ("non_draft", "remote_state_mismatch"),
+    ],
+)
+async def test_update_draft_readback_rejects_content_version_and_status_mismatch(
+    api_client: AsyncClient,
+    db_session: AsyncSession,
+    db_engine: AsyncEngine,
+    mismatch_kind: str,
+    expected_code: str,
+) -> None:
+    ids = await _seed_publish_ready_project(db_session, tenant_id=f"tenant-f2-{mismatch_kind}")
+    headers_editor = {"X-Tenant-Id": ids["tenant_id"], "X-Dev-User": "editor-1"}
+
+    db_session.add(
+        WordPressSiteCapability(
+            id=f"wpc_{mismatch_kind}",
+            tenant_id=ids["tenant_id"],
+            site_id=ids["site_id"],
+            rest_api_available=True,
+            gutenberg_supported=True,
+            post_types_json=[],
+            categories_json=[],
+            tags_json=[],
+            media_upload_supported=False,
+            rankmath_detected=False,
+            rankmath_advertised_mode="none",
+            rankmath_write_verified=False,
+            icpe_correlation_meta_advertised=True,
+            icpe_correlation_meta_verified=True,
+        )
+    )
+    db_session.add(
+        WordPressPostMapping(
+            id=f"wpm_{mismatch_kind}",
+            tenant_id=ids["tenant_id"],
+            site_id=ids["site_id"],
+            project_id=ids["project_id"],
+            article_id=ids["article_id"],
+            article_version=1,
+            seo_enrichment_id=ids["seo_id"],
+            seo_version=1,
+            wp_post_id="601",
+            wp_post_type="post",
+            requested_status="draft",
+            remote_status="draft",
+            remote_modified_gmt="2026-12-06T10:00:00",
+            sync_status="draft_created",
+        )
+    )
+    await db_session.commit()
+
+    upd_resp = await api_client.post(
+        f"/api/v1/projects/{ids['project_id']}/wordpress/drafts/update",
+        headers=headers_editor,
+        json={"expected_wp_post_id": "601", "confirm_draft_only": True},
+    )
+    assert upd_resp.status_code == 202
+    job_id = upd_resp.json()["id"]
+
+    factory = async_sessionmaker(bind=db_engine, expire_on_commit=False, autoflush=False)
+    worker = WordPressSyncWorker(session_factory=factory, worker_id=f"w-f2-{mismatch_kind}")
+
+    expected_content = (
+        "<!-- wp:paragraph -->\n<p>محتوای فارسی با نیم\u200cفاصله.</p>\n<!-- /wp:paragraph -->"
+    )
+    with respx.mock(assert_all_called=False) as mock:
+        calls = 0
+
+        def _get_handler(request: httpx.Request) -> httpx.Response:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                return httpx.Response(
+                    200,
+                    json={
+                        "id": 601,
+                        "type": "post",
+                        "status": "draft",
+                        "modified_gmt": "2026-12-06T10:00:00",
+                        "title": {"raw": "مقاله تستی وردپرس"},
+                        "content": {"raw": "<p>old</p>"},
+                    },
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "id": 601,
+                    "type": "post",
+                    "status": "publish" if mismatch_kind == "non_draft" else "draft",
+                    "modified_gmt": "2026-12-06T10:05:00",
+                    "title": {"raw": "مقاله تستی وردپرس"},
+                    "content": {
+                        "raw": (
+                            "<p>tampered</p>"
+                            if mismatch_kind == "wrong_content"
+                            else expected_content
+                        )
+                    },
+                    "meta": {
+                        "_icpe_article_version": 999 if mismatch_kind == "wrong_version" else 1
+                    },
+                },
+            )
+
+        mock.get("https://wp-pub.example/wp-json/wp/v2/posts/601").mock(side_effect=_get_handler)
+        mock.post("https://wp-pub.example/wp-json/wp/v2/posts/601").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "id": 601,
+                    "type": "post",
+                    "status": "draft",
+                    "title": {"raw": "مقاله تستی وردپرس"},
+                    "content": {"raw": expected_content},
+                },
+            )
+        )
+        assert await worker.poll_once() == 1
+
+    job_data = (
+        await api_client.get(f"/api/v1/wordpress/jobs/{job_id}", headers=headers_editor)
+    ).json()
+    assert job_data["status"] == "requires_attention"
+    assert job_data["error_code"] == expected_code
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("writable", [True, False])
+async def test_correlation_meta_verification_lifecycle(
+    api_client: AsyncClient,
+    db_session: AsyncSession,
+    db_engine: AsyncEngine,
+    writable: bool,
+) -> None:
+    ids = await _seed_publish_ready_project(db_session, tenant_id=f"tenant-f3-{int(writable)}")
+    headers_editor = {"X-Tenant-Id": ids["tenant_id"], "X-Dev-User": "editor-1"}
+
+    db_session.add(
+        WordPressSiteCapability(
+            id=f"wpc_f3_{int(writable)}",
+            tenant_id=ids["tenant_id"],
+            site_id=ids["site_id"],
+            rest_api_available=True,
+            gutenberg_supported=True,
+            post_types_json=[],
+            categories_json=[],
+            tags_json=[],
+            media_upload_supported=False,
+            rankmath_detected=False,
+            rankmath_advertised_mode="none",
+            rankmath_write_verified=False,
+            icpe_correlation_meta_advertised=True,
+            icpe_correlation_meta_verified=False,
+        )
+    )
+    await db_session.commit()
+
+    resp = await api_client.post(
+        f"/api/v1/projects/{ids['project_id']}/wordpress/drafts",
+        headers=headers_editor,
+        json={"confirm_draft_only": True},
+    )
+    assert resp.status_code == 202
+    ikey = resp.json()["idempotency_key"]
+
+    factory = async_sessionmaker(bind=db_engine, expire_on_commit=False, autoflush=False)
+    worker = WordPressSyncWorker(session_factory=factory, worker_id=f"w-f3-{int(writable)}")
+
+    with respx.mock(assert_all_called=False) as mock:
+        mock.post("https://wp-pub.example/wp-json/wp/v2/posts").mock(
+            return_value=httpx.Response(
+                201,
+                json={
+                    "id": 701,
+                    "type": "post",
+                    "status": "draft",
+                    "title": {"raw": "t"},
+                    "content": {"raw": "c"},
+                },
+            )
+        )
+        meta_out = {"_icpe_idempotency_key": ikey, "_icpe_article_version": 1} if writable else {}
+        mock.get("https://wp-pub.example/wp-json/wp/v2/posts/701").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "id": 701,
+                    "type": "post",
+                    "status": "draft",
+                    "modified_gmt": "2026-12-06T12:00:00",
+                    "title": {"raw": "مقاله تستی وردپرس"},
+                    "content": {"raw": "<p>ok</p>"},
+                    "meta": meta_out,
+                },
+            )
+        )
+        assert await worker.poll_once() == 1
+
+    cap_resp = await api_client.get(
+        f"/api/v1/sites/{ids['site_id']}/wordpress/capabilities", headers=headers_editor
+    )
+    assert cap_resp.status_code == 200
+    assert cap_resp.json()["icpe_correlation_meta_verified"] is writable
+
+
+@pytest.mark.asyncio
+async def test_manual_attach_existing_verifies_remote_draft_and_rejects_invalid(
+    api_client: AsyncClient, db_session: AsyncSession, db_engine: AsyncEngine
+) -> None:
+    ids = await _seed_publish_ready_project(db_session, tenant_id="tenant-f4-attach")
+    headers_editor = {"X-Tenant-Id": ids["tenant_id"], "X-Dev-User": "editor-1"}
+
+    enqueue_resp = await api_client.post(
+        f"/api/v1/projects/{ids['project_id']}/wordpress/drafts",
+        headers=headers_editor,
+        json={"confirm_draft_only": True},
+    )
+    job_id = enqueue_resp.json()["id"]
+
+    factory = async_sessionmaker(bind=db_engine, expire_on_commit=False, autoflush=False)
+    worker = WordPressSyncWorker(session_factory=factory, worker_id="w-f4")
+    with respx.mock(assert_all_called=False) as mock:
+        mock.post("https://wp-pub.example/wp-json/wp/v2/posts").mock(
+            side_effect=httpx.ReadTimeout("timeout")
+        )
+        assert await worker.poll_once() == 1
+
+    # Non-numeric / path-traversal post ID -> 422
+    assert (
+        await api_client.post(
+            f"/api/v1/wordpress/jobs/{job_id}/resolve",
+            headers=headers_editor,
+            json={"action": "attach_existing", "wp_post_id": "888/../../users"},
+        )
+    ).status_code == 422
+
+    with respx.mock(assert_all_called=False) as mock:
+        # 1. Missing post -> 404
+        mock.get("https://wp-pub.example/wp-json/wp/v2/posts/991").mock(
+            return_value=httpx.Response(404)
+        )
+        assert (
+            await api_client.post(
+                f"/api/v1/wordpress/jobs/{job_id}/resolve",
+                headers=headers_editor,
+                json={"action": "attach_existing", "wp_post_id": "991"},
+            )
+        ).status_code == 404
+
+        # 2. Published post -> 409
+        mock.get("https://wp-pub.example/wp-json/wp/v2/posts/992").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "id": 992,
+                    "type": "post",
+                    "status": "publish",
+                    "title": {"raw": "t"},
+                    "content": {"raw": "c"},
+                },
+            )
+        )
+        assert (
+            await api_client.post(
+                f"/api/v1/wordpress/jobs/{job_id}/resolve",
+                headers=headers_editor,
+                json={"action": "attach_existing", "wp_post_id": "992"},
+            )
+        ).status_code == 409
+
+        # 3. Wrong post type -> 409
+        mock.get("https://wp-pub.example/wp-json/wp/v2/posts/993").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "id": 993,
+                    "type": "page",
+                    "status": "draft",
+                    "title": {"raw": "t"},
+                    "content": {"raw": "c"},
+                },
+            )
+        )
+        assert (
+            await api_client.post(
+                f"/api/v1/wordpress/jobs/{job_id}/resolve",
+                headers=headers_editor,
+                json={"action": "attach_existing", "wp_post_id": "993"},
+            )
+        ).status_code == 409
+
+        # 4. Network failure -> 502
+        mock.get("https://wp-pub.example/wp-json/wp/v2/posts/994").mock(
+            side_effect=httpx.ReadTimeout("timeout")
+        )
+        assert (
+            await api_client.post(
+                f"/api/v1/wordpress/jobs/{job_id}/resolve",
+                headers=headers_editor,
+                json={"action": "attach_existing", "wp_post_id": "994"},
+            )
+        ).status_code == 502
+
+        # Job must still be in requires_attention with no mapping
+        assert (
+            await api_client.get(f"/api/v1/wordpress/jobs/{job_id}", headers=headers_editor)
+        ).json()["status"] == "requires_attention"
+        assert (
+            await api_client.get(
+                f"/api/v1/projects/{ids['project_id']}/wordpress/mapping", headers=headers_editor
+            )
+        ).status_code == 404
+
+    # Finding 5: wp_post_type is no longer accepted on draft request schemas
+    assert "wp_post_type" not in WordPressDraftCreateRequest.model_fields
+    assert "wp_post_type" not in WordPressDraftUpdateRequest.model_fields

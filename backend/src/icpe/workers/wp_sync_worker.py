@@ -24,7 +24,7 @@ from icpe.repositories.wp_capabilities import WordPressCapabilityRepository
 from icpe.repositories.wp_sync import WordPressSyncRepository
 from icpe.security.network import SSRFError
 from icpe.security.secrets import CredentialVault
-from icpe.services.gutenberg import serialize_raw_gutenberg_blocks
+from icpe.services.gutenberg import normalize_gutenberg_content, serialize_raw_gutenberg_blocks
 from icpe.services.wp_wakeup import WordPressWakeupBus
 
 logger = logging.getLogger(__name__)
@@ -328,6 +328,7 @@ class WordPressSyncWorker:
                     wp_post_type=mapping_post_type,
                     expected_remote_modified_gmt=mapping_remote_modified,
                     correlation_advertised=correlation_advertised,
+                    correlation_verified=correlation_verified,
                 )
             else:
                 await self._transition_fenced(
@@ -391,6 +392,21 @@ class WordPressSyncWorker:
                 )
                 return
             if remote is not None:
+                if remote.wp_post_id != existing_job_wp_post_id or remote.remote_status != "draft":
+                    await self._transition_fenced(
+                        tenant_id=tenant_id,
+                        job_id=job_id,
+                        fencing_token=fencing_token,
+                        new_status="requires_attention",
+                        dispatch_status="done",
+                        step="recovery_remote_state_mismatch",
+                        error_code="remote_state_mismatch",
+                        error_message=(
+                            f"Recovered WordPress post {existing_job_wp_post_id} has "
+                            f"remote_status='{remote.remote_status}' (expected 'draft')."
+                        ),
+                    )
+                    return
                 await self._record_draft_success(
                     tenant_id=tenant_id,
                     site_id=site_id,
@@ -407,6 +423,7 @@ class WordPressSyncWorker:
                     remote_modified_gmt=remote.remote_modified_gmt,
                     wp_edit_url=remote.wp_edit_url,
                     wp_preview_url=remote.wp_preview_url,
+                    verify_correlation_meta=False,
                 )
                 return
 
@@ -417,7 +434,7 @@ class WordPressSyncWorker:
                 )
             except (SSRFError, httpx.HTTPError):
                 existing_remote = None
-            if existing_remote is not None:
+            if existing_remote is not None and existing_remote.remote_status == "draft":
                 await self._record_draft_success(
                     tenant_id=tenant_id,
                     site_id=site_id,
@@ -434,6 +451,7 @@ class WordPressSyncWorker:
                     remote_modified_gmt=existing_remote.remote_modified_gmt,
                     wp_edit_url=existing_remote.wp_edit_url,
                     wp_preview_url=existing_remote.wp_preview_url,
+                    verify_correlation_meta=False,
                 )
                 return
 
@@ -518,6 +536,65 @@ class WordPressSyncWorker:
             )
             return
 
+        # Post-create authenticated `context=edit` read-back verification (Finding 1 & 3).
+        try:
+            readback = await adapter.get_post_edit_context(
+                wp_post_id=result.wp_post_id, wp_post_type="post"
+            )
+        except (SSRFError, httpx.HTTPError, ValueError) as exc:
+            await self._transition_fenced(
+                tenant_id=tenant_id,
+                job_id=job_id,
+                fencing_token=fencing_token,
+                new_status="requires_attention",
+                dispatch_status="done",
+                step="post_create_readback_failed",
+                wp_post_id=result.wp_post_id,
+                error_code="create_verification_failed",
+                error_message=f"Post-create read-back verification failed: {exc}",
+            )
+            return
+
+        if readback is None or readback.wp_post_id != result.wp_post_id:
+            await self._transition_fenced(
+                tenant_id=tenant_id,
+                job_id=job_id,
+                fencing_token=fencing_token,
+                new_status="requires_attention",
+                dispatch_status="done",
+                step="post_create_post_missing",
+                wp_post_id=result.wp_post_id,
+                error_code="create_verification_failed",
+                error_message=(
+                    f"Created WordPress post {result.wp_post_id} could not be "
+                    "verified on read-back."
+                ),
+            )
+            return
+
+        if readback.remote_status != "draft":
+            await self._transition_fenced(
+                tenant_id=tenant_id,
+                job_id=job_id,
+                fencing_token=fencing_token,
+                new_status="requires_attention",
+                dispatch_status="done",
+                step="post_create_non_draft_status",
+                wp_post_id=readback.wp_post_id,
+                error_code="remote_state_mismatch",
+                error_message=(
+                    f"Created WordPress post {readback.wp_post_id} has remote_status="
+                    f"'{readback.remote_status}' (expected 'draft')."
+                ),
+            )
+            return
+
+        meta_roundtripped = (
+            correlation_advertised
+            and str(readback.meta.get("_icpe_idempotency_key") or "") == idempotency_key
+            and str(readback.meta.get("_icpe_article_version") or "") == str(article_version)
+        )
+
         await self._record_draft_success(
             tenant_id=tenant_id,
             site_id=site_id,
@@ -528,12 +605,13 @@ class WordPressSyncWorker:
             seo_version=seo_version,
             job_id=job_id,
             fencing_token=fencing_token,
-            wp_post_id=result.wp_post_id,
-            wp_post_type=result.wp_post_type,
-            remote_status=result.remote_status,
-            remote_modified_gmt=result.remote_modified_gmt,
-            wp_edit_url=result.wp_edit_url,
-            wp_preview_url=result.wp_preview_url,
+            wp_post_id=readback.wp_post_id,
+            wp_post_type=readback.wp_post_type,
+            remote_status=readback.remote_status,
+            remote_modified_gmt=readback.remote_modified_gmt,
+            wp_edit_url=readback.wp_edit_url,
+            wp_preview_url=readback.wp_preview_url,
+            verify_correlation_meta=meta_roundtripped,
         )
 
     async def _execute_update_draft(
@@ -556,6 +634,7 @@ class WordPressSyncWorker:
         wp_post_type: str,
         expected_remote_modified_gmt: str | None,
         correlation_advertised: bool,
+        correlation_verified: bool = False,
     ) -> None:
         if not wp_post_id:
             await self._transition_fenced(
@@ -687,12 +766,7 @@ class WordPressSyncWorker:
             )
             return
 
-        if (
-            post_state is None
-            or post_state.remote_status != "draft"
-            or post_state.title_raw != title
-            or not post_state.content_raw
-        ):
+        if post_state is None or post_state.wp_post_id != wp_post_id:
             await self._transition_fenced(
                 tenant_id=tenant_id,
                 job_id=job_id,
@@ -701,9 +775,58 @@ class WordPressSyncWorker:
                 dispatch_status="done",
                 step="post_update_verification_mismatch",
                 error_code="post_update_verification_failed",
-                error_message="Post-update read-back did not confirm expected draft state.",
+                error_message="Post-update read-back post ID mismatch or missing post.",
             )
             return
+
+        if post_state.remote_status != "draft":
+            await self._transition_fenced(
+                tenant_id=tenant_id,
+                job_id=job_id,
+                fencing_token=fencing_token,
+                new_status="requires_attention",
+                dispatch_status="done",
+                step="post_update_non_draft_status",
+                error_code="remote_state_mismatch",
+                error_message=(
+                    f"Post-update read-back observed remote_status='{post_state.remote_status}' "
+                    "(expected 'draft')."
+                ),
+            )
+            return
+
+        if post_state.title_raw != title or normalize_gutenberg_content(
+            post_state.content_raw
+        ) != normalize_gutenberg_content(content):
+            await self._transition_fenced(
+                tenant_id=tenant_id,
+                job_id=job_id,
+                fencing_token=fencing_token,
+                new_status="requires_attention",
+                dispatch_status="done",
+                step="post_update_content_mismatch",
+                error_code="post_update_verification_failed",
+                error_message="Post-update read-back title or serialized content did not match.",
+            )
+            return
+
+        if correlation_verified or "_icpe_article_version" in post_state.meta:
+            observed_ver = str(post_state.meta.get("_icpe_article_version") or "")
+            if observed_ver != str(article_version):
+                await self._transition_fenced(
+                    tenant_id=tenant_id,
+                    job_id=job_id,
+                    fencing_token=fencing_token,
+                    new_status="requires_attention",
+                    dispatch_status="done",
+                    step="post_update_version_mismatch",
+                    error_code="post_update_verification_failed",
+                    error_message=(
+                        f"Post-update read-back _icpe_article_version='{observed_ver}' "
+                        f"did not match expected '{article_version}'."
+                    ),
+                )
+                return
 
         await self._record_draft_success(
             tenant_id=tenant_id,
@@ -721,6 +844,7 @@ class WordPressSyncWorker:
             remote_modified_gmt=post_state.remote_modified_gmt,
             wp_edit_url=post_state.wp_edit_url,
             wp_preview_url=post_state.wp_preview_url,
+            verify_correlation_meta=False,
         )
 
     async def _record_draft_success(
@@ -741,6 +865,7 @@ class WordPressSyncWorker:
         remote_modified_gmt: str | None,
         wp_edit_url: str,
         wp_preview_url: str | None,
+        verify_correlation_meta: bool = False,
     ) -> None:
         now = datetime.now(UTC)
         async with open_tenant_session(tenant_id, session_factory=self._session_factory) as db:
@@ -758,6 +883,7 @@ class WordPressSyncWorker:
                     "wp_post_id": wp_post_id,
                     "remote_status": remote_status,
                     "article_version": article_version,
+                    "correlation_meta_verified": verify_correlation_meta,
                 },
             )
             if not ok:
@@ -786,6 +912,10 @@ class WordPressSyncWorker:
                 sync_status="draft_created",
                 last_synced_at=now,
             )
+            if verify_correlation_meta:
+                await self._cap_repo.mark_correlation_meta_verified(
+                    db, tenant_id=tenant_id, site_id=site_id
+                )
             await db.commit()
 
     async def poll_once(self) -> int:

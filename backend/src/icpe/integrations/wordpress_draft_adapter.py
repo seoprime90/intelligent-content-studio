@@ -117,9 +117,10 @@ class WordPressDraftAdapter:
         )
         raw_meta = data.get("meta")
         meta = dict(raw_meta) if isinstance(raw_meta, dict) else {}
+        actual_post_type = str(data.get("type") or wp_post_type)
         return WordPressRemotePostState(
             wp_post_id=wp_post_id,
-            wp_post_type=wp_post_type,
+            wp_post_type=actual_post_type,
             remote_status=str(data.get("status") or ""),
             remote_modified_gmt=(
                 str(data["modified_gmt"]) if data.get("modified_gmt") is not None else None
