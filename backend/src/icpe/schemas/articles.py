@@ -47,8 +47,41 @@ class SeparatorBlock(BaseModel):
     style: Literal["default", "wide", "dots"] = "default"
 
 
+class ImageBlock(BaseModel):
+    type: Literal["core/image"] = "core/image"
+    src: str = Field(min_length=1, max_length=2000)
+    alt: str = Field(default="", max_length=500)
+    caption: str = Field(default="", max_length=1000)
+
+
+class TableBlock(BaseModel):
+    type: Literal["core/table"] = "core/table"
+    headers: list[str] = Field(default_factory=list, max_length=20)
+    rows: list[list[str]] = Field(min_length=1, max_length=200)
+    caption: str = Field(default="", max_length=500)
+
+
+class FaqItem(BaseModel):
+    question: str = Field(min_length=1, max_length=500)
+    answer: str = Field(min_length=1, max_length=5000)
+
+
+class FaqBlock(BaseModel):
+    type: Literal["core/faq"] = "core/faq"
+    title: str = Field(default="", max_length=300)
+    items: list[FaqItem] = Field(min_length=1, max_length=50)
+
+
 GutenbergBlock = Annotated[
-    HeadingBlock | ParagraphBlock | ListBlock | QuoteBlock | CodeBlock | SeparatorBlock,
+    HeadingBlock
+    | ParagraphBlock
+    | ListBlock
+    | QuoteBlock
+    | CodeBlock
+    | SeparatorBlock
+    | ImageBlock
+    | TableBlock
+    | FaqBlock,
     Field(discriminator="type"),
 ]
 

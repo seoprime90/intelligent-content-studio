@@ -1,67 +1,403 @@
-"""Deterministic Gutenberg block serialization and word-count helpers."""
+"""Deterministic Gutenberg block serialization, HTML tag-balance validation, and word count."""
 
 from __future__ import annotations
 
 import html
 import json
+import re
+from dataclasses import dataclass, field
+from html.parser import HTMLParser
+from typing import Any
+from urllib.parse import urlsplit
+
+from pydantic import TypeAdapter, ValidationError
 
 from icpe.schemas.articles import (
     CodeBlock,
+    FaqBlock,
     GutenbergBlock,
     HeadingBlock,
+    ImageBlock,
     ListBlock,
     ParagraphBlock,
     QuoteBlock,
     SeparatorBlock,
+    TableBlock,
 )
+from icpe.security.network import SSRFError, validate_outbound_url
+
+_VOID_HTML_TAGS: frozenset[str] = frozenset(
+    {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "wbr"}
+)
+_FORBIDDEN_HTML_TAGS: frozenset[str] = frozenset({"script", "iframe", "object", "embed", "style"})
+_WP_OPEN_COMMENT_RE = re.compile(r"<!--\s+wp:([a-z0-9/-]+)(?:\s+\{.*?\})?\s+-->")
+_WP_CLOSE_COMMENT_RE = re.compile(r"<!--\s+/wp:([a-z0-9/-]+)\s+-->")
+_BLOCK_ADAPTER: TypeAdapter[GutenbergBlock] = TypeAdapter(GutenbergBlock)
 
 
-def serialize_gutenberg_blocks(blocks: list[GutenbergBlock]) -> str:
+@dataclass(frozen=True, slots=True)
+class GutenbergIssue:
+    """Structured serialization or HTML validation issue."""
+
+    code: str
+    message: str
+    block_index: int | None = None
+
+
+@dataclass(slots=True)
+class GutenbergSerializationResult:
+    """Result of serializing raw block dicts with safe fallback and HTML validation."""
+
+    serialized_html: str
+    block_count: int
+    word_count: int
+    errors: list[GutenbergIssue] = field(default_factory=list)
+    warnings: list[GutenbergIssue] = field(default_factory=list)
+
+
+def validate_image_src(
+    src: str,
+    *,
+    site_domain: str = "",
+    icpe_env: str = "development",
+) -> str:
+    """Validate an image URL against SSRF and unsafe-scheme rules (no data: or relative paths)."""
+    cleaned = src.strip()
+    if not cleaned:
+        raise ValueError("Image src must not be empty.")
+
+    lowered = cleaned.lower()
+    if lowered.startswith(("data:", "javascript:", "vbscript:", "file:")):
+        raise ValueError(f"Unsafe image URL scheme is forbidden: {cleaned[:40]}")
+
+    if any(ch in cleaned for ch in ('"', "'", "<", ">", "\n", "\r")):
+        raise ValueError("Image URL contains unsafe HTML characters.")
+
+    parsed = urlsplit(cleaned)
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
+        raise ValueError("Image src must be an absolute http(s) URL.")
+
+    normalized_host = parsed.hostname.strip().lower().removeprefix("www.")
+    normalized_site = site_domain.strip().lower().removeprefix("www.")
+    if normalized_site and normalized_host == normalized_site:
+        if icpe_env == "production" and parsed.scheme.lower() != "https":
+            raise ValueError("HTTPS is required for image URLs in production.")
+        return cleaned
+
+    try:
+        validate_outbound_url(cleaned, icpe_env=icpe_env)
+    except SSRFError as exc:
+        raise ValueError(f"Image src failed SSRF URL validation: {exc}") from exc
+
+    return cleaned
+
+
+class _TagBalanceParser(HTMLParser):
+    """Strict HTML tag-balance and dangerous-attribute checker."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=False)
+        self.stack: list[str] = []
+        self.errors: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        tag_lower = tag.lower()
+        if tag_lower in _FORBIDDEN_HTML_TAGS:
+            self.errors.append(f"Forbidden HTML tag <{tag_lower}> detected.")
+        for attr_name, attr_val in attrs:
+            name_lower = attr_name.lower()
+            if name_lower.startswith("on"):
+                self.errors.append(f"Inline event handler attribute '{name_lower}' is forbidden.")
+            if attr_val is not None and name_lower in ("href", "src", "action"):
+                val_lower = attr_val.strip().lower()
+                if val_lower.startswith(("javascript:", "vbscript:", "data:")):
+                    self.errors.append(
+                        f"Unsafe URI scheme in '{name_lower}' attribute is forbidden."
+                    )
+        if tag_lower not in _VOID_HTML_TAGS:
+            self.stack.append(tag_lower)
+
+    def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        self.handle_starttag(tag, attrs)
+        tag_lower = tag.lower()
+        if tag_lower not in _VOID_HTML_TAGS and self.stack and self.stack[-1] == tag_lower:
+            self.stack.pop()
+
+    def handle_endtag(self, tag: str) -> None:
+        tag_lower = tag.lower()
+        if tag_lower in _VOID_HTML_TAGS:
+            return
+        if not self.stack:
+            self.errors.append(f"Unexpected closing tag </{tag_lower}>.")
+            return
+        if self.stack[-1] != tag_lower:
+            self.errors.append(
+                f"Mismatched closing tag </{tag_lower}> (expected </{self.stack[-1]}>)."
+            )
+            return
+        self.stack.pop()
+
+
+def validate_gutenberg_html(serialized: str) -> list[str]:
+    """Validate HTML tag balance, Gutenberg block comments, and XSS safety."""
+    if not serialized.strip():
+        return []
+
+    parser = _TagBalanceParser()
+    parser.feed(serialized)
+    parser.close()
+    errors = list(parser.errors)
+
+    if parser.stack:
+        errors.append(f"Unclosed HTML tags remaining: {', '.join(parser.stack)}.")
+
+    opens = _WP_OPEN_COMMENT_RE.findall(serialized)
+    closes = _WP_CLOSE_COMMENT_RE.findall(serialized)
+    if opens != closes:
+        errors.append(f"Unbalanced Gutenberg block comments (opened={opens!r}, closed={closes!r}).")
+
+    return errors
+
+
+def _serialize_single_block(
+    block: GutenbergBlock,
+    *,
+    site_domain: str = "",
+    icpe_env: str = "development",
+) -> str:
+    if isinstance(block, HeadingBlock):
+        attrs = json.dumps({"level": block.level}, separators=(",", ":"))
+        tag = f"h{block.level}"
+        return (
+            f"<!-- wp:heading {attrs} -->\n"
+            f'<{tag} class="wp-block-heading">{html.escape(block.content)}</{tag}>\n'
+            f"<!-- /wp:heading -->"
+        )
+    if isinstance(block, ParagraphBlock):
+        escaped = html.escape(block.content)
+        return f"<!-- wp:paragraph -->\n<p>{escaped}</p>\n<!-- /wp:paragraph -->"
+    if isinstance(block, ListBlock):
+        attrs = ' {"ordered":true}' if block.ordered else ""
+        tag = "ol" if block.ordered else "ul"
+        lis = "".join(f"<li>{html.escape(item)}</li>" for item in block.items)
+        return f"<!-- wp:list{attrs} -->\n<{tag}>{lis}</{tag}>\n<!-- /wp:list -->"
+    if isinstance(block, QuoteBlock):
+        cite = f"<cite>{html.escape(block.citation)}</cite>" if block.citation.strip() else ""
+        escaped = html.escape(block.content)
+        return (
+            "<!-- wp:quote -->\n"
+            f'<blockquote class="wp-block-quote"><p>{escaped}</p>{cite}</blockquote>\n'
+            "<!-- /wp:quote -->"
+        )
+    if isinstance(block, CodeBlock):
+        attrs = (
+            f" {json.dumps({'language': block.language}, separators=(',', ':'))}"
+            if block.language.strip()
+            else ""
+        )
+        return (
+            f"<!-- wp:code{attrs} -->\n"
+            f'<pre class="wp-block-code"><code>{html.escape(block.content)}</code></pre>\n'
+            "<!-- /wp:code -->"
+        )
+    if isinstance(block, SeparatorBlock):
+        return (
+            "<!-- wp:separator -->\n"
+            '<hr class="wp-block-separator has-alpha-channel-opacity"/>\n'
+            "<!-- /wp:separator -->"
+        )
+    if isinstance(block, ImageBlock):
+        safe_src = validate_image_src(block.src, site_domain=site_domain, icpe_env=icpe_env)
+        escaped_src = html.escape(safe_src, quote=True)
+        escaped_alt = html.escape(block.alt, quote=True)
+        caption_html = (
+            f'<figcaption class="wp-element-caption">{html.escape(block.caption)}</figcaption>'
+            if block.caption.strip()
+            else ""
+        )
+        return (
+            "<!-- wp:image -->\n"
+            f'<figure class="wp-block-image"><img src="{escaped_src}" alt="{escaped_alt}"/>'
+            f"{caption_html}</figure>\n"
+            "<!-- /wp:image -->"
+        )
+    if isinstance(block, TableBlock):
+        thead = ""
+        if block.headers:
+            ths = "".join(f"<th>{html.escape(h)}</th>" for h in block.headers)
+            thead = f"<thead><tr>{ths}</tr></thead>"
+        trs = "".join(
+            f"<tr>{''.join(f'<td>{html.escape(cell)}</td>' for cell in row)}</tr>"
+            for row in block.rows
+        )
+        tbody = f"<tbody>{trs}</tbody>"
+        caption_html = (
+            f'<figcaption class="wp-element-caption">{html.escape(block.caption)}</figcaption>'
+            if block.caption.strip()
+            else ""
+        )
+        return (
+            "<!-- wp:table -->\n"
+            f'<figure class="wp-block-table"><table class="has-fixed-layout">'
+            f"{thead}{tbody}</table>{caption_html}</figure>\n"
+            "<!-- /wp:table -->"
+        )
+    if isinstance(block, FaqBlock):
+        title_html = (
+            f'<h2 class="wp-block-heading">{html.escape(block.title)}</h2>'
+            if block.title.strip()
+            else ""
+        )
+        items_html = "".join(
+            f'<div class="icpe-faq-item"><h3>{html.escape(item.question)}</h3>'
+            f"<p>{html.escape(item.answer)}</p></div>"
+            for item in block.items
+        )
+        return (
+            '<!-- wp:group {"className":"icpe-faq"} -->\n'
+            f'<div class="wp-block-group icpe-faq">{title_html}{items_html}</div>\n'
+            "<!-- /wp:group -->"
+        )
+    raise ValueError(f"Unsupported block type: {type(block).__name__}")
+
+
+def serialize_gutenberg_blocks(
+    blocks: list[GutenbergBlock],
+    *,
+    site_domain: str = "",
+    icpe_env: str = "development",
+) -> str:
     """Serialize canonical Gutenberg blocks deterministically with HTML-escaped content."""
-    parts: list[str] = []
-    for block in blocks:
-        if isinstance(block, HeadingBlock):
-            attrs = json.dumps({"level": block.level}, separators=(",", ":"))
-            tag = f"h{block.level}"
-            parts.append(
-                f"<!-- wp:heading {attrs} -->\n"
-                f'<{tag} class="wp-block-heading">{html.escape(block.content)}</{tag}>\n'
-                f"<!-- /wp:heading -->"
-            )
-        elif isinstance(block, ParagraphBlock):
-            escaped = html.escape(block.content)
-            parts.append(f"<!-- wp:paragraph -->\n<p>{escaped}</p>\n<!-- /wp:paragraph -->")
-        elif isinstance(block, ListBlock):
-            attrs = ' {"ordered":true}' if block.ordered else ""
-            tag = "ol" if block.ordered else "ul"
-            lis = "".join(f"<li>{html.escape(item)}</li>" for item in block.items)
-            parts.append(f"<!-- wp:list{attrs} -->\n<{tag}>{lis}</{tag}>\n<!-- /wp:list -->")
-        elif isinstance(block, QuoteBlock):
-            cite = f"<cite>{html.escape(block.citation)}</cite>" if block.citation.strip() else ""
-            escaped = html.escape(block.content)
-            parts.append(
-                "<!-- wp:quote -->\n"
-                f'<blockquote class="wp-block-quote"><p>{escaped}</p>{cite}</blockquote>\n'
-                "<!-- /wp:quote -->"
-            )
-        elif isinstance(block, CodeBlock):
-            attrs = (
-                f" {json.dumps({'language': block.language}, separators=(',', ':'))}"
-                if block.language.strip()
-                else ""
-            )
-            parts.append(
-                f"<!-- wp:code{attrs} -->\n"
-                f'<pre class="wp-block-code"><code>{html.escape(block.content)}</code></pre>\n'
-                "<!-- /wp:code -->"
-            )
-        elif isinstance(block, SeparatorBlock):
-            parts.append(
-                "<!-- wp:separator -->\n"
-                '<hr class="wp-block-separator has-alpha-channel-opacity"/>\n'
-                "<!-- /wp:separator -->"
-            )
+    parts = [
+        _serialize_single_block(block, site_domain=site_domain, icpe_env=icpe_env)
+        for block in blocks
+    ]
     return "\n\n".join(parts)
+
+
+def serialize_raw_gutenberg_blocks(
+    raw_blocks: list[Any],
+    *,
+    site_domain: str = "",
+    icpe_env: str = "development",
+) -> GutenbergSerializationResult:
+    """Serialize raw block dicts with safe fallback, image URL checks, and HTML validation."""
+    parts: list[str] = []
+    valid_blocks: list[GutenbergBlock] = []
+    errors: list[GutenbergIssue] = []
+    warnings: list[GutenbergIssue] = []
+
+    known_types = {
+        "core/heading",
+        "core/paragraph",
+        "core/list",
+        "core/quote",
+        "core/code",
+        "core/separator",
+        "core/image",
+        "core/table",
+        "core/faq",
+    }
+
+    for idx, raw in enumerate(raw_blocks):
+        if not isinstance(raw, dict):
+            errors.append(
+                GutenbergIssue(
+                    code="invalid_block_structure",
+                    message=f"Block {idx} must be a JSON object.",
+                    block_index=idx,
+                )
+            )
+            continue
+
+        block_type = str(raw.get("type") or "").strip()
+        if not block_type:
+            errors.append(
+                GutenbergIssue(
+                    code="invalid_block_structure",
+                    message=f"Block {idx} is missing a 'type' field.",
+                    block_index=idx,
+                )
+            )
+            continue
+
+        if block_type not in known_types:
+            fallback_text = str(raw.get("content") or raw.get("text") or "").strip()
+            if fallback_text:
+                escaped = html.escape(fallback_text)
+                parts.append(f"<!-- wp:paragraph -->\n<p>{escaped}</p>\n<!-- /wp:paragraph -->")
+                warnings.append(
+                    GutenbergIssue(
+                        code="unsupported_block_fallback",
+                        message=(
+                            f"Unsupported block type '{block_type}' serialized as safe paragraph."
+                        ),
+                        block_index=idx,
+                    )
+                )
+            else:
+                warnings.append(
+                    GutenbergIssue(
+                        code="unsupported_block_skipped",
+                        message=(
+                            f"Unsupported block type '{block_type}' had no text and was skipped."
+                        ),
+                        block_index=idx,
+                    )
+                )
+            continue
+
+        try:
+            block = _BLOCK_ADAPTER.validate_python(raw)
+        except ValidationError as exc:
+            errors.append(
+                GutenbergIssue(
+                    code="invalid_block_structure",
+                    message=(
+                        f"Block {idx} ({block_type}) failed validation: "
+                        f"{exc.error_count()} error(s)."
+                    ),
+                    block_index=idx,
+                )
+            )
+            continue
+
+        try:
+            serialized_block = _serialize_single_block(
+                block, site_domain=site_domain, icpe_env=icpe_env
+            )
+        except ValueError as exc:
+            code = (
+                "invalid_image_src" if isinstance(block, ImageBlock) else "invalid_block_structure"
+            )
+            errors.append(
+                GutenbergIssue(
+                    code=code,
+                    message=f"Block {idx} ({block_type}): {exc}",
+                    block_index=idx,
+                )
+            )
+            continue
+
+        valid_blocks.append(block)
+        parts.append(serialized_block)
+
+    serialized_html = "\n\n".join(parts)
+    for html_err in validate_gutenberg_html(serialized_html):
+        errors.append(
+            GutenbergIssue(
+                code="invalid_gutenberg_html",
+                message=html_err,
+            )
+        )
+
+    return GutenbergSerializationResult(
+        serialized_html=serialized_html,
+        block_count=len(parts),
+        word_count=compute_word_count(valid_blocks),
+        errors=errors,
+        warnings=warnings,
+    )
 
 
 def compute_word_count(blocks: list[GutenbergBlock]) -> int:
@@ -74,4 +410,13 @@ def compute_word_count(blocks: list[GutenbergBlock]) -> int:
             total += sum(len(item.split()) for item in block.items)
         elif isinstance(block, QuoteBlock):
             total += len(block.content.split()) + len(block.citation.split())
+        elif isinstance(block, TableBlock):
+            total += sum(len(h.split()) for h in block.headers)
+            total += sum(len(cell.split()) for row in block.rows for cell in row)
+            total += len(block.caption.split())
+        elif isinstance(block, FaqBlock):
+            total += len(block.title.split())
+            total += sum(
+                len(item.question.split()) + len(item.answer.split()) for item in block.items
+            )
     return total
