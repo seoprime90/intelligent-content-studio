@@ -1537,6 +1537,170 @@ export const icpeClient = {
       body: JSON.stringify({ decision, note }),
     });
   },
+
+  /* ---------- CP-03 SEO Enrichment & Trusted Sources ---------- */
+  async listSeoEnrichments(
+    projectId: string,
+    articleId: string,
+  ): Promise<ArticleSeoEnrichmentDto[]> {
+    return request<ArticleSeoEnrichmentDto[]>(`/projects/${projectId}/articles/${articleId}/seo`);
+  },
+
+  async getSeoEnrichment(
+    projectId: string,
+    articleId: string,
+    seoId: string,
+  ): Promise<ArticleSeoEnrichmentDto> {
+    return request<ArticleSeoEnrichmentDto>(
+      `/projects/${projectId}/articles/${articleId}/seo/${seoId}`,
+    );
+  },
+
+  async generateSeoEnrichment(
+    projectId: string,
+    articleId: string,
+    body?: { include_ai_links?: boolean; custom_focus_keyword?: string | null },
+  ): Promise<ArticleSeoEnrichmentDto> {
+    return request<ArticleSeoEnrichmentDto>(
+      `/projects/${projectId}/articles/${articleId}/seo/generate`,
+      {
+        method: "POST",
+        body: JSON.stringify(body ?? { include_ai_links: true }),
+      },
+    );
+  },
+
+  async updateSeoEnrichment(
+    projectId: string,
+    articleId: string,
+    seoId: string,
+    body: {
+      seo_title: string;
+      meta_description: string;
+      slug: string;
+      canonical_url?: string | null;
+      robots?: RobotsDirectiveDto;
+      focus_keyword: string;
+      secondary_keywords: string[];
+      internal_links?: InternalLinkItemDto[] | null;
+      external_links?: ExternalLinkItemDto[] | null;
+    },
+  ): Promise<ArticleSeoEnrichmentDto> {
+    return request<ArticleSeoEnrichmentDto>(
+      `/projects/${projectId}/articles/${articleId}/seo/${seoId}`,
+      {
+        method: "PATCH",
+        body: JSON.stringify(body),
+      },
+    );
+  },
+
+  async suggestInternalLinks(
+    projectId: string,
+    articleId: string,
+    seoId: string,
+    maxSuggestions = 5,
+  ): Promise<ArticleSeoEnrichmentDto> {
+    return request<ArticleSeoEnrichmentDto>(
+      `/projects/${projectId}/articles/${articleId}/seo/${seoId}/internal-links/suggest`,
+      {
+        method: "POST",
+        body: JSON.stringify({ max_suggestions: maxSuggestions }),
+      },
+    );
+  },
+
+  async suggestExternalLinks(
+    projectId: string,
+    articleId: string,
+    seoId: string,
+    maxSuggestions = 5,
+  ): Promise<ArticleSeoEnrichmentDto> {
+    return request<ArticleSeoEnrichmentDto>(
+      `/projects/${projectId}/articles/${articleId}/seo/${seoId}/external-links/suggest`,
+      {
+        method: "POST",
+        body: JSON.stringify({ max_suggestions: maxSuggestions }),
+      },
+    );
+  },
+
+  async decideSeoLinks(
+    projectId: string,
+    articleId: string,
+    seoId: string,
+    decisions: Array<{
+      link_type: "internal" | "external";
+      target_url: string;
+      decision: "approved" | "rejected";
+    }>,
+  ): Promise<ArticleSeoEnrichmentDto> {
+    return request<ArticleSeoEnrichmentDto>(
+      `/projects/${projectId}/articles/${articleId}/seo/${seoId}/links/decide`,
+      {
+        method: "POST",
+        body: JSON.stringify({ decisions }),
+      },
+    );
+  },
+
+  async validateSeoEnrichment(
+    projectId: string,
+    articleId: string,
+    seoId: string,
+  ): Promise<SeoValidationReportDto> {
+    return request<SeoValidationReportDto>(
+      `/projects/${projectId}/articles/${articleId}/seo/${seoId}/validate`,
+      { method: "POST" },
+    );
+  },
+
+  async submitSeoEnrichment(
+    projectId: string,
+    articleId: string,
+    seoId: string,
+  ): Promise<ArticleSeoEnrichmentDto> {
+    return request<ArticleSeoEnrichmentDto>(
+      `/projects/${projectId}/articles/${articleId}/seo/${seoId}/submit`,
+      { method: "POST" },
+    );
+  },
+
+  async decideSeoEnrichment(
+    projectId: string,
+    articleId: string,
+    seoId: string,
+    decision: "approved" | "rejected",
+    note?: string,
+  ): Promise<ArticleSeoEnrichmentDto> {
+    return request<ArticleSeoEnrichmentDto>(
+      `/projects/${projectId}/articles/${articleId}/seo/${seoId}/decide`,
+      {
+        method: "POST",
+        body: JSON.stringify({ decision, note }),
+      },
+    );
+  },
+
+  async listTrustedSources(siteId: string): Promise<TrustedExternalSourceDto[]> {
+    return request<TrustedExternalSourceDto[]>(`/sites/${siteId}/trusted-sources`);
+  },
+
+  async createTrustedSource(
+    siteId: string,
+    body: { domain: string; label: string; category?: string; language?: string },
+  ): Promise<TrustedExternalSourceDto> {
+    return request<TrustedExternalSourceDto>(`/sites/${siteId}/trusted-sources`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    });
+  },
+
+  async deleteTrustedSource(siteId: string, sourceId: string): Promise<void> {
+    return request<void>(`/sites/${siteId}/trusted-sources/${sourceId}`, {
+      method: "DELETE",
+    });
+  },
 };
 
 export interface AuthUserDto {
@@ -1687,6 +1851,7 @@ export interface ContentProjectDto {
   created_by: string | null;
   approved_brief_id: string | null;
   approved_article_id?: string | null;
+  approved_seo_enrichment_id?: string | null;
   keywords: ContentProjectKeywordDto[];
   latest_brief: ContentBriefDto | null;
   created_at: string;
@@ -1723,6 +1888,103 @@ export interface ArticleDto {
   blocks: GutenbergBlockDto[];
   serialized_html: string;
   word_count: number;
+  ai_provider_name: string | null;
+  ai_model_key: string | null;
+  ai_correlation_id: string | null;
+  input_tokens: number | null;
+  output_tokens: number | null;
+  measured_cost_usd: number | null;
+  estimated_cost_usd: number | null;
+  cost_basis: "measured" | "estimated" | "unknown";
+  submitted_by: string | null;
+  submitted_at: string | null;
+  reviewed_by: string | null;
+  reviewed_at: string | null;
+  decision_note: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export type SeoEnrichmentStatus = "draft" | "pending_approval" | "approved" | "rejected";
+export type LinkOrigin = "deterministic" | "ai_suggested" | "curated" | "manual";
+export type LinkApprovalStatus = "auto_approved" | "pending" | "approved" | "rejected";
+
+export interface RobotsDirectiveDto {
+  index: boolean;
+  follow: boolean;
+}
+
+export interface InternalLinkItemDto {
+  target_page_id: string | null;
+  target_url: string;
+  target_title: string;
+  anchor_text: string;
+  origin: LinkOrigin;
+  approval_status: LinkApprovalStatus;
+  matched_keyword: string | null;
+}
+
+export interface ExternalLinkItemDto {
+  url: string;
+  domain: string;
+  anchor_text: string;
+  title: string | null;
+  origin: LinkOrigin;
+  is_trusted_source: boolean;
+  approval_status: LinkApprovalStatus;
+}
+
+export interface SeoValidationCheckDto {
+  code: string;
+  label: string;
+  status: "pass" | "warn" | "fail";
+  score_awarded: number;
+  max_score: number;
+  message: string;
+}
+
+export interface SeoValidationReportDto {
+  score: number;
+  passed: boolean;
+  checks: SeoValidationCheckDto[];
+}
+
+export interface TrustedExternalSourceDto {
+  id: string;
+  tenant_id: string;
+  site_id: string | null;
+  domain: string;
+  label: string;
+  category: string;
+  language: string;
+  is_active: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ArticleSeoEnrichmentDto {
+  id: string;
+  project_id: string;
+  site_id: string;
+  tenant_id: string;
+  article_id: string;
+  version: number;
+  status: SeoEnrichmentStatus;
+  ready_for_handoff: boolean;
+  seo_title: string;
+  meta_description: string;
+  slug: string;
+  canonical_url: string | null;
+  robots: RobotsDirectiveDto;
+  focus_keyword: string;
+  secondary_keywords: string[];
+  internal_links: InternalLinkItemDto[];
+  external_links: ExternalLinkItemDto[];
+  structured_data: Record<string, unknown>;
+  rank_math_payload: Record<string, unknown>;
+  seo_score: number;
+  validation_results: SeoValidationCheckDto[];
+  validation_passed: boolean;
   ai_provider_name: string | null;
   ai_model_key: string | null;
   ai_correlation_id: string | null;
