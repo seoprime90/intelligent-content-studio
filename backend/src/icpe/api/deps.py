@@ -41,6 +41,7 @@ from icpe.security import (
     get_tenant_db,
 )
 from icpe.services.wp_discovery_service import WordPressDiscoveryService
+from icpe.services.wp_preflight_service import WpPreflightService
 
 __all__ = ["get_tenant_db"]
 from icpe.services import (
@@ -313,6 +314,24 @@ def get_wp_discovery_service(
     capability_repo: Annotated[WordPressCapabilityRepository, Depends(get_wp_capability_repo)],
 ) -> WordPressDiscoveryService:
     return WordPressDiscoveryService(
+        site_repo=site_repo,
+        capability_repo=capability_repo,
+    )
+
+
+def get_wp_preflight_service(
+    project_repo: Annotated[ContentProjectRepository, Depends(get_content_project_repo)],
+    article_repo: Annotated[ArticleRepository, Depends(get_article_repo)],
+    seo_repo: Annotated[SeoEnrichmentRepository, Depends(get_seo_repo)],
+    trusted_source_repo: Annotated[TrustedSourceRepository, Depends(get_trusted_source_repo)],
+    site_repo: Annotated[SiteRepository, Depends(get_site_repo)],
+    capability_repo: Annotated[WordPressCapabilityRepository, Depends(get_wp_capability_repo)],
+) -> WpPreflightService:
+    return WpPreflightService(
+        project_repo=project_repo,
+        article_repo=article_repo,
+        seo_repo=seo_repo,
+        trusted_source_repo=trusted_source_repo,
         site_repo=site_repo,
         capability_repo=capability_repo,
     )

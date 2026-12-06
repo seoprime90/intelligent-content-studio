@@ -7,13 +7,19 @@ from typing import Annotated, Literal, cast
 from fastapi import APIRouter, Depends
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from icpe.api.deps import get_wp_discovery_service
+from icpe.api.deps import get_wp_discovery_service, get_wp_preflight_service
 from icpe.db.wp_models import WordPressSiteCapability
-from icpe.schemas.wordpress import WordPressCapabilityRead, WordPressConnectionTestResponse
+from icpe.schemas.wordpress import (
+    WordPressCapabilityRead,
+    WordPressConnectionTestResponse,
+    WordPressPreflightReport,
+)
 from icpe.security import ALL_ROLES, EDITOR_ROLES, TenantContext, get_tenant_db, require_roles
 from icpe.services.wp_discovery_service import WordPressDiscoveryService
+from icpe.services.wp_preflight_service import WpPreflightService
 
 router = APIRouter(prefix="/sites/{site_id}/wordpress", tags=["wordpress"])
+project_router = APIRouter(prefix="/projects/{project_id}/wordpress", tags=["wordpress"])
 
 
 def _to_capability_read(cap: WordPressSiteCapability) -> WordPressCapabilityRead:
@@ -72,3 +78,13 @@ async def get_wordpress_capabilities(
 ) -> WordPressCapabilityRead:
     cap = await service.get_capabilities(db, tenant_id=ctx.tenant_id, site_id=site_id)
     return _to_capability_read(cap)
+
+
+@project_router.post("/preflight", response_model=WordPressPreflightReport)
+async def run_wordpress_preflight(
+    project_id: str,
+    ctx: Annotated[TenantContext, Depends(require_roles(*ALL_ROLES))],
+    db: Annotated[AsyncSession, Depends(get_tenant_db)],
+    service: Annotated[WpPreflightService, Depends(get_wp_preflight_service)],
+) -> WordPressPreflightReport:
+    return await service.run_preflight(db, tenant_id=ctx.tenant_id, project_id=project_id)

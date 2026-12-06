@@ -37,3 +37,30 @@ class WordPressCapabilityRead(BaseModel):
     icpe_correlation_meta_verified: bool = False
     discovered_at: datetime | None = None
     updated_at: datetime
+
+
+class WordPressPreflightIssue(BaseModel):
+    """Structured blocking error or non-blocking warning from WordPress preflight."""
+
+    code: str
+    message: str
+    field: str | None = None
+
+
+class WordPressPreflightReport(BaseModel):
+    """Deterministic CP04-PR2 preflight validation report for a ContentProject."""
+
+    ok: bool
+    project_id: str
+    site_id: str
+    tenant_id: str
+    article_id: str | None = None
+    article_version: int | None = None
+    seo_enrichment_id: str | None = None
+    seo_version: int | None = None
+    language: str
+    block_count: int = 0
+    word_count: int = 0
+    serialized_html_preview: str = ""
+    blocking_errors: list[WordPressPreflightIssue] = Field(default_factory=list)
+    warnings: list[WordPressPreflightIssue] = Field(default_factory=list)
