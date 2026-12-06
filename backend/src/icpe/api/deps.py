@@ -27,7 +27,9 @@ from icpe.repositories import (
     ContentProjectRepository,
     IntelligenceRepository,
     KeywordRepository,
+    SeoEnrichmentRepository,
     SiteRepository,
+    TrustedSourceRepository,
 )
 from icpe.security import (
     AuthRateLimiter,
@@ -49,6 +51,7 @@ from icpe.services import (
     DecisionIntelligenceService,
     IntentService,
     MappingService,
+    SeoEnrichmentService,
     SyncService,
 )
 from icpe.services.tenant_governance_service import TenantGovernanceService
@@ -223,6 +226,34 @@ def get_article_service(
     return ArticleService(
         project_repo=project_repo,
         article_repo=article_repo,
+        task_router=task_router,
+    )
+
+
+def get_seo_repo() -> SeoEnrichmentRepository:
+    return SeoEnrichmentRepository()
+
+
+def get_trusted_source_repo() -> TrustedSourceRepository:
+    return TrustedSourceRepository()
+
+
+def get_seo_enrichment_service(
+    project_repo: Annotated[ContentProjectRepository, Depends(get_content_project_repo)],
+    article_repo: Annotated[ArticleRepository, Depends(get_article_repo)],
+    seo_repo: Annotated[SeoEnrichmentRepository, Depends(get_seo_repo)],
+    trusted_source_repo: Annotated[TrustedSourceRepository, Depends(get_trusted_source_repo)],
+    content_page_repo: Annotated[ContentPageRepository, Depends(get_content_repo)],
+    site_repo: Annotated[SiteRepository, Depends(get_site_repo)],
+    task_router: Annotated[TaskRouter, Depends(get_task_router)],
+) -> SeoEnrichmentService:
+    return SeoEnrichmentService(
+        project_repo=project_repo,
+        article_repo=article_repo,
+        seo_repo=seo_repo,
+        trusted_source_repo=trusted_source_repo,
+        content_page_repo=content_page_repo,
+        site_repo=site_repo,
         task_router=task_router,
     )
 

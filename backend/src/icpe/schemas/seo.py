@@ -113,3 +113,67 @@ class ArticleSeoEnrichmentRead(BaseModel):
     decision_note: str | None = None
     created_at: datetime
     updated_at: datetime
+
+
+class SeoGenerateRequest(BaseModel):
+    include_ai_links: bool = True
+    custom_focus_keyword: str | None = Field(default=None, max_length=300)
+
+
+class SeoEnrichmentUpdateRequest(BaseModel):
+    seo_title: str = Field(min_length=1, max_length=400)
+    meta_description: str = Field(default="", max_length=1000)
+    slug: str = Field(min_length=1, max_length=255)
+    canonical_url: str | None = Field(default=None, max_length=1000)
+    robots: RobotsDirective = Field(default_factory=RobotsDirective)
+    focus_keyword: str = Field(default="", max_length=300)
+    secondary_keywords: list[str] = Field(default_factory=list, max_length=25)
+    internal_links: list[InternalLinkItem] | None = None
+    external_links: list[ExternalLinkItem] | None = None
+    faq_items: list[dict[str, str]] | None = None
+
+
+class LinkSuggestionsRequest(BaseModel):
+    max_suggestions: int = Field(default=5, ge=1, le=15)
+
+
+class LinkDecisionItem(BaseModel):
+    link_type: Literal["internal", "external"]
+    target_url: str = Field(min_length=1, max_length=1000)
+    decision: Literal["approved", "rejected"]
+
+
+class SeoLinkDecisionsRequest(BaseModel):
+    decisions: list[LinkDecisionItem] = Field(min_length=1, max_length=50)
+
+
+class SeoDecisionRequest(BaseModel):
+    decision: Literal["approved", "rejected"]
+    note: str | None = Field(default=None, max_length=1000)
+
+
+class GeneratedSeoMetadataPayload(BaseModel):
+    seo_title: str = Field(min_length=1, max_length=400)
+    meta_description: str = Field(min_length=1, max_length=1000)
+    slug: str = Field(min_length=1, max_length=255)
+    focus_keyword: str = Field(min_length=1, max_length=300)
+    secondary_keywords: list[str] = Field(default_factory=list, max_length=25)
+
+
+class AiInternalLinkSuggestionPayload(BaseModel):
+    target_page_id: str = Field(min_length=1, max_length=64)
+    anchor_text: str = Field(min_length=1, max_length=300)
+
+
+class AiInternalLinksListPayload(BaseModel):
+    suggestions: list[AiInternalLinkSuggestionPayload] = Field(default_factory=list, max_length=15)
+
+
+class AiExternalLinkSuggestionPayload(BaseModel):
+    url: str = Field(min_length=1, max_length=1000)
+    anchor_text: str = Field(min_length=1, max_length=300)
+    title: str | None = Field(default=None, max_length=400)
+
+
+class AiExternalLinksListPayload(BaseModel):
+    suggestions: list[AiExternalLinkSuggestionPayload] = Field(default_factory=list, max_length=15)

@@ -10,6 +10,7 @@ from icpe.services.decision_service import DecisionIntelligenceService, MappingD
 from icpe.services.intent_service import IntentService, classify_text_intent
 from icpe.services.mapping_service import MappingService
 from icpe.services.operator_auth_service import OperatorAuthService
+from icpe.services.seo_service import SeoEnrichmentService, SeoGenerationError
 from icpe.services.sync_service import SyncService
 
 __all__ = [
@@ -26,6 +27,8 @@ __all__ = [
     "MappingDecisionOutcome",
     "MappingService",
     "OperatorAuthService",
+    "SeoEnrichmentService",
+    "SeoGenerationError",
     "SyncService",
     "classify_text_intent",
     "compute_opportunity_score",
