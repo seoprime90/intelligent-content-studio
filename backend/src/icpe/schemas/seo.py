@@ -1,0 +1,115 @@
+"""Schemas for CP-03 SEO Enrichment, validation, JSON-LD schema, and Rank Math handoff."""
+
+from __future__ import annotations
+
+from datetime import datetime
+from typing import Any, Literal
+
+from pydantic import BaseModel, Field
+
+from icpe.schemas.projects import CostBasis
+
+SeoEnrichmentStatus = Literal["draft", "pending_approval", "approved", "rejected"]
+LinkOrigin = Literal["deterministic", "ai_suggested", "curated", "manual"]
+LinkApprovalStatus = Literal["auto_approved", "pending", "approved", "rejected"]
+ValidationCheckStatus = Literal["pass", "warn", "fail"]
+
+
+class RobotsDirective(BaseModel):
+    index: bool = True
+    follow: bool = True
+
+
+class InternalLinkItem(BaseModel):
+    target_page_id: str | None = None
+    target_url: str = Field(min_length=1, max_length=1000)
+    target_title: str = Field(min_length=1, max_length=400)
+    anchor_text: str = Field(min_length=1, max_length=300)
+    origin: LinkOrigin = "deterministic"
+    approval_status: LinkApprovalStatus = "auto_approved"
+    matched_keyword: str | None = None
+
+
+class ExternalLinkItem(BaseModel):
+    url: str = Field(min_length=1, max_length=1000)
+    domain: str = Field(min_length=1, max_length=255)
+    anchor_text: str = Field(min_length=1, max_length=300)
+    title: str | None = Field(default=None, max_length=400)
+    origin: LinkOrigin = "curated"
+    is_trusted_source: bool = False
+    approval_status: LinkApprovalStatus = "pending"
+
+
+class SeoValidationCheck(BaseModel):
+    code: str
+    label: str
+    status: ValidationCheckStatus
+    score_awarded: int = Field(ge=0)
+    max_score: int = Field(gt=0)
+    message: str
+
+
+class SeoValidationReport(BaseModel):
+    score: int = Field(ge=0, le=100)
+    passed: bool
+    checks: list[SeoValidationCheck]
+
+
+class TrustedExternalSourceCreate(BaseModel):
+    domain: str = Field(min_length=3, max_length=255)
+    label: str = Field(min_length=1, max_length=255)
+    category: str = Field(default="general", min_length=1, max_length=64)
+    language: str = Field(default="fa", min_length=2, max_length=16)
+
+
+class TrustedExternalSourceRead(BaseModel):
+    id: str
+    tenant_id: str
+    site_id: str | None = None
+    domain: str
+    label: str
+    category: str
+    language: str
+    is_active: bool
+    created_at: datetime
+    updated_at: datetime
+
+
+class ArticleSeoEnrichmentRead(BaseModel):
+    id: str
+    project_id: str
+    site_id: str
+    tenant_id: str
+    article_id: str
+    version: int
+    status: SeoEnrichmentStatus
+    ready_for_handoff: bool
+    seo_title: str
+    meta_description: str
+    slug: str
+    canonical_url: str | None = None
+    robots: RobotsDirective
+    focus_keyword: str
+    secondary_keywords: list[str]
+    internal_links: list[InternalLinkItem]
+    external_links: list[ExternalLinkItem]
+    structured_data: dict[str, Any]
+    rank_math_payload: dict[str, Any]
+    seo_score: int
+    validation_results: list[SeoValidationCheck]
+    validation_passed: bool
+    ai_provider_name: str | None = None
+    ai_model_key: str | None = None
+    ai_correlation_id: str | None = None
+    input_tokens: int | None = None
+    output_tokens: int | None = None
+    measured_cost_usd: float | None = None
+    estimated_cost_usd: float | None = None
+    cost_basis: CostBasis = "unknown"
+    submitted_by: str | None = None
+    submitted_at: datetime | None = None
+    reviewed_by: str | None = None
+    reviewed_at: datetime | None = None
+    decision_note: str | None = None
+    created_at: datetime
+    updated_at: datetime
