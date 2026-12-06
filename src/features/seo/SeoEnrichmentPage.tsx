@@ -34,6 +34,7 @@ import { useAuth } from "@/features/auth/useAuth";
 import { SiteHydrationGate, useSites } from "@/features/keywords/SiteContext";
 import { SiteSelector } from "@/features/keywords/SiteSelector";
 import {
+  IcpeApiError,
   icpeClient,
   type ArticleDto,
   type ArticleSeoEnrichmentDto,
@@ -83,6 +84,37 @@ export function SeoEnrichmentPage({
   );
 }
 
+function classifyQueryError(
+  error: unknown,
+  fallbackEntity: string,
+): {
+  title: string;
+  description: string;
+} {
+  if (error instanceof IcpeApiError) {
+    if (error.status === 404) {
+      return {
+        title: `${fallbackEntity} یافت نشد`,
+        description: error.message,
+      };
+    }
+    if (error.status === 401 || error.status === 403) {
+      return {
+        title: "خطای احراز هویت یا دسترسی",
+        description: error.message || "شما مجوز دسترسی به این منبع را ندارید.",
+      };
+    }
+    return {
+      title: "خطا در ارتباط با سرور",
+      description: error.message || `کد خطا: ${error.status}`,
+    };
+  }
+  return {
+    title: "خطا در ارتباط با سرور",
+    description: error instanceof Error ? error.message : "خطای غیرمنتظره در دریافت اطلاعات.",
+  };
+}
+
 function SeoEnrichmentContent({
   initialProjectId,
   initialArticleId,
@@ -90,9 +122,9 @@ function SeoEnrichmentContent({
   initialProjectId?: string | undefined;
   initialArticleId?: string | undefined;
 }) {
-  const { mode, activeSite, activeSiteId } = useSites();
+  const { backendReachable, activeSite, activeSiteId } = useSites();
   const { activeTenant } = useAuth();
-  const isLive = mode === "live";
+  const isBackendConnected = backendReachable;
   const canEdit = activeTenant ? ["owner", "admin", "editor"].includes(activeTenant.role) : false;
   const queryClient = useQueryClient();
 
@@ -106,7 +138,7 @@ function SeoEnrichmentContent({
   const projectsQ = useQuery({
     queryKey: ["icpe", "projects", activeSiteId],
     queryFn: () => icpeClient.listProjects({ siteId: activeSiteId ?? undefined }),
-    enabled: isLive && Boolean(activeSiteId),
+    enabled: isBackendConnected && Boolean(activeSiteId),
   });
 
   useEffect(() => {
@@ -133,7 +165,7 @@ function SeoEnrichmentContent({
   const articlesQ = useQuery({
     queryKey: ["icpe", "articles", selectedProjectId],
     queryFn: () => icpeClient.listArticles(selectedProjectId!),
-    enabled: isLive && Boolean(selectedProjectId),
+    enabled: isBackendConnected && Boolean(selectedProjectId),
   });
 
   const approvedArticles = (articlesQ.data ?? []).filter((a) => a.status === "approved");
@@ -162,14 +194,19 @@ function SeoEnrichmentContent({
   const enrichmentsQ = useQuery({
     queryKey: ["icpe", "seo-enrichments", selectedProjectId, selectedArticleId],
     queryFn: () => icpeClient.listSeoEnrichments(selectedProjectId!, selectedArticleId!),
-    enabled: isLive && Boolean(selectedProjectId) && Boolean(selectedArticleId),
+    enabled: isBackendConnected && Boolean(selectedProjectId) && Boolean(selectedArticleId),
   });
 
   const trustedSourcesQ = useQuery({
     queryKey: ["icpe", "trusted-sources", activeSiteId],
     queryFn: () => icpeClient.listTrustedSources(activeSiteId!),
-    enabled: isLive && Boolean(activeSiteId),
+    enabled: isBackendConnected && Boolean(activeSiteId),
   });
+
+  const projectsErrorInfo = projectsQ.isError
+    ? classifyQueryError(projectsQ.error, "پروژه محتوا")
+    : null;
+  const articlesErrorInfo = articlesQ.isError ? classifyQueryError(articlesQ.error, "مقاله") : null;
 
   return (
     <>
@@ -177,7 +214,7 @@ function SeoEnrichmentContent({
         title="سئو و آماده‌سازی انتشار"
         description="غنی‌سازی متادیتای سئو، لینک‌سازی داخلی و خارجی معتبر، اسکیما JSON-LD و تأیید نهایی پیش از انتشار."
         meta={
-          isLive ? (
+          isBackendConnected ? (
             <StatusBadge tone="success">متصل به FastAPI</StatusBadge>
           ) : (
             <StatusBadge tone="warning">بک‌اند در دسترس نیست</StatusBadge>
@@ -187,14 +224,14 @@ function SeoEnrichmentContent({
 
       <div className="mb-6 flex flex-col gap-3 rounded-xl border bg-card p-4 sm:flex-row sm:items-center sm:justify-between">
         <p className="text-sm text-muted-foreground">
-          {isLive
+          {isBackendConnected
             ? "تنها نسخه‌های تأییدشده مقاله قابل غنی‌سازی سئو هستند و هر تغییر یک نسخه تغییرناپذیر جدید می‌سازد."
             : "برای مدیریت سئو و اعتبارسنجی انتشار، اتصال زنده به بک‌اند FastAPI لازم است."}
         </p>
         <SiteSelector />
       </div>
 
-      {!isLive ? (
+      {!isBackendConnected ? (
         <EmptyState
           icon={SearchCheck}
           title="اتصال زنده به بک‌اند برقرار نیست"
@@ -212,6 +249,16 @@ function SeoEnrichmentContent({
           title="در حال بارگذاری پروژه‌ها…"
           description="در حال دریافت فهرست پروژه‌های محتوا."
         />
+      ) : projectsErrorInfo ? (
+        <EmptyState
+          icon={AlertCircle}
+          title={projectsErrorInfo.title}
+          description={projectsErrorInfo.description}
+        >
+          <Button variant="outline" onClick={() => void projectsQ.refetch()}>
+            تلاش مجدد
+          </Button>
+        </EmptyState>
       ) : (projectsQ.data ?? []).length === 0 ? (
         <EmptyState
           icon={SearchCheck}
@@ -268,7 +315,23 @@ function SeoEnrichmentContent({
             </div>
           </div>
 
-          {selectedProject && !articlesQ.isLoading && approvedArticles.length === 0 ? (
+          {selectedProject && articlesQ.isLoading ? (
+            <EmptyState
+              icon={Loader2}
+              title="در حال بارگذاری مقالات…"
+              description="در حال دریافت نسخه‌های تأییدشده مقاله."
+            />
+          ) : selectedProject && articlesErrorInfo ? (
+            <EmptyState
+              icon={AlertCircle}
+              title={articlesErrorInfo.title}
+              description={articlesErrorInfo.description}
+            >
+              <Button variant="outline" onClick={() => void articlesQ.refetch()}>
+                تلاش مجدد
+              </Button>
+            </EmptyState>
+          ) : selectedProject && approvedArticles.length === 0 ? (
             <EmptyState
               icon={SearchCheck}
               title="این پروژه هنوز مقاله تأییدشده ندارد"
@@ -291,6 +354,8 @@ function SeoEnrichmentContent({
                 enrichments={enrichmentsQ.data ?? []}
                 isLoading={enrichmentsQ.isLoading}
                 isError={enrichmentsQ.isError}
+                enrichmentsError={enrichmentsQ.error}
+                onRetryEnrichments={() => void enrichmentsQ.refetch()}
                 trustedSources={trustedSourcesQ.data ?? []}
                 canEdit={canEdit}
                 onRefresh={async () => {
@@ -321,6 +386,8 @@ function SeoWorkspace({
   enrichments,
   isLoading,
   isError,
+  enrichmentsError,
+  onRetryEnrichments,
   trustedSources,
   canEdit,
   onRefresh,
@@ -332,6 +399,8 @@ function SeoWorkspace({
   enrichments: ArticleSeoEnrichmentDto[];
   isLoading: boolean;
   isError: boolean;
+  enrichmentsError: unknown;
+  onRetryEnrichments: () => void;
   trustedSources: Awaited<ReturnType<typeof icpeClient.listTrustedSources>>;
   canEdit: boolean;
   onRefresh: () => Promise<void>;
@@ -460,6 +529,26 @@ function SeoWorkspace({
     }
   };
 
+  const parsedSecondary = secondaryText
+    .split(/[،,]/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const persistedSecondary = (activeSeo?.secondary_keywords ?? [])
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const isDirty = Boolean(
+    activeSeo &&
+    (seoTitle.trim() !== activeSeo.seo_title.trim() ||
+      metaDescription.trim() !== activeSeo.meta_description.trim() ||
+      slug.trim() !== activeSeo.slug.trim() ||
+      (canonicalUrl.trim() || "") !== (activeSeo.canonical_url ?? "").trim() ||
+      focusKeyword.trim() !== activeSeo.focus_keyword.trim() ||
+      robotsIndex !== activeSeo.robots.index ||
+      robotsFollow !== activeSeo.robots.follow ||
+      parsedSecondary.length !== persistedSecondary.length ||
+      parsedSecondary.some((kw, idx) => kw !== persistedSecondary[idx])),
+  );
+
   const displayedScore = liveReport?.score ?? activeSeo?.seo_score ?? 0;
   const displayedPassed = liveReport?.passed ?? activeSeo?.validation_passed ?? false;
   const displayedChecks = liveReport?.checks ?? activeSeo?.validation_results ?? [];
@@ -527,7 +616,19 @@ function SeoWorkspace({
             در حال بارگذاری نسخه‌های سئو…
           </div>
         ) : isError ? (
-          <div className="py-4 text-sm text-destructive">خطا در دریافت اطلاعات سئو از سرور.</div>
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-destructive/30 bg-destructive/10 p-4 text-sm text-destructive">
+            <div>
+              <p className="font-medium">
+                {classifyQueryError(enrichmentsError, "نسخه سئو").title}
+              </p>
+              <p className="text-xs">
+                {classifyQueryError(enrichmentsError, "نسخه سئو").description}
+              </p>
+            </div>
+            <Button size="sm" variant="outline" onClick={onRetryEnrichments}>
+              تلاش مجدد
+            </Button>
+          </div>
         ) : !activeSeo ? (
           <div className="rounded-lg border border-dashed p-6 text-center text-sm text-muted-foreground">
             هنوز نسخه غنی‌سازی سئو برای این مقاله تولید نشده است.{" "}
@@ -1101,24 +1202,33 @@ function SeoWorkspace({
               <div className="space-y-3 rounded-xl border p-4">
                 <h3 className="text-sm font-semibold">تأیید انسانی و آماده‌سازی انتشار</h3>
                 {canEdit && (activeSeo.status === "draft" || activeSeo.status === "rejected") && (
-                  <Button
-                    className="w-full"
-                    disabled={busyAction !== null || !activeSeo.validation_passed}
-                    onClick={() =>
-                      runSeoMutation(
-                        "submit",
-                        () => icpeClient.submitSeoEnrichment(project.id, article.id, activeSeo.id),
-                        "نسخه سئو برای تأیید ارسال شد.",
-                      )
-                    }
-                  >
-                    {busyAction === "submit" ? (
-                      <Loader2 className="me-2 h-4 w-4 animate-spin" />
-                    ) : (
-                      <Send className="me-2 h-4 w-4" />
+                  <div className="space-y-2">
+                    {isDirty && (
+                      <p role="alert" className="text-xs text-amber-600 dark:text-amber-400">
+                        تغییرات ذخیره‌نشده وجود دارد. ابتدا تغییرات را به عنوان نسخه جدید ذخیره
+                        کنید.
+                      </p>
                     )}
-                    ارسال برای تأیید
-                  </Button>
+                    <Button
+                      className="w-full"
+                      disabled={busyAction !== null || !activeSeo.validation_passed || isDirty}
+                      onClick={() =>
+                        runSeoMutation(
+                          "submit",
+                          () =>
+                            icpeClient.submitSeoEnrichment(project.id, article.id, activeSeo.id),
+                          "نسخه سئو برای تأیید ارسال شد.",
+                        )
+                      }
+                    >
+                      {busyAction === "submit" ? (
+                        <Loader2 className="me-2 h-4 w-4 animate-spin" />
+                      ) : (
+                        <Send className="me-2 h-4 w-4" />
+                      )}
+                      ارسال برای تأیید
+                    </Button>
+                  </div>
                 )}
 
                 {canEdit && activeSeo.status === "pending_approval" && (

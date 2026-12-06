@@ -9,6 +9,7 @@ import { SiteProvider } from "@/features/keywords/SiteContext";
 import { SeoEnrichmentPage } from "@/features/seo/SeoEnrichmentPage";
 import * as hydratedModule from "@/hooks/use-hydrated";
 import {
+  IcpeApiError,
   icpeClient,
   type ArticleDto,
   type ArticleSeoEnrichmentDto,
@@ -411,6 +412,117 @@ describe("CP-03 Frontend SEO Workspace", () => {
     expect(container.querySelector('[role="alert"]')?.textContent).toContain(
       "خطای اعتبارسنجی سرور",
     );
+
+    act(() => root.unmount());
+  });
+
+  it("does not display connected state when backend health fails", async () => {
+    vi.spyOn(hydratedModule, "useHydrated").mockReturnValue(true);
+    vi.spyOn(demoPolicyModule, "isDemoModeAllowed").mockReturnValue(false);
+    vi.spyOn(icpeClient, "health").mockRejectedValue(new Error("ECONNREFUSED"));
+
+    const { container, root } = renderWithProviders(<SeoEnrichmentPage />);
+    await flushUi();
+
+    expect(container.textContent).not.toContain("متصل به FastAPI");
+    expect(container.textContent).toContain("بک‌اند در دسترس نیست");
+    expect(container.textContent).toContain("اتصال زنده به بک‌اند برقرار نیست");
+
+    act(() => root.unmount());
+  });
+
+  it("does not present generic 500 API failures as not-found or empty approved articles", async () => {
+    setupLiveMocks({});
+    vi.spyOn(icpeClient, "listArticles").mockRejectedValue(
+      new IcpeApiError(500, "Internal Server Error"),
+    );
+
+    const { container, root } = renderWithProviders(<SeoEnrichmentPage />);
+    await flushUi();
+
+    expect(container.textContent).toContain("خطا در ارتباط با سرور");
+    expect(container.textContent).toContain("تلاش مجدد");
+    expect(container.textContent).not.toContain("این پروژه هنوز مقاله تأییدشده ندارد");
+    expect(container.textContent).not.toContain("یافت نشد");
+
+    act(() => root.unmount());
+  });
+
+  it("blocks submission when SEO form is dirty and submits newly saved revision", async () => {
+    const v1 = makeSeo({
+      id: "seo-1",
+      version: 1,
+      validation_passed: true,
+      internal_links: [],
+      external_links: [],
+      validation_results: [],
+    });
+    const v2 = makeSeo({
+      id: "seo-2",
+      version: 2,
+      seo_title: "عنوان سئو ویرایش‌شده و بهینه",
+      validation_passed: true,
+      internal_links: [],
+      external_links: [],
+      validation_results: [],
+    });
+    const v2Pending = { ...v2, status: "pending_approval" as const };
+
+    const list: ArticleSeoEnrichmentDto[] = [v1];
+    setupLiveMocks({ enrichments: list });
+    vi.spyOn(icpeClient, "listSeoEnrichments").mockImplementation(async () => [...list]);
+    const updateSpy = vi.spyOn(icpeClient, "updateSeoEnrichment").mockImplementation(async () => {
+      list.unshift(v2);
+      return v2;
+    });
+    const submitSpy = vi.spyOn(icpeClient, "submitSeoEnrichment").mockImplementation(async () => {
+      list[0] = v2Pending;
+      return v2Pending;
+    });
+
+    const { container, root } = renderWithProviders(<SeoEnrichmentPage />);
+    await flushUi();
+
+    const getSubmitBtn = () =>
+      Array.from(container.querySelectorAll("button")).find((b) =>
+        b.textContent?.includes("ارسال برای تأیید"),
+      );
+
+    // Initially clean & valid -> submit enabled
+    expect(getSubmitBtn()?.disabled).toBe(false);
+
+    // Edit SEO title -> form becomes dirty -> submit disabled
+    const titleInput = container.querySelector<HTMLInputElement>("#seo-title-input");
+    expect(titleInput).toBeTruthy();
+    const nativeSetter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
+    await act(async () => {
+      nativeSetter?.call(titleInput, "عنوان سئو ویرایش‌شده و بهینه");
+      titleInput!.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await flushUi();
+
+    expect(container.textContent).toContain("تغییرات ذخیره‌نشده وجود دارد");
+    expect(getSubmitBtn()?.disabled).toBe(true);
+
+    // Save changes -> creates v2, clears dirty state, enables submit
+    const saveBtn = Array.from(container.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("ذخیره به عنوان نسخه جدید"),
+    );
+    expect(saveBtn).toBeTruthy();
+    await act(async () => {
+      saveBtn!.click();
+    });
+    await flushUi();
+    expect(updateSpy).toHaveBeenCalledTimes(1);
+    expect(container.textContent).not.toContain("تغییرات ذخیره‌نشده وجود دارد");
+    expect(getSubmitBtn()?.disabled).toBe(false);
+
+    // Submitting now targets the newly saved revision (seo-2)
+    await act(async () => {
+      getSubmitBtn()!.click();
+    });
+    await flushUi();
+    expect(submitSpy).toHaveBeenCalledWith("proj-1", "art-1", "seo-2");
 
     act(() => root.unmount());
   });
