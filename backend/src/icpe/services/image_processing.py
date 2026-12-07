@@ -1,4 +1,4 @@
-"""Bounded, EXIF-stripping image validation and WebP variant processor (CP-05)."""
+"""Concurrency-safe, EXIF-stripping image validation and WebP variant processor (CP-05)."""
 
 from __future__ import annotations
 
@@ -8,6 +8,10 @@ import io
 from dataclasses import dataclass
 
 from PIL import Image, ImageOps, UnidentifiedImageError
+
+# Set module-level hard ceiling once at import; never mutate Image.MAX_IMAGE_PIXELS per call.
+MAX_GLOBAL_IMAGE_PIXELS = 25_000_000
+Image.MAX_IMAGE_PIXELS = MAX_GLOBAL_IMAGE_PIXELS
 
 ALLOWED_IMAGE_MIME_TYPES = frozenset({"image/jpeg", "image/png", "image/webp"})
 _MIME_TO_EXT = {
@@ -55,13 +59,21 @@ def sniff_image_mime(data: bytes) -> str:
     )
 
 
+def _check_pixel_bounds(width: int, height: int, *, max_image_pixels: int) -> None:
+    if width <= 0 or height <= 0 or (width * height) > max_image_pixels:
+        raise ImageValidationError(
+            "image_too_large",
+            f"Decoded image dimensions ({width}x{height}) exceed {max_image_pixels} pixels.",
+        )
+
+
 def validate_image_bytes(
     data: bytes,
     *,
     max_upload_bytes: int,
     max_image_pixels: int,
 ) -> tuple[str, str, int, int, str]:
-    """Validate magic bytes, byte limit, and decoded pixel bounds without keeping EXIF."""
+    """Validate magic bytes, byte limit, and header/decoded pixel bounds thread-safely."""
     if not data:
         raise ImageValidationError("empty_file", "Uploaded file must not be empty.")
     if len(data) > max_upload_bytes:
@@ -73,19 +85,19 @@ def validate_image_bytes(
     mime_type = sniff_image_mime(data)
     sha256_original = hashlib.sha256(data).hexdigest()
 
-    prev_limit = Image.MAX_IMAGE_PIXELS
-    Image.MAX_IMAGE_PIXELS = max_image_pixels
     try:
-        with Image.open(io.BytesIO(data)) as probe:
-            probe.verify()
+        # Check header dimensions before full pixel decode to fail fast on decompression bombs.
+        with Image.open(io.BytesIO(data)) as header_probe:
+            hdr_w, hdr_h = header_probe.size
+            _check_pixel_bounds(hdr_w, hdr_h, max_image_pixels=max_image_pixels)
+            header_probe.verify()
+
         with Image.open(io.BytesIO(data)) as img:
             transposed = ImageOps.exif_transpose(img)
             width, height = transposed.size
-            if width <= 0 or height <= 0 or (width * height) > max_image_pixels:
-                raise ImageValidationError(
-                    "image_too_large",
-                    f"Decoded image dimensions exceed {max_image_pixels} pixels.",
-                )
+            _check_pixel_bounds(width, height, max_image_pixels=max_image_pixels)
+    except ImageValidationError:
+        raise
     except Image.DecompressionBombError as exc:
         raise ImageValidationError(
             "decompression_bomb",
@@ -93,8 +105,6 @@ def validate_image_bytes(
         ) from exc
     except (UnidentifiedImageError, OSError, SyntaxError) as exc:
         raise ImageValidationError("invalid_image", f"Corrupted or invalid image: {exc}") from exc
-    finally:
-        Image.MAX_IMAGE_PIXELS = prev_limit
 
     return mime_type, _MIME_TO_EXT[mime_type], width, height, sha256_original
 
@@ -114,8 +124,6 @@ def process_image_sync(
         max_image_pixels=max_image_pixels,
     )
 
-    prev_limit = Image.MAX_IMAGE_PIXELS
-    Image.MAX_IMAGE_PIXELS = max_image_pixels
     try:
         with Image.open(io.BytesIO(data)) as img:
             normalized = ImageOps.exif_transpose(img)
@@ -139,8 +147,11 @@ def process_image_sync(
             thumb_img.thumbnail(thumb_max_size, Image.Resampling.LANCZOS)
             thumb_buf = io.BytesIO()
             thumb_img.save(thumb_buf, format="WEBP", quality=80, method=4)
-    finally:
-        Image.MAX_IMAGE_PIXELS = prev_limit
+    except Image.DecompressionBombError as exc:
+        raise ImageValidationError(
+            "decompression_bomb",
+            f"Image exceeds maximum decoded pixel limit ({max_image_pixels} pixels).",
+        ) from exc
 
     return ProcessedImageResult(
         mime_type=mime_type,

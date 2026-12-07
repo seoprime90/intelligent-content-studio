@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from pathlib import Path
 from typing import Any
 
@@ -30,6 +31,8 @@ from icpe.services.image_processing import (
     process_image_bounded,
     validate_image_bytes,
 )
+
+logger = logging.getLogger(__name__)
 
 
 class MediaService:
@@ -150,6 +153,10 @@ class MediaService:
                 detail={"code": exc.code, "message": exc.message},
             ) from exc
 
+        # Acquire tenant-scoped transaction lock before quota check & upload/insert so concurrent
+        # uploads within the same tenant cannot race past byte/count quotas.
+        await self._repo.acquire_tenant_quota_lock(db, tenant_id=tenant_id)
+
         # Fast-path tenant-scoped SHA-256 deduplication before quota check or MinIO write.
         existing = await self._repo.get_active_by_sha256(
             db, tenant_id=tenant_id, sha256_original=sha256_original
@@ -189,46 +196,72 @@ class MediaService:
             data=data,
             content_type=mime_type,
         )
+        uploaded_object_key: str | None = object_key
 
-        asset, created_new = await self._repo.create_asset_idempotent(
-            db,
-            asset_id=asset_id,
-            tenant_id=tenant_id,
-            site_id=site_id,
-            sha256_original=sha256_original,
-            original_filename=safe_filename,
-            mime_type=mime_type,
-            byte_size=len(data),
-            width=width,
-            height=height,
-            storage_bucket=bucket,
-            original_object_key=object_key,
-            title=title.strip() or safe_filename,
-            alt_text=alt_text.strip(),
-            caption=caption.strip(),
-            category=category.strip() or "general",
-            tags=[t.strip() for t in (tags or []) if t.strip()],
-        )
+        try:
+            asset, created_new = await self._repo.create_asset_idempotent(
+                db,
+                asset_id=asset_id,
+                tenant_id=tenant_id,
+                site_id=site_id,
+                sha256_original=sha256_original,
+                original_filename=safe_filename,
+                mime_type=mime_type,
+                byte_size=len(data),
+                width=width,
+                height=height,
+                storage_bucket=bucket,
+                original_object_key=object_key,
+                title=title.strip() or safe_filename,
+                alt_text=alt_text.strip(),
+                caption=caption.strip(),
+                category=category.strip() or "general",
+                tags=[t.strip() for t in (tags or []) if t.strip()],
+            )
 
-        if not created_new:
-            # Concurrent upload lost the partial unique index race; clean up redundant object.
-            await self._storage.delete_object(bucket=bucket, object_key=object_key)
+            if not created_new:
+                # Concurrent upload lost to an existing canonical asset: remove only our own
+                # newly uploaded object, never the canonical asset's object.
+                await db.commit()
+                try:
+                    await self._storage.delete_object(bucket=bucket, object_key=object_key)
+                except Exception:
+                    logger.warning(
+                        "Failed compensating cleanup for duplicate MinIO object tenant=%s key=%s",
+                        tenant_id,
+                        object_key,
+                        exc_info=True,
+                    )
+                uploaded_object_key = None
+                return await self._to_read(db, tenant_id=tenant_id, asset=asset, deduplicated=True)
+
+            await self._repo.create_processing_job_with_dispatch(
+                db, tenant_id=tenant_id, media_asset_id=asset.id
+            )
+            await self._repo.append_audit_event(
+                db,
+                tenant_id=tenant_id,
+                media_asset_id=asset.id,
+                actor=actor,
+                action="upload",
+                details_json={"mime_type": mime_type, "byte_size": len(data)},
+            )
             await db.commit()
-            return await self._to_read(db, tenant_id=tenant_id, asset=asset, deduplicated=True)
-
-        await self._repo.create_processing_job_with_dispatch(
-            db, tenant_id=tenant_id, media_asset_id=asset.id
-        )
-        await self._repo.append_audit_event(
-            db,
-            tenant_id=tenant_id,
-            media_asset_id=asset.id,
-            actor=actor,
-            action="upload",
-            details_json={"mime_type": mime_type, "byte_size": len(data)},
-        )
-        await db.commit()
-        return await self._to_read(db, tenant_id=tenant_id, asset=asset, deduplicated=False)
+            uploaded_object_key = None
+            return await self._to_read(db, tenant_id=tenant_id, asset=asset, deduplicated=False)
+        except Exception:
+            await db.rollback()
+            if uploaded_object_key is not None:
+                try:
+                    await self._storage.delete_object(bucket=bucket, object_key=uploaded_object_key)
+                except Exception:
+                    logger.warning(
+                        "Failed compensating MinIO cleanup after DB failure tenant=%s key=%s",
+                        tenant_id,
+                        uploaded_object_key,
+                        exc_info=True,
+                    )
+            raise
 
     async def list_assets(
         self,

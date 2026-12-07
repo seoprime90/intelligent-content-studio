@@ -6,7 +6,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from fastapi import HTTPException, status
-from sqlalchemy import func, or_, select, update
+from sqlalchemy import func, or_, select, text, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -32,6 +32,15 @@ class MediaRepository:
             MediaAsset.deleted_at.is_(None),
         )
         return (await db.execute(stmt)).scalar_one_or_none()
+
+    async def acquire_tenant_quota_lock(self, db: AsyncSession, *, tenant_id: str) -> None:
+        """Acquire a transaction-scoped advisory lock per tenant (no cross-tenant contention)."""
+        dialect = db.bind.dialect.name if db.bind is not None else ""
+        if dialect == "postgresql":
+            await db.execute(
+                text("SELECT pg_advisory_xact_lock(hashtext('media_quota'), hashtext(:tid))"),
+                {"tid": tenant_id},
+            )
 
     async def get_tenant_usage_totals(self, db: AsyncSession, *, tenant_id: str) -> tuple[int, int]:
         stmt = select(

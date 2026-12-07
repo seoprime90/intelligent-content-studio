@@ -27,6 +27,7 @@ from sqlalchemy.ext.asyncio import (
 from icpe.api.deps import get_object_storage
 from icpe.config import Settings
 from icpe.db.media_models import (
+    MediaAsset,
     MediaAssetUsage,
     MediaAuditEvent,
     MediaProcessingJob,
@@ -581,6 +582,7 @@ async def test_alembic_0010_cycle_rls_and_grants(test_db_url: str) -> None:
                     )
                 )
 
+            async with engine.begin() as conn:
                 await conn.execute(text("SET LOCAL ROLE icpe_app_runtime"))
                 await conn.execute(
                     text("SELECT set_config('app.current_tenant_id', 'ten-b', true)")
@@ -597,6 +599,18 @@ async def test_alembic_0010_cycle_rls_and_grants(test_db_url: str) -> None:
                     await conn.execute(
                         text("UPDATE media_audit_events SET action = 'tamper' WHERE id = 'mae_a'")
                     )
+
+            # Audit retention: permanent asset purge must preserve media_audit_events
+            async with engine.begin() as conn:
+                await conn.execute(text("DELETE FROM media_assets WHERE id = 'med_a'"))
+                audit_cnt = (
+                    await conn.execute(
+                        text(
+                            "SELECT count(*) FROM media_audit_events WHERE media_asset_id = 'med_a'"
+                        )
+                    )
+                ).scalar_one()
+                assert audit_cnt == 1
         finally:
             await engine.dispose()
     finally:
@@ -634,6 +648,180 @@ async def test_tenant_quota_enforcement_blocks_excess_upload(
         files={"file": ("big.png", png, "image/png")},
     )
     assert resp.status_code == 413
+
+
+@pytest.mark.asyncio
+async def test_site_deletion_sets_site_id_null_and_preserves_tenant_id(
+    db_session: AsyncSession, db_engine: AsyncEngine
+) -> None:
+    factory = async_sessionmaker(bind=db_engine, expire_on_commit=False, autoflush=False)
+    repo = MediaRepository()
+    t1 = f"ten-site-del-{uuid.uuid4().hex[:6]}"
+    site_id = f"site_{uuid.uuid4().hex[:6]}"
+
+    async with factory() as s:
+        s.add(Tenant(id=t1, name="Site Del Tenant", status="active"))
+        await s.flush()
+        s.add(
+            Site(
+                id=site_id,
+                tenant_id=t1,
+                name="S-Del",
+                domain="sdel.example",
+                base_url="https://sdel.example",
+                cms_type="wordpress",
+                language="fa",
+                status="active",
+            )
+        )
+        await s.commit()
+
+    async with open_tenant_session(t1, session_factory=factory) as s:
+        asset, _ = await repo.create_asset_idempotent(
+            s,
+            asset_id="med_sdel",
+            tenant_id=t1,
+            site_id=site_id,
+            sha256_original="c" * 64,
+            original_filename="sdel.png",
+            mime_type="image/png",
+            byte_size=64,
+            width=10,
+            height=10,
+            storage_bucket="icpe-media",
+            original_object_key=f"tenants/{t1}/assets/med_sdel/original.png",
+            title="sdel",
+            alt_text="",
+            caption="",
+            category="general",
+            tags=[],
+        )
+        await s.commit()
+        asset_id = asset.id
+
+    async with factory() as s:
+        site_row = (await s.execute(select(Site).where(Site.id == site_id))).scalar_one()
+        await s.delete(site_row)
+        await s.commit()
+
+    async with open_tenant_session(t1, session_factory=factory) as s:
+        refreshed = (
+            await s.execute(select(MediaAsset).where(MediaAsset.id == asset_id))
+        ).scalar_one()
+        assert refreshed.site_id is None
+        assert refreshed.tenant_id == t1
+
+
+@pytest.mark.asyncio
+async def test_concurrent_image_processing_enforces_pixel_limits_without_global_race() -> None:
+    from PIL import Image as PilImage
+
+    from icpe.services.image_processing import MAX_GLOBAL_IMAGE_PIXELS, process_image_bounded
+
+    sem = asyncio.Semaphore(4)
+    small_png = _make_png_bytes(20, 20)
+    big_png = _make_png_bytes(100, 100)  # 10,000 pixels
+
+    async def _run_ok() -> int:
+        res = await process_image_bounded(
+            small_png, semaphore=sem, max_upload_bytes=1_000_000, max_image_pixels=1_000
+        )
+        return res.width * res.height
+
+    async def _run_too_big() -> str:
+        try:
+            await process_image_bounded(
+                big_png, semaphore=sem, max_upload_bytes=1_000_000, max_image_pixels=5_000
+            )
+            return "unexpected_ok"
+        except ImageValidationError as exc:
+            return exc.code
+
+    results = await asyncio.gather(
+        *([_run_ok() for _ in range(6)] + [_run_too_big() for _ in range(6)])
+    )
+    assert results[:6] == [400] * 6
+    assert results[6:] == ["image_too_large"] * 6
+    assert PilImage.MAX_IMAGE_PIXELS == MAX_GLOBAL_IMAGE_PIXELS
+
+
+@pytest.mark.asyncio
+async def test_minio_orphan_cleanup_on_db_failure_preserves_existing_assets(
+    db_session: AsyncSession, db_engine: AsyncEngine
+) -> None:
+    from icpe.services.media_service import MediaService
+
+    factory = async_sessionmaker(bind=db_engine, expire_on_commit=False, autoflush=False)
+    store = InMemoryObjectStorage()
+    t1 = f"ten-orphan-{uuid.uuid4().hex[:6]}"
+    async with factory() as s:
+        s.add(Tenant(id=t1, name="Orphan Tenant", status="active"))
+        await s.commit()
+
+    # Seed an existing canonical asset whose MinIO object must remain untouched
+    svc_ok = MediaService(storage=store)
+    existing_png = _make_png_bytes(16, 16, (1, 2, 3))
+    async with open_tenant_session(t1, session_factory=factory) as s:
+        existing_read = await svc_ok.upload_asset(
+            s, tenant_id=t1, actor="ed-1", filename="keep.png", data=existing_png
+        )
+
+    # Simulate DB failure after MinIO put_bytes succeeds on a brand-new image
+    class _FailingRepo(MediaRepository):
+        async def create_processing_job_with_dispatch(
+            self, db: AsyncSession, **kwargs: object
+        ) -> object:  # type: ignore[override]
+            raise RuntimeError("simulated_db_failure")
+
+    svc_fail = MediaService(storage=store, media_repo=_FailingRepo())
+    new_png = _make_png_bytes(24, 24, (9, 8, 7))
+
+    before_keys = set(store._objects.keys())
+    with pytest.raises(RuntimeError, match="simulated_db_failure"):
+        async with open_tenant_session(t1, session_factory=factory) as s:
+            await svc_fail.upload_asset(
+                s, tenant_id=t1, actor="ed-1", filename="orphan.png", data=new_png
+            )
+
+    # Compensating cleanup removed the orphaned object and preserved the existing canonical object
+    after_keys = set(store._objects.keys())
+    assert after_keys == before_keys
+    assert len(after_keys) == 1
+    assert existing_read.id in next(iter(after_keys))[1]
+
+
+@pytest.mark.asyncio
+async def test_concurrent_uploads_cannot_exceed_tenant_quota(
+    db_session: AsyncSession, db_engine: AsyncEngine
+) -> None:
+    from fastapi import HTTPException
+
+    from icpe.services.media_service import MediaService
+
+    factory = async_sessionmaker(bind=db_engine, expire_on_commit=False, autoflush=False)
+    store = InMemoryObjectStorage()
+    quota_settings = Settings(_env_file=None, icpe_env="test", media_tenant_quota_count=1)
+    svc = MediaService(storage=store, settings=quota_settings)
+
+    t1 = f"ten-cquota-{uuid.uuid4().hex[:6]}"
+    async with factory() as s:
+        s.add(Tenant(id=t1, name="Concurrent Quota", status="active"))
+        await s.commit()
+
+    async def _upload_unique(idx: int) -> int:
+        png = _make_png_bytes(16 + idx, 16, (idx * 20, 10, 10))
+        async with open_tenant_session(t1, session_factory=factory) as s:
+            try:
+                await svc.upload_asset(
+                    s, tenant_id=t1, actor="ed-1", filename=f"q_{idx}.png", data=png
+                )
+                return 201
+            except HTTPException as exc:
+                return exc.status_code
+
+    statuses = await asyncio.gather(*[_upload_unique(i) for i in range(4)])
+    assert statuses.count(201) == 1
+    assert statuses.count(409) == 3
 
 
 @pytest.mark.asyncio

@@ -8,7 +8,6 @@ from typing import Any
 from sqlalchemy import (
     BigInteger,
     DateTime,
-    ForeignKey,
     ForeignKeyConstraint,
     Index,
     Integer,
@@ -33,7 +32,7 @@ class MediaAsset(Base, TimestampMixin, TenantScopedMixin):
             ["site_id", "tenant_id"],
             ["sites.id", "sites.tenant_id"],
             name="fk_media_assets_site_tenant",
-            ondelete="SET NULL",
+            ondelete="SET NULL (site_id)",
         ),
         Index(
             "uq_media_assets_tenant_sha256_active",
@@ -46,9 +45,7 @@ class MediaAsset(Base, TimestampMixin, TenantScopedMixin):
     )
 
     id: Mapped[str] = mapped_column(String(64), primary_key=True, default=lambda: new_id("med"))
-    site_id: Mapped[str | None] = mapped_column(
-        String(64), ForeignKey("sites.id", ondelete="SET NULL"), nullable=True, index=True
-    )
+    site_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
     sha256_original: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
     original_filename: Mapped[str] = mapped_column(String(255), nullable=False)
     mime_type: Mapped[str] = mapped_column(String(64), nullable=False)
@@ -270,15 +267,15 @@ class WordPressMediaSyncDispatch(Base):
 
 
 class MediaAuditEvent(Base, TenantScopedMixin):
-    """Append-only audit log for media upload, processing, mapping, and deletion."""
+    """Append-only audit log preserved across permanent asset purges."""
 
     __tablename__ = "media_audit_events"
     __table_args__ = (
         ForeignKeyConstraint(
-            ["media_asset_id", "tenant_id"],
-            ["media_assets.id", "media_assets.tenant_id"],
-            name="fk_media_audit_asset_tenant",
-            ondelete="CASCADE",
+            ["tenant_id"],
+            ["tenants.id"],
+            name="fk_media_audit_tenant",
+            ondelete="RESTRICT",
         ),
     )
 

@@ -46,12 +46,11 @@ def upgrade() -> None:
         sa.Column("deleted_at", sa.DateTime(timezone=True), nullable=True),
         sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
         sa.Column("updated_at", sa.DateTime(timezone=True), nullable=False),
-        sa.ForeignKeyConstraint(["site_id"], ["sites.id"], ondelete="SET NULL"),
         sa.ForeignKeyConstraint(
             ["site_id", "tenant_id"],
             ["sites.id", "sites.tenant_id"],
             name="fk_media_assets_site_tenant",
-            ondelete="SET NULL",
+            ondelete="SET NULL (site_id)",
         ),
         sa.PrimaryKeyConstraint("id"),
         sa.UniqueConstraint("id", "tenant_id", name="uq_media_assets_id_tenant"),
@@ -305,10 +304,10 @@ def upgrade() -> None:
         sa.Column("details_json", json_type, nullable=False),
         sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
         sa.ForeignKeyConstraint(
-            ["media_asset_id", "tenant_id"],
-            ["media_assets.id", "media_assets.tenant_id"],
-            name="fk_media_audit_asset_tenant",
-            ondelete="CASCADE",
+            ["tenant_id"],
+            ["tenants.id"],
+            name="fk_media_audit_tenant",
+            ondelete="RESTRICT",
         ),
         sa.PrimaryKeyConstraint("id"),
     )

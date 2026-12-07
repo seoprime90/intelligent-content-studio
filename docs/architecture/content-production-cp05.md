@@ -76,7 +76,7 @@ flowchart LR
 All tenant-scoped tables inherit `TenantScopedMixin` + `TimestampMixin`, enforce composite foreign keys `(..., tenant_id)`, and enable `ENABLE` + `FORCE ROW LEVEL SECURITY` (`FOR ALL`) under `icpe_app_runtime` (`NOBYPASSRLS`).
 
 1. **`media_assets`**
-   - `id` (`med_...`), `tenant_id`, `site_id` (nullable composite FK to `sites (id, tenant_id)`).
+   - `id` (`med_...`), `tenant_id`, `site_id` (nullable composite FK `(site_id, tenant_id) -> sites (id, tenant_id)` with `ON DELETE SET NULL (site_id)` so deleting a `Site` nulls only `site_id` and preserves `tenant_id`).
    - `sha256_original` (`String(64)`), `original_filename`, `mime_type`, `byte_size`, `width`, `height`.
    - `storage_bucket`, `original_object_key`, `variants_json` (`thumb`, `web`).
    - `title`, `alt_text` (Persian), `caption` (Persian), `category`, `tags_json`.
@@ -97,17 +97,17 @@ All tenant-scoped tables inherit `TenantScopedMixin` + `TimestampMixin`, enforce
 5. **`wordpress_media_sync_jobs` & `wordpress_media_sync_dispatch`**
    - Logically separated WordPress media-upload queue (distinct from CP-04's `wordpress_sync_jobs` / `wordpress_sync_dispatch` draft-sync tables while sharing the same independent worker runtime, `FOR UPDATE SKIP LOCKED`, `fencing_token`, and `lease_expires_at`). Enforces `FORCE RLS`, composite FKs to `sites (id, tenant_id)` and `media_assets (id, tenant_id)`, and pairs with `wordpress_media_sync_dispatch` (composite FK `(job_id, tenant_id) -> wordpress_media_sync_jobs (id, tenant_id)`, no `icpe_mcp_readonly` grant). Updates `wordpress_media_mappings` after `context=edit` read-back verification.
 6. **`media_audit_events`**
-   - Append-only audit log (`SELECT, INSERT` only for `icpe_app_runtime`) recording `upload`, `process`, `metadata_update`, `wp_upload`, `archive`, `delete`.
+   - Append-only audit log (`SELECT, INSERT` only for `icpe_app_runtime`) with `FK (tenant_id) -> tenants (id) ON DELETE RESTRICT` (no cascade on `media_assets` so audit history survives permanent asset purges) recording `upload`, `process`, `metadata_update`, `wp_upload`, `archive`, `delete`.
 
 ---
 
 ## 5. MinIO Object-Storage Architecture
 
-- **Bucket:** Single private bucket (`icpe-media` by default; no anonymous/public policy; TLS in production).
+- **Bucket:** Single private bucket (`icpe-media` by default; no anonymous/public policy; TLS in production; dev/CI pinned to `cgr.dev/chainguard/minio@sha256:83122beb6ea4e23e8c7d7f8732bb3a8eacbf5c3e929c6f2baa5b4dcdf17dd237`).
 - **Object Key Layout:**
   - Original: `tenants/{tenant_id}/assets/{media_asset_id}/original.{ext}`
   - Derived variants: `tenants/{tenant_id}/assets/{media_asset_id}/thumb.webp`, `tenants/{tenant_id}/assets/{media_asset_id}/web.webp`
-- **Access & Quotas:** Backend validates magic bytes, size (`<= 10 MB`), and tenant quota before persisting; presigned `GET` URLs (`TTL <= 300s`) are minted only after `FORCE RLS` ownership verification.
+- **Access & Quotas:** Backend validates magic bytes, size (`<= 10 MB`), and tenant quota (serialized per tenant via `pg_advisory_xact_lock` with compensating MinIO cleanup on DB failure) before persisting; presigned `GET` URLs (`TTL <= 300s`) are minted only after `FORCE RLS` ownership verification.
 
 ---
 
