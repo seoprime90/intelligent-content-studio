@@ -27,6 +27,7 @@ def to_wp_media_mapping_read(mapping: WordPressMediaMapping) -> WordPressMediaMa
         tenant_id=mapping.tenant_id,
         site_id=mapping.site_id,
         media_asset_id=mapping.media_asset_id,
+        wp_media_object_id=mapping.wp_media_object_id,
         sha256_uploaded=mapping.sha256_uploaded,
         wp_media_id=mapping.wp_media_id,
         wp_source_url=mapping.wp_source_url,

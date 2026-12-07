@@ -12,10 +12,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from icpe.db.media_models import (
     MediaAuditEvent,
     WordPressMediaMapping,
+    WordPressMediaObject,
     WordPressMediaSyncDispatch,
     WordPressMediaSyncJob,
 )
-from icpe.db.models import Tenant
+from icpe.db.models import Tenant, new_id
 from icpe.repositories.base import EntityNotFoundError
 from icpe.security.network import redact_sensitive_dict
 
@@ -117,6 +118,161 @@ class WordPressMediaRepository:
         rows = (await db.execute(stmt)).scalars().all()
         return {row.media_asset_id: row for row in rows}
 
+    async def get_media_object_by_sha256(
+        self,
+        db: AsyncSession,
+        *,
+        tenant_id: str,
+        site_id: str,
+        sha256_uploaded: str,
+    ) -> WordPressMediaObject | None:
+        stmt = select(WordPressMediaObject).where(
+            WordPressMediaObject.tenant_id == tenant_id,
+            WordPressMediaObject.site_id == site_id,
+            WordPressMediaObject.sha256_uploaded == sha256_uploaded,
+        )
+        return (await db.execute(stmt)).scalar_one_or_none()
+
+    async def acquire_or_get_media_object(
+        self,
+        db: AsyncSession,
+        *,
+        tenant_id: str,
+        site_id: str,
+        sha256_uploaded: str,
+        job_id: str,
+    ) -> tuple[WordPressMediaObject, str]:
+        """Atomically get or claim canonical `(tenant_id, site_id, sha256_uploaded)` upload slot.
+
+        Returns `(obj, state)` where `state` is one of:
+        - `"synced"`: already verified on WordPress (`wp_media_id` and `wp_source_url` present)
+        - `"requires_attention"`: ambiguous prior outcome awaiting manual resolution
+        - `"in_flight"`: another active job currently holds the upload slot
+        - `"claimed"`: this job now owns `sync_status="uploading"` and may execute HTTP upload
+        """
+        now = datetime.now(UTC)
+        dialect = db.bind.dialect.name if db.bind is not None else ""
+        if dialect == "postgresql":
+            stmt = (
+                pg_insert(WordPressMediaObject)
+                .values(
+                    id=new_id("wmo"),
+                    tenant_id=tenant_id,
+                    site_id=site_id,
+                    sha256_uploaded=sha256_uploaded,
+                    sync_status="pending",
+                    created_at=now,
+                    updated_at=now,
+                )
+                .on_conflict_do_nothing(
+                    constraint="uq_wp_media_objects_tenant_site_sha256",
+                )
+            )
+            await db.execute(stmt)
+        else:
+            existing = await self.get_media_object_by_sha256(
+                db, tenant_id=tenant_id, site_id=site_id, sha256_uploaded=sha256_uploaded
+            )
+            if existing is None:
+                db.add(
+                    WordPressMediaObject(
+                        tenant_id=tenant_id,
+                        site_id=site_id,
+                        sha256_uploaded=sha256_uploaded,
+                        sync_status="pending",
+                    )
+                )
+                await db.flush()
+
+        lock_stmt = select(WordPressMediaObject).where(
+            WordPressMediaObject.tenant_id == tenant_id,
+            WordPressMediaObject.site_id == site_id,
+            WordPressMediaObject.sha256_uploaded == sha256_uploaded,
+        )
+        if dialect == "postgresql":
+            lock_stmt = lock_stmt.with_for_update()
+        obj = (await db.execute(lock_stmt)).scalar_one()
+
+        if obj.sync_status == "synced" and obj.wp_media_id and obj.wp_source_url:
+            return obj, "synced"
+        if obj.sync_status == "requires_attention":
+            return obj, "requires_attention"
+        if obj.sync_status == "uploading" and obj.claiming_job_id and obj.claiming_job_id != job_id:
+            return obj, "in_flight"
+
+        obj.sync_status = "uploading"
+        obj.claiming_job_id = job_id
+        obj.last_error = None
+        await db.flush()
+        return obj, "claimed"
+
+    async def finalize_media_object(
+        self,
+        db: AsyncSession,
+        *,
+        tenant_id: str,
+        object_id: str,
+        sync_status: str,
+        wp_media_id: str | None = None,
+        wp_source_url: str | None = None,
+        wp_mime_type: str | None = None,
+        last_error: str | None = None,
+        last_synced_at: datetime | None = None,
+        clear_claim: bool = True,
+    ) -> WordPressMediaObject | None:
+        stmt = select(WordPressMediaObject).where(
+            WordPressMediaObject.tenant_id == tenant_id,
+            WordPressMediaObject.id == object_id,
+        )
+        obj = (await db.execute(stmt)).scalar_one_or_none()
+        if obj is None:
+            return None
+        obj.sync_status = sync_status
+        if wp_media_id is not None or sync_status in ("pending", "failed"):
+            obj.wp_media_id = wp_media_id
+        if wp_source_url is not None or sync_status in ("pending", "failed"):
+            obj.wp_source_url = wp_source_url
+        if wp_mime_type is not None or sync_status in ("pending", "failed"):
+            obj.wp_mime_type = wp_mime_type
+        obj.last_error = last_error
+        if last_synced_at is not None:
+            obj.last_synced_at = last_synced_at
+        if clear_claim:
+            obj.claiming_job_id = None
+        await db.flush()
+        return obj
+
+    async def propagate_synced_object_to_mappings(
+        self,
+        db: AsyncSession,
+        *,
+        tenant_id: str,
+        object_id: str,
+        wp_media_id: str,
+        wp_source_url: str,
+        wp_mime_type: str | None,
+        last_synced_at: datetime,
+    ) -> None:
+        await db.execute(
+            update(WordPressMediaMapping)
+            .where(
+                WordPressMediaMapping.tenant_id == tenant_id,
+                WordPressMediaMapping.wp_media_object_id == object_id,
+                WordPressMediaMapping.sync_status.in_(
+                    ("pending", "uploading", "requires_attention")
+                ),
+            )
+            .values(
+                wp_media_id=wp_media_id,
+                wp_source_url=wp_source_url,
+                wp_mime_type=wp_mime_type,
+                sync_status="synced",
+                last_error=None,
+                last_synced_at=last_synced_at,
+            )
+        )
+        await db.flush()
+
     async def upsert_mapping(
         self,
         db: AsyncSession,
@@ -126,6 +282,7 @@ class WordPressMediaRepository:
         media_asset_id: str,
         sha256_uploaded: str,
         sync_status: str,
+        wp_media_object_id: str | None = None,
         wp_media_id: str | None = None,
         wp_source_url: str | None = None,
         wp_mime_type: str | None = None,
@@ -135,18 +292,13 @@ class WordPressMediaRepository:
         existing = await self.get_mapping_by_asset(
             db, tenant_id=tenant_id, site_id=site_id, media_asset_id=media_asset_id
         )
-        if existing is None:
-            existing_sha = await self.get_mapping_by_sha256(
-                db, tenant_id=tenant_id, site_id=site_id, sha256_uploaded=sha256_uploaded
-            )
-            if existing_sha is not None:
-                existing = existing_sha
 
         if existing is None:
             mapping = WordPressMediaMapping(
                 tenant_id=tenant_id,
                 site_id=site_id,
                 media_asset_id=media_asset_id,
+                wp_media_object_id=wp_media_object_id,
                 sha256_uploaded=sha256_uploaded,
                 wp_media_id=wp_media_id,
                 wp_source_url=wp_source_url,
@@ -159,6 +311,8 @@ class WordPressMediaRepository:
             await db.flush()
             return mapping
 
+        if wp_media_object_id is not None:
+            existing.wp_media_object_id = wp_media_object_id
         existing.sha256_uploaded = sha256_uploaded
         existing.sync_status = sync_status
         if wp_media_id is not None or sync_status in ("pending", "failed"):

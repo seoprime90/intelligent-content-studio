@@ -289,12 +289,56 @@ class WordPressMediaService:
                     ),
                 )
 
+            now = datetime.now(UTC)
             mapping.wp_media_id = remote.wp_media_id
             mapping.wp_source_url = remote.source_url
             mapping.wp_mime_type = remote.mime_type or mapping.wp_mime_type
             mapping.sync_status = "synced"
             mapping.last_error = None
-            mapping.last_synced_at = datetime.now(UTC)
+            mapping.last_synced_at = now
+            media_obj = (
+                await self._wp_media_repo.finalize_media_object(
+                    db,
+                    tenant_id=tenant_id,
+                    object_id=mapping.wp_media_object_id,
+                    sync_status="synced",
+                    wp_media_id=remote.wp_media_id,
+                    wp_source_url=remote.source_url,
+                    wp_mime_type=remote.mime_type or mapping.wp_mime_type,
+                    last_error=None,
+                    last_synced_at=now,
+                )
+                if mapping.wp_media_object_id
+                else await self._wp_media_repo.get_media_object_by_sha256(
+                    db,
+                    tenant_id=tenant_id,
+                    site_id=mapping.site_id,
+                    sha256_uploaded=mapping.sha256_uploaded,
+                )
+            )
+            if media_obj is not None:
+                if mapping.wp_media_object_id is None:
+                    mapping.wp_media_object_id = media_obj.id
+                    await self._wp_media_repo.finalize_media_object(
+                        db,
+                        tenant_id=tenant_id,
+                        object_id=media_obj.id,
+                        sync_status="synced",
+                        wp_media_id=remote.wp_media_id,
+                        wp_source_url=remote.source_url,
+                        wp_mime_type=remote.mime_type or mapping.wp_mime_type,
+                        last_error=None,
+                        last_synced_at=now,
+                    )
+                await self._wp_media_repo.propagate_synced_object_to_mappings(
+                    db,
+                    tenant_id=tenant_id,
+                    object_id=media_obj.id,
+                    wp_media_id=remote.wp_media_id,
+                    wp_source_url=remote.source_url,
+                    wp_mime_type=remote.mime_type or mapping.wp_mime_type,
+                    last_synced_at=now,
+                )
             if attention_job is not None:
                 await self._wp_media_repo.resolve_attention_job(
                     db,
@@ -323,6 +367,17 @@ class WordPressMediaService:
             mapping.wp_mime_type = None
             mapping.sync_status = "failed"
             mapping.last_error = body.note or "Confirmed no remote WordPress media exists."
+            if mapping.wp_media_object_id:
+                await self._wp_media_repo.finalize_media_object(
+                    db,
+                    tenant_id=tenant_id,
+                    object_id=mapping.wp_media_object_id,
+                    sync_status="failed",
+                    wp_media_id=None,
+                    wp_source_url=None,
+                    wp_mime_type=None,
+                    last_error=mapping.last_error,
+                )
             if attention_job is not None:
                 await self._wp_media_repo.resolve_attention_job(
                     db,

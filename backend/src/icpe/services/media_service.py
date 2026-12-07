@@ -80,6 +80,7 @@ class MediaService:
                     tenant_id=m.tenant_id,
                     site_id=m.site_id,
                     media_asset_id=m.media_asset_id,
+                    wp_media_object_id=m.wp_media_object_id,
                     sha256_uploaded=m.sha256_uploaded,
                     wp_media_id=m.wp_media_id,
                     wp_source_url=m.wp_source_url,

@@ -15,6 +15,7 @@ class WordPressMediaMappingRead(BaseModel):
     tenant_id: str
     site_id: str
     media_asset_id: str
+    wp_media_object_id: str | None = None
     sha256_uploaded: str
     wp_media_id: str | None = None
     wp_source_url: str | None = None

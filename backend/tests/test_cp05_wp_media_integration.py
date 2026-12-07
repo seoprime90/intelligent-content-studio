@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import uuid
 from datetime import UTC, datetime, timedelta
@@ -13,7 +14,12 @@ from httpx import AsyncClient
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
-from icpe.db.media_models import MediaAsset, MediaAuditEvent
+from icpe.db.media_models import (
+    MediaAsset,
+    MediaAuditEvent,
+    WordPressMediaMapping,
+    WordPressMediaObject,
+)
 from icpe.db.models import (
     Article,
     ArticleSeoEnrichment,
@@ -501,6 +507,28 @@ async def test_wp_media_upload_worker_readback_dedup_and_preflight(
     assert job2_resp.json()["status"] == "completed"
     assert job2_resp.json()["wp_media_id"] == "901"
 
+    # Both Asset A and Asset B have their own independent mapping sharing the same object.
+    mappings_after_resp = await api_client.get(
+        f"/api/v1/sites/{seeded['site_id']}/wordpress/media-mappings",
+        headers=headers,
+    )
+    assert mappings_after_resp.status_code == 200
+    mappings_after = mappings_after_resp.json()
+    assert len(mappings_after) == 2
+    by_asset = {m["media_asset_id"]: m for m in mappings_after}
+    assert by_asset[seeded["asset_id"]]["sync_status"] == "synced"
+    assert by_asset[asset2_id]["sync_status"] == "synced"
+    assert by_asset[asset2_id]["wp_media_id"] == "901"
+    assert (
+        by_asset[asset2_id]["wp_source_url"]
+        == "https://wp-media.example/wp-content/uploads/hero.webp"
+    )
+    assert by_asset[asset2_id]["wp_media_object_id"] is not None
+    assert (
+        by_asset[asset2_id]["wp_media_object_id"]
+        == by_asset[seeded["asset_id"]]["wp_media_object_id"]
+    )
+
     async with open_tenant_session(tenant_id, session_factory=session_factory) as tdb:
         events = (
             (
@@ -780,3 +808,436 @@ async def test_preflight_and_draft_worker_block_unsynced_media_and_resolve_synce
         ).scalar_one()
         assert finished_job.status == "preflight_failed"
         assert finished_job.error_code == "wp_media_requires_attention"
+
+
+@pytest.mark.asyncio
+async def test_wp_media_cross_asset_dedup_passes_preflight_for_both_assets(
+    api_client: AsyncClient,
+    db_session: AsyncSession,
+    db_engine: AsyncEngine,
+) -> None:
+    tenant_id = f"t_dedup_pf_{uuid.uuid4().hex[:8]}"
+    shared_bytes = b"shared-webp-bytes-across-assets"
+    seeded = await _seed_media_site_and_asset(
+        db_session, tenant_id=tenant_id, raw_bytes=shared_bytes
+    )
+    uid2 = uuid.uuid4().hex[:8]
+    asset_b_id = f"med_{uid2}"
+    web_key_b = f"tenants/{tenant_id}/assets/{asset_b_id}/web.webp"
+    db_session.add(
+        MediaAsset(
+            id=asset_b_id,
+            tenant_id=tenant_id,
+            site_id=seeded["site_id"],
+            sha256_original=hashlib.sha256(b"orig-b-different").hexdigest(),
+            original_filename="b.png",
+            mime_type="image/png",
+            byte_size=50,
+            derived_byte_size=len(shared_bytes),
+            width=800,
+            height=600,
+            storage_bucket=seeded["bucket"],
+            original_object_key=f"tenants/{tenant_id}/assets/{asset_b_id}/original.png",
+            variants_json={
+                "web": {"key": web_key_b, "bytes": len(shared_bytes), "mime_type": "image/webp"}
+            },
+            alt_text="تصویر دوم",
+            status="ready",
+        )
+    )
+
+    project = ContentProject(
+        id=f"prj_{uid2}",
+        tenant_id=tenant_id,
+        site_id=seeded["site_id"],
+        title="Cross-Asset Dedup Preflight",
+        language="fa",
+        status="approved",
+    )
+    db_session.add(project)
+    await db_session.flush()
+    brief = ContentBrief(
+        id=f"brf_{uid2}",
+        tenant_id=tenant_id,
+        project_id=project.id,
+        site_id=seeded["site_id"],
+        version=1,
+        status="approved",
+        eligible_for_production=True,
+        brief_json={},
+        cost_basis="unknown",
+    )
+    db_session.add(brief)
+    await db_session.flush()
+    article = Article(
+        id=f"art_{uid2}",
+        tenant_id=tenant_id,
+        project_id=project.id,
+        site_id=seeded["site_id"],
+        brief_id=brief.id,
+        version=1,
+        status="approved",
+        ready_for_handoff=True,
+        title="مقاله با دو تصویر همسان",
+        slug="two-identical-images",
+        language="fa",
+        blocks_json=[
+            {"type": "core/image", "media_asset_id": seeded["asset_id"], "alt": "", "caption": ""},
+            {"type": "core/image", "media_asset_id": asset_b_id, "alt": "", "caption": ""},
+        ],
+        serialized_html="<p>init</p>",
+        word_count=2,
+    )
+    db_session.add(article)
+    await db_session.flush()
+    seo = ArticleSeoEnrichment(
+        id=f"seo_{uid2}",
+        tenant_id=tenant_id,
+        project_id=project.id,
+        site_id=seeded["site_id"],
+        article_id=article.id,
+        version=1,
+        status="approved",
+        ready_for_handoff=True,
+        validation_passed=True,
+        seo_title="عنوان",
+        meta_description="توضیح",
+        focus_keyword="کلیدواژه",
+        slug="two-identical-images",
+        internal_links_json=[],
+        external_links_json=[],
+    )
+    db_session.add(seo)
+    await db_session.flush()
+    project.approved_article_id = article.id
+    project.approved_seo_enrichment_id = seo.id
+    await db_session.commit()
+
+    storage = _InMemoryStorage(
+        {
+            (seeded["bucket"], seeded["web_key"]): shared_bytes,
+            (seeded["bucket"], web_key_b): shared_bytes,
+        }
+    )
+    headers = {"X-Tenant-Id": tenant_id, "X-Dev-User": "editor@test.local"}
+    await api_client.post(
+        f"/api/v1/sites/{seeded['site_id']}/media/{seeded['asset_id']}/wordpress-upload",
+        headers=headers,
+    )
+    await api_client.post(
+        f"/api/v1/sites/{seeded['site_id']}/media/{asset_b_id}/wordpress-upload",
+        headers=headers,
+    )
+
+    session_factory = async_sessionmaker(db_engine, class_=AsyncSession, expire_on_commit=False)
+    with respx.mock(assert_all_called=True) as mock:
+        post_route = mock.post("https://wp-media.example/wp-json/wp/v2/media").mock(
+            return_value=httpx.Response(
+                201,
+                json={
+                    "id": 888,
+                    "source_url": "https://wp-media.example/wp-content/uploads/shared.webp",
+                    "mime_type": "image/webp",
+                    "media_type": "image",
+                },
+            )
+        )
+        mock.get(
+            "https://wp-media.example/wp-json/wp/v2/media/888",
+            params={"context": "edit"},
+        ).mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "id": 888,
+                    "source_url": "https://wp-media.example/wp-content/uploads/shared.webp",
+                    "mime_type": "image/webp",
+                    "media_type": "image",
+                },
+            )
+        )
+        worker = WordPressMediaSyncWorker(
+            storage=storage,
+            session_factory=session_factory,
+            wakeup_bus=_NoopWakeupBus(),
+            adapter_factory=lambda **kw: WordPressMediaAdapter(**kw),
+        )
+        assert await worker.poll_once() == 2
+        assert post_route.call_count == 1
+
+    pf_resp = await api_client.post(
+        f"/api/v1/projects/{project.id}/wordpress/preflight", headers=headers
+    )
+    assert pf_resp.status_code == 200
+    pf_data = pf_resp.json()
+    assert pf_data["ok"] is True
+    assert pf_data["blocking_errors"] == []
+    assert pf_data["serialized_html_preview"].count('class="wp-image-888"') == 2
+
+
+@pytest.mark.asyncio
+async def test_wp_media_concurrent_jobs_and_cross_tenant_site_isolation(
+    api_client: AsyncClient,
+    db_session: AsyncSession,
+    db_engine: AsyncEngine,
+) -> None:
+    tenant_a = f"t_conc_a_{uuid.uuid4().hex[:8]}"
+    tenant_b = f"t_conc_b_{uuid.uuid4().hex[:8]}"
+    shared_bytes = b"concurrent-identical-webp-bytes"
+
+    seeded_a = await _seed_media_site_and_asset(
+        db_session, tenant_id=tenant_a, raw_bytes=shared_bytes
+    )
+    seeded_b = await _seed_media_site_and_asset(
+        db_session,
+        tenant_id=tenant_b,
+        base_url="https://wp-b.example",
+        raw_bytes=shared_bytes,
+    )
+    # Add second asset in tenant_a for same site, and second site in tenant_a
+    uid = uuid.uuid4().hex[:8]
+    asset_a2_id = f"med_{uid}a2"
+    web_key_a2 = f"tenants/{tenant_a}/assets/{asset_a2_id}/web.webp"
+    db_session.add(
+        MediaAsset(
+            id=asset_a2_id,
+            tenant_id=tenant_a,
+            site_id=seeded_a["site_id"],
+            sha256_original=hashlib.sha256(b"orig-a2").hexdigest(),
+            original_filename="a2.jpg",
+            mime_type="image/jpeg",
+            byte_size=40,
+            derived_byte_size=len(shared_bytes),
+            width=800,
+            height=600,
+            storage_bucket=seeded_a["bucket"],
+            original_object_key=f"tenants/{tenant_a}/assets/{asset_a2_id}/original.jpg",
+            variants_json={
+                "web": {"key": web_key_a2, "bytes": len(shared_bytes), "mime_type": "image/webp"}
+            },
+            status="ready",
+        )
+    )
+    site_a2_id = f"site_{uid}a2"
+    db_session.add(
+        Site(
+            id=site_a2_id,
+            tenant_id=tenant_a,
+            name="Second Site",
+            domain="wp-a2.example",
+            base_url="https://wp-a2.example",
+            language="fa",
+        )
+    )
+    await db_session.flush()
+    db_session.add(
+        SiteIntegration(
+            id=f"int_{uid}a2",
+            tenant_id=tenant_a,
+            site_id=site_a2_id,
+            provider="wordpress",
+            status="connected",
+            config_json={"base_url": "https://wp-a2.example", "username": "bot"},
+            encrypted_credentials="",
+        )
+    )
+    db_session.add(
+        WordPressSiteCapability(
+            id=f"wpc_{uid}a2",
+            tenant_id=tenant_a,
+            site_id=site_a2_id,
+            wp_version="6.7",
+            rest_api_available=True,
+            gutenberg_supported=True,
+            media_upload_supported=True,
+        )
+    )
+    await db_session.commit()
+
+    storage = _InMemoryStorage(
+        {
+            (seeded_a["bucket"], seeded_a["web_key"]): shared_bytes,
+            (seeded_a["bucket"], web_key_a2): shared_bytes,
+            (seeded_b["bucket"], seeded_b["web_key"]): shared_bytes,
+        }
+    )
+    headers_a = {"X-Tenant-Id": tenant_a, "X-Dev-User": "editor@test.local"}
+    headers_b = {"X-Tenant-Id": tenant_b, "X-Dev-User": "editor@test.local"}
+
+    r1 = await api_client.post(
+        f"/api/v1/sites/{seeded_a['site_id']}/media/{seeded_a['asset_id']}/wordpress-upload",
+        headers=headers_a,
+    )
+    r2 = await api_client.post(
+        f"/api/v1/sites/{seeded_a['site_id']}/media/{asset_a2_id}/wordpress-upload",
+        headers=headers_a,
+    )
+    job1_id = r1.json()["id"]
+    job2_id = r2.json()["id"]
+
+    # Simulate concurrent execution: pause job1 mid-upload while job2 runs.
+    entered_upload = asyncio.Event()
+    release_upload = asyncio.Event()
+    post_count = 0
+
+    class _PausingAdapter(WordPressMediaAdapter):
+        async def upload_media(self, **kwargs):
+            nonlocal post_count
+            post_count += 1
+            entered_upload.set()
+            await release_upload.wait()
+            return await super().upload_media(**kwargs)
+
+    session_factory = async_sessionmaker(db_engine, class_=AsyncSession, expire_on_commit=False)
+    with respx.mock(assert_all_called=True) as mock:
+        mock.post("https://wp-media.example/wp-json/wp/v2/media").mock(
+            return_value=httpx.Response(
+                201,
+                json={
+                    "id": 910,
+                    "source_url": "https://wp-media.example/wp-content/uploads/conc.webp",
+                    "mime_type": "image/webp",
+                    "media_type": "image",
+                },
+            )
+        )
+        mock.get(
+            "https://wp-media.example/wp-json/wp/v2/media/910",
+            params={"context": "edit"},
+        ).mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "id": 910,
+                    "source_url": "https://wp-media.example/wp-content/uploads/conc.webp",
+                    "mime_type": "image/webp",
+                    "media_type": "image",
+                },
+            )
+        )
+        worker1 = WordPressMediaSyncWorker(
+            storage=storage,
+            session_factory=session_factory,
+            worker_id="w1",
+            wakeup_bus=_NoopWakeupBus(),
+            adapter_factory=lambda **kw: _PausingAdapter(**kw),
+        )
+        worker2 = WordPressMediaSyncWorker(
+            storage=storage,
+            session_factory=session_factory,
+            worker_id="w2",
+            wakeup_bus=_NoopWakeupBus(),
+            adapter_factory=lambda **kw: WordPressMediaAdapter(**kw),
+        )
+
+        task1 = asyncio.create_task(worker1.process_job(tenant_id=tenant_a, job_id=job1_id))
+        await entered_upload.wait()
+
+        # While job1 is in-flight, job2 sees `in_flight` and re-queues without calling WordPress.
+        assert await worker2.process_job(tenant_id=tenant_a, job_id=job2_id) is True
+        assert post_count == 1
+
+        release_upload.set()
+        assert await task1 is True
+
+        # Advance job2's retry time so worker2 completes via canonical object dedup.
+        async with open_tenant_session(tenant_a, session_factory=session_factory) as tdb:
+            j2 = await WordPressMediaRepository().get_job(tdb, tenant_id=tenant_a, job_id=job2_id)
+            j2.next_retry_at = datetime.now(UTC) - timedelta(seconds=1)
+            await tdb.commit()
+
+        assert await worker2.process_job(tenant_id=tenant_a, job_id=job2_id) is True
+        assert post_count == 1
+
+    # Cross-site (same tenant, different site) and cross-tenant (tenant_b) MUST NOT deduplicate.
+    r_site2 = await api_client.post(
+        f"/api/v1/sites/{site_a2_id}/media/{seeded_a['asset_id']}/wordpress-upload",
+        headers=headers_a,
+    )
+    r_tb = await api_client.post(
+        f"/api/v1/sites/{seeded_b['site_id']}/media/{seeded_b['asset_id']}/wordpress-upload",
+        headers=headers_b,
+    )
+    with respx.mock(assert_all_called=True) as mock_iso:
+        mock_iso.post("https://wp-a2.example/wp-json/wp/v2/media").mock(
+            return_value=httpx.Response(
+                201,
+                json={
+                    "id": 920,
+                    "source_url": "https://wp-a2.example/wp-content/uploads/a2.webp",
+                    "mime_type": "image/webp",
+                    "media_type": "image",
+                },
+            )
+        )
+        mock_iso.get(
+            "https://wp-a2.example/wp-json/wp/v2/media/920",
+            params={"context": "edit"},
+        ).mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "id": 920,
+                    "source_url": "https://wp-a2.example/wp-content/uploads/a2.webp",
+                    "mime_type": "image/webp",
+                    "media_type": "image",
+                },
+            )
+        )
+        mock_iso.post("https://wp-b.example/wp-json/wp/v2/media").mock(
+            return_value=httpx.Response(
+                201,
+                json={
+                    "id": 930,
+                    "source_url": "https://wp-b.example/wp-content/uploads/b.webp",
+                    "mime_type": "image/webp",
+                    "media_type": "image",
+                },
+            )
+        )
+        mock_iso.get(
+            "https://wp-b.example/wp-json/wp/v2/media/930",
+            params={"context": "edit"},
+        ).mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "id": 930,
+                    "source_url": "https://wp-b.example/wp-content/uploads/b.webp",
+                    "mime_type": "image/webp",
+                    "media_type": "image",
+                },
+            )
+        )
+        plain_worker = WordPressMediaSyncWorker(
+            storage=storage,
+            session_factory=session_factory,
+            wakeup_bus=_NoopWakeupBus(),
+            adapter_factory=lambda **kw: WordPressMediaAdapter(**kw),
+        )
+        assert (
+            await plain_worker.process_job(tenant_id=tenant_a, job_id=r_site2.json()["id"]) is True
+        )
+        assert await plain_worker.process_job(tenant_id=tenant_b, job_id=r_tb.json()["id"]) is True
+
+    async with open_tenant_session(tenant_a, session_factory=session_factory) as tdb:
+        objs_a = (
+            (
+                await tdb.execute(
+                    select(WordPressMediaObject).where(WordPressMediaObject.tenant_id == tenant_a)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        assert len(objs_a) == 2
+        maps_a = (
+            (
+                await tdb.execute(
+                    select(WordPressMediaMapping).where(WordPressMediaMapping.tenant_id == tenant_a)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        assert len(maps_a) == 3

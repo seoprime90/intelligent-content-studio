@@ -113,6 +113,7 @@ class WordPressMediaSyncWorker:
         mapping_status: str,
         error_code: str,
         error_message: str,
+        wp_media_object_id: str | None = None,
         wp_media_id: str | None = None,
         next_retry_at: datetime | None = None,
         dispatch_status: str = "done",
@@ -133,11 +134,21 @@ class WordPressMediaSyncWorker:
                 completed_at=completed_at,
             )
             if ok:
+                if wp_media_object_id is not None:
+                    await self._wp_media_repo.finalize_media_object(
+                        db,
+                        tenant_id=tenant_id,
+                        object_id=wp_media_object_id,
+                        sync_status=mapping_status,
+                        wp_media_id=wp_media_id,
+                        last_error=error_message,
+                    )
                 await self._wp_media_repo.upsert_mapping(
                     db,
                     tenant_id=tenant_id,
                     site_id=site_id,
                     media_asset_id=media_asset_id,
+                    wp_media_object_id=wp_media_object_id,
                     sha256_uploaded=sha256_uploaded,
                     sync_status=mapping_status,
                     wp_media_id=wp_media_id,
@@ -314,17 +325,19 @@ class WordPressMediaSyncWorker:
 
             sha256_uploaded = hashlib.sha256(upload_bytes).hexdigest()
 
-            # 3. Tenant+site+SHA-256 deduplication check before calling WordPress.
+            # 3. Canonical tenant+site+SHA-256 deduplication & upload-slot claim.
             async with open_tenant_session(tenant_id, session_factory=self._session_factory) as db:
-                dup = await self._wp_media_repo.get_mapping_by_sha256(
-                    db, tenant_id=tenant_id, site_id=site_id, sha256_uploaded=sha256_uploaded
+                media_obj, obj_state = await self._wp_media_repo.acquire_or_get_media_object(
+                    db,
+                    tenant_id=tenant_id,
+                    site_id=site_id,
+                    sha256_uploaded=sha256_uploaded,
+                    job_id=job_id,
                 )
-                if (
-                    dup is not None
-                    and dup.sync_status == "synced"
-                    and dup.wp_media_id
-                    and dup.wp_source_url
-                ):
+                media_object_id = media_obj.id
+
+                if obj_state == "synced":
+                    now = datetime.now(UTC)
                     ok = await self._wp_media_repo.transition_job(
                         db,
                         tenant_id=tenant_id,
@@ -332,10 +345,24 @@ class WordPressMediaSyncWorker:
                         fencing_token=fencing_token,
                         new_status="completed",
                         dispatch_status="done",
-                        wp_media_id=dup.wp_media_id,
-                        completed_at=datetime.now(UTC),
+                        wp_media_id=media_obj.wp_media_id,
+                        completed_at=now,
                     )
                     if ok:
+                        await self._wp_media_repo.upsert_mapping(
+                            db,
+                            tenant_id=tenant_id,
+                            site_id=site_id,
+                            media_asset_id=media_asset_id,
+                            wp_media_object_id=media_object_id,
+                            sha256_uploaded=sha256_uploaded,
+                            sync_status="synced",
+                            wp_media_id=media_obj.wp_media_id,
+                            wp_source_url=media_obj.wp_source_url,
+                            wp_mime_type=media_obj.wp_mime_type or upload_mime,
+                            last_error=None,
+                            last_synced_at=media_obj.last_synced_at or now,
+                        )
                         await self._wp_media_repo.record_audit_event(
                             db,
                             tenant_id=tenant_id,
@@ -344,7 +371,8 @@ class WordPressMediaSyncWorker:
                             action="wp_upload",
                             details={
                                 "site_id": site_id,
-                                "wp_media_id": dup.wp_media_id,
+                                "wp_media_id": media_obj.wp_media_id,
+                                "wp_media_object_id": media_object_id,
                                 "sha256_uploaded": sha256_uploaded,
                                 "deduplicated": True,
                             },
@@ -352,21 +380,59 @@ class WordPressMediaSyncWorker:
                     await db.commit()
                     return True
 
-                if dup is not None and dup.sync_status == "requires_attention":
-                    await self._wp_media_repo.transition_job(
+                if obj_state == "requires_attention":
+                    ok = await self._wp_media_repo.transition_job(
                         db,
                         tenant_id=tenant_id,
                         job_id=job_id,
                         fencing_token=fencing_token,
                         new_status="requires_attention",
                         dispatch_status="done",
-                        wp_media_id=dup.wp_media_id,
+                        wp_media_id=media_obj.wp_media_id,
                         error_code="wp_media_requires_attention",
                         error_message=(
-                            "Existing WordPress media mapping requires manual resolution."
+                            media_obj.last_error
+                            or "Canonical WordPress media object requires manual resolution."
                         ),
                         completed_at=datetime.now(UTC),
                     )
+                    if ok:
+                        await self._wp_media_repo.upsert_mapping(
+                            db,
+                            tenant_id=tenant_id,
+                            site_id=site_id,
+                            media_asset_id=media_asset_id,
+                            wp_media_object_id=media_object_id,
+                            sha256_uploaded=sha256_uploaded,
+                            sync_status="requires_attention",
+                            wp_media_id=media_obj.wp_media_id,
+                            last_error=media_obj.last_error,
+                        )
+                    await db.commit()
+                    return True
+
+                if obj_state == "in_flight":
+                    next_check = datetime.now(UTC) + timedelta(seconds=5)
+                    ok = await self._wp_media_repo.transition_job(
+                        db,
+                        tenant_id=tenant_id,
+                        job_id=job_id,
+                        fencing_token=fencing_token,
+                        new_status="queued",
+                        dispatch_status="queued",
+                        next_retry_at=next_check,
+                    )
+                    if ok:
+                        await self._wp_media_repo.upsert_mapping(
+                            db,
+                            tenant_id=tenant_id,
+                            site_id=site_id,
+                            media_asset_id=media_asset_id,
+                            wp_media_object_id=media_object_id,
+                            sha256_uploaded=sha256_uploaded,
+                            sync_status="pending",
+                            last_error=None,
+                        )
                     await db.commit()
                     return True
 
@@ -375,6 +441,7 @@ class WordPressMediaSyncWorker:
                     tenant_id=tenant_id,
                     site_id=site_id,
                     media_asset_id=media_asset_id,
+                    wp_media_object_id=media_object_id,
                     sha256_uploaded=sha256_uploaded,
                     sync_status="uploading",
                     last_error=None,
@@ -404,6 +471,7 @@ class WordPressMediaSyncWorker:
                     fencing_token=fencing_token,
                     site_id=site_id,
                     media_asset_id=media_asset_id,
+                    wp_media_object_id=media_object_id,
                     sha256_uploaded=sha256_uploaded,
                     new_status="failed",
                     mapping_status="failed",
@@ -420,6 +488,7 @@ class WordPressMediaSyncWorker:
                         fencing_token=fencing_token,
                         site_id=site_id,
                         media_asset_id=media_asset_id,
+                        wp_media_object_id=media_object_id,
                         sha256_uploaded=sha256_uploaded,
                         new_status="failed",
                         mapping_status="failed",
@@ -433,6 +502,7 @@ class WordPressMediaSyncWorker:
                         fencing_token=fencing_token,
                         site_id=site_id,
                         media_asset_id=media_asset_id,
+                        wp_media_object_id=media_object_id,
                         sha256_uploaded=sha256_uploaded,
                         new_status="requires_attention",
                         mapping_status="requires_attention",
@@ -450,6 +520,7 @@ class WordPressMediaSyncWorker:
                     fencing_token=fencing_token,
                     site_id=site_id,
                     media_asset_id=media_asset_id,
+                    wp_media_object_id=media_object_id,
                     sha256_uploaded=sha256_uploaded,
                     new_status="requires_attention",
                     mapping_status="requires_attention",
@@ -470,6 +541,7 @@ class WordPressMediaSyncWorker:
                     fencing_token=fencing_token,
                     site_id=site_id,
                     media_asset_id=media_asset_id,
+                    wp_media_object_id=media_object_id,
                     sha256_uploaded=sha256_uploaded,
                     new_status="requires_attention",
                     mapping_status="requires_attention",
@@ -489,6 +561,7 @@ class WordPressMediaSyncWorker:
                     fencing_token=fencing_token,
                     site_id=site_id,
                     media_asset_id=media_asset_id,
+                    wp_media_object_id=media_object_id,
                     sha256_uploaded=sha256_uploaded,
                     new_status="requires_attention",
                     mapping_status="requires_attention",
@@ -501,7 +574,7 @@ class WordPressMediaSyncWorker:
                 )
                 return True
 
-            # 6. Persist verified mapping + complete job atomically under fencing token.
+            # 6. Persist verified object + mapping + complete job atomically under fencing token.
             now = datetime.now(UTC)
             async with open_tenant_session(tenant_id, session_factory=self._session_factory) as db:
                 ok = await self._wp_media_repo.transition_job(
@@ -515,17 +588,38 @@ class WordPressMediaSyncWorker:
                     completed_at=now,
                 )
                 if ok:
+                    await self._wp_media_repo.finalize_media_object(
+                        db,
+                        tenant_id=tenant_id,
+                        object_id=media_object_id,
+                        sync_status="synced",
+                        wp_media_id=verified.wp_media_id,
+                        wp_source_url=verified.source_url,
+                        wp_mime_type=verified.mime_type or upload_mime,
+                        last_error=None,
+                        last_synced_at=now,
+                    )
                     await self._wp_media_repo.upsert_mapping(
                         db,
                         tenant_id=tenant_id,
                         site_id=site_id,
                         media_asset_id=media_asset_id,
+                        wp_media_object_id=media_object_id,
                         sha256_uploaded=sha256_uploaded,
                         sync_status="synced",
                         wp_media_id=verified.wp_media_id,
                         wp_source_url=verified.source_url,
                         wp_mime_type=verified.mime_type or upload_mime,
                         last_error=None,
+                        last_synced_at=now,
+                    )
+                    await self._wp_media_repo.propagate_synced_object_to_mappings(
+                        db,
+                        tenant_id=tenant_id,
+                        object_id=media_object_id,
+                        wp_media_id=verified.wp_media_id,
+                        wp_source_url=verified.source_url,
+                        wp_mime_type=verified.mime_type or upload_mime,
                         last_synced_at=now,
                     )
                     await self._wp_media_repo.record_audit_event(
@@ -537,6 +631,7 @@ class WordPressMediaSyncWorker:
                         details={
                             "site_id": site_id,
                             "wp_media_id": verified.wp_media_id,
+                            "wp_media_object_id": media_object_id,
                             "sha256_uploaded": sha256_uploaded,
                             "deduplicated": False,
                         },
