@@ -273,9 +273,13 @@ class MediaRepository:
             )
             .with_for_update()
         )
-        asset_stmt = select(MediaAsset).where(
-            MediaAsset.id == media_asset_id,
-            MediaAsset.tenant_id == tenant_id,
+        asset_stmt = (
+            select(MediaAsset)
+            .where(
+                MediaAsset.id == media_asset_id,
+                MediaAsset.tenant_id == tenant_id,
+            )
+            .with_for_update()
         )
         job = (await db.execute(job_stmt)).scalar_one_or_none()
         asset = (await db.execute(asset_stmt)).scalar_one_or_none()
@@ -395,12 +399,16 @@ class MediaRepository:
         )
         return True
 
-    async def get_asset(self, db: AsyncSession, *, tenant_id: str, asset_id: str) -> MediaAsset:
+    async def get_asset(
+        self, db: AsyncSession, *, tenant_id: str, asset_id: str, for_update: bool = False
+    ) -> MediaAsset:
         stmt = select(MediaAsset).where(
             MediaAsset.id == asset_id,
             MediaAsset.tenant_id == tenant_id,
             MediaAsset.deleted_at.is_(None),
         )
+        if for_update:
+            stmt = stmt.with_for_update()
         asset = (await db.execute(stmt)).scalar_one_or_none()
         if asset is None:
             raise HTTPException(

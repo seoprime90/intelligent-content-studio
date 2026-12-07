@@ -1204,3 +1204,207 @@ async def test_worker_storage_failure_cleanup_retry_and_stale_fencing(
     async with open_tenant_session(t1, session_factory=factory) as s:
         a_row = await repo.get_asset(s, tenant_id=t1, asset_id=asset.id)
         assert a_row.derived_byte_size == expected_derived
+
+
+@pytest.mark.asyncio
+async def test_concurrent_worker_and_soft_delete_row_locking_consistency(
+    db_session: AsyncSession, db_engine: AsyncEngine
+) -> None:
+    from icpe.services.media_service import MediaService
+
+    factory = async_sessionmaker(bind=db_engine, expire_on_commit=False, autoflush=False)
+    repo = MediaRepository()
+    t1 = f"ten-delrace-{uuid.uuid4().hex[:6]}"
+    async with factory() as s:
+        s.add(Tenant(id=t1, name="Delete Race", status="active"))
+        await s.commit()
+
+    # Case 1: Worker enters final processing transaction (holding FOR UPDATE on MediaAsset)
+    # and pauses during derived upload; concurrent delete_asset waits and archives after commit.
+    worker_in_final_stage = asyncio.Event()
+    allow_worker_finish = asyncio.Event()
+
+    class CoordinatedStorage(InMemoryObjectStorage):
+        async def put_bytes(
+            self, *, bucket: str, object_key: str, data: bytes, content_type: str
+        ) -> None:
+            if object_key.endswith("/web.webp"):
+                worker_in_final_stage.set()
+                await asyncio.wait_for(allow_worker_finish.wait(), timeout=5.0)
+            await super().put_bytes(
+                bucket=bucket, object_key=object_key, data=data, content_type=content_type
+            )
+
+    store1 = CoordinatedStorage()
+    svc1 = MediaService(storage=store1)
+    png1 = _make_png_bytes(36, 36, (10, 80, 160))
+    async with open_tenant_session(t1, session_factory=factory) as s:
+        a1 = await svc1.upload_asset(s, tenant_id=t1, actor="ed-1", filename="r1.png", data=png1)
+        j1_id = (
+            await s.execute(
+                select(MediaProcessingJob.id).where(MediaProcessingJob.media_asset_id == a1.id)
+            )
+        ).scalar_one()
+
+    worker1 = MediaProcessingWorker(session_factory=factory, storage=store1, worker_id="w-race1")
+    worker_task = asyncio.create_task(worker1.process_job(tenant_id=t1, job_id=j1_id))
+    await asyncio.wait_for(worker_in_final_stage.wait(), timeout=5.0)
+
+    async def _delete_concurrently() -> None:
+        async with open_tenant_session(t1, session_factory=factory) as s:
+            await svc1.delete_asset(s, tenant_id=t1, asset_id=a1.id, actor="ed-1")
+
+    delete_task = asyncio.create_task(_delete_concurrently())
+    await asyncio.sleep(0.05)
+    assert not delete_task.done()  # Blocked on MediaAsset FOR UPDATE row lock
+    allow_worker_finish.set()
+    assert await worker_task is True
+    await delete_task
+
+    async with open_tenant_session(t1, session_factory=factory) as s:
+        row1 = (await s.execute(select(MediaAsset).where(MediaAsset.id == a1.id))).scalar_one()
+        assert row1.deleted_at is not None
+        assert row1.status == "archived"
+        used_bytes, used_count = await repo.get_tenant_usage_totals(s, tenant_id=t1)
+        assert used_bytes == 0
+        assert used_count == 0
+
+    # Case 2: Concurrent delete_asset locks MediaAsset FOR UPDATE first; worker waits, then sees
+    # deleted_at IS NOT NULL and aborts without writing derived objects to MinIO.
+    store2 = InMemoryObjectStorage()
+    svc2 = MediaService(storage=store2)
+    png2 = _make_png_bytes(38, 38, (160, 40, 20))
+    async with open_tenant_session(t1, session_factory=factory) as s:
+        a2 = await svc2.upload_asset(s, tenant_id=t1, actor="ed-1", filename="r2.png", data=png2)
+        j2_id = (
+            await s.execute(
+                select(MediaProcessingJob.id).where(MediaProcessingJob.media_asset_id == a2.id)
+            )
+        ).scalar_one()
+
+    # Hold FOR UPDATE lock on a2 in a delete transaction while worker runs
+    delete_locked = asyncio.Event()
+    release_delete_tx = asyncio.Event()
+
+    async def _hold_delete_lock_then_commit() -> None:
+        async with open_tenant_session(t1, session_factory=factory) as s:
+            locked_asset = await repo.get_asset(s, tenant_id=t1, asset_id=a2.id, for_update=True)
+            delete_locked.set()
+            await asyncio.wait_for(release_delete_tx.wait(), timeout=5.0)
+            await repo.soft_delete_asset(s, tenant_id=t1, asset=locked_asset)
+            await s.commit()
+
+    del_tx_task = asyncio.create_task(_hold_delete_lock_then_commit())
+    await asyncio.wait_for(delete_locked.wait(), timeout=5.0)
+
+    worker2 = MediaProcessingWorker(session_factory=factory, storage=store2, worker_id="w-race2")
+    worker2_task = asyncio.create_task(worker2.process_job(tenant_id=t1, job_id=j2_id))
+    await asyncio.sleep(0.05)
+    release_delete_tx.set()
+    await del_tx_task
+    assert await worker2_task is True
+
+    assert ("icpe-media", f"tenants/{t1}/assets/{a2.id}/web.webp") not in store2._objects
+    assert ("icpe-media", f"tenants/{t1}/assets/{a2.id}/thumb.webp") not in store2._objects
+    async with open_tenant_session(t1, session_factory=factory) as s:
+        row2 = (await s.execute(select(MediaAsset).where(MediaAsset.id == a2.id))).scalar_one()
+        j2_row = (
+            await s.execute(select(MediaProcessingJob).where(MediaProcessingJob.id == j2_id))
+        ).scalar_one()
+        assert row2.deleted_at is not None
+        assert row2.derived_byte_size == 0
+        assert j2_row.status == "failed"
+        assert j2_row.error_code == "asset_deleted"
+        used_bytes, used_count = await repo.get_tenant_usage_totals(s, tenant_id=t1)
+        assert used_bytes == 0
+        assert used_count == 0
+
+
+@pytest.mark.asyncio
+async def test_ambiguous_minio_put_cleanup_retry_and_quota_consistency(
+    db_session: AsyncSession, db_engine: AsyncEngine
+) -> None:
+    from icpe.integrations.object_storage import ObjectStorageError
+    from icpe.services.media_service import MediaService
+
+    class AmbiguousPutStorage(InMemoryObjectStorage):
+        def __init__(self) -> None:
+            super().__init__()
+            self.fail_after_store_once = True
+            self.fail_delete_once = False
+
+        async def put_bytes(
+            self, *, bucket: str, object_key: str, data: bytes, content_type: str
+        ) -> None:
+            await super().put_bytes(
+                bucket=bucket, object_key=object_key, data=data, content_type=content_type
+            )
+            if self.fail_after_store_once and object_key.endswith("/thumb.webp"):
+                self.fail_after_store_once = False
+                raise ObjectStorageError("ambiguous timeout after thumb PUT")
+
+        async def delete_object(self, *, bucket: str, object_key: str) -> None:
+            if self.fail_delete_once and object_key.endswith("/thumb.webp"):
+                self.fail_delete_once = False
+                raise ObjectStorageError("cleanup delete failed")
+            await super().delete_object(bucket=bucket, object_key=object_key)
+
+    factory = async_sessionmaker(bind=db_engine, expire_on_commit=False, autoflush=False)
+    repo = MediaRepository()
+    store = AmbiguousPutStorage()
+    t1 = f"ten-ambig-{uuid.uuid4().hex[:6]}"
+    async with factory() as s:
+        s.add(Tenant(id=t1, name="Ambiguous PUT", status="active"))
+        await s.commit()
+
+    png = _make_png_bytes(40, 40, (70, 130, 180))
+    svc = MediaService(storage=store)
+    async with open_tenant_session(t1, session_factory=factory) as s:
+        asset = await svc.upload_asset(
+            s, tenant_id=t1, actor="ed-1", filename="ambig.png", data=png
+        )
+        job_id = (
+            await s.execute(
+                select(MediaProcessingJob.id).where(MediaProcessingJob.media_asset_id == asset.id)
+            )
+        ).scalar_one()
+
+    worker = MediaProcessingWorker(session_factory=factory, storage=store, worker_id="w-ambig")
+    # Attempt 1: thumb.webp is stored before put_bytes raises -> both web & thumb cleaned up
+    assert await worker.process_job(tenant_id=t1, job_id=job_id) is True
+    assert ("icpe-media", f"tenants/{t1}/assets/{asset.id}/web.webp") not in store._objects
+    assert ("icpe-media", f"tenants/{t1}/assets/{asset.id}/thumb.webp") not in store._objects
+
+    async with open_tenant_session(t1, session_factory=factory) as s:
+        j_row = (
+            await s.execute(select(MediaProcessingJob).where(MediaProcessingJob.id == job_id))
+        ).scalar_one()
+        a_row = await repo.get_asset(s, tenant_id=t1, asset_id=asset.id)
+        assert j_row.status == "queued"
+        assert a_row.derived_byte_size == 0
+        # Simulate cleanup failure on next attempt: worker must not claim cleanup succeeded
+        store.fail_after_store_once = True
+        store.fail_delete_once = True
+        j_row.next_retry_at = None
+        await s.commit()
+
+    assert await worker.process_job(tenant_id=t1, job_id=job_id) is True
+    async with open_tenant_session(t1, session_factory=factory) as s:
+        j_row = (
+            await s.execute(select(MediaProcessingJob).where(MediaProcessingJob.id == job_id))
+        ).scalar_one()
+        assert "cleanup incomplete" in (j_row.error_message or "")
+        j_row.next_retry_at = None
+        await s.commit()
+
+    # Final retry succeeds with exact derived_byte_size and no double-counting
+    assert await worker.process_job(tenant_id=t1, job_id=job_id) is True
+    async with open_tenant_session(t1, session_factory=factory) as s:
+        a_row = await repo.get_asset(s, tenant_id=t1, asset_id=asset.id)
+        assert a_row.status == "ready"
+        expected_derived = (
+            a_row.variants_json["web"]["bytes"] + a_row.variants_json["thumb"]["bytes"]
+        )
+        assert a_row.derived_byte_size == expected_derived
+        used_bytes, _ = await repo.get_tenant_usage_totals(s, tenant_id=t1)
+        assert used_bytes == len(png) + expected_derived

@@ -284,7 +284,9 @@ class MediaService:
         return MediaAssetListResponse(items=items, total=total, limit=limit, offset=offset)
 
     async def get_asset(self, db: AsyncSession, *, tenant_id: str, asset_id: str) -> MediaAssetRead:
-        asset = await self._repo.get_asset(db, tenant_id=tenant_id, asset_id=asset_id)
+        asset = await self._repo.get_asset(
+            db, tenant_id=tenant_id, asset_id=asset_id, for_update=True
+        )
         return await self._to_read(db, tenant_id=tenant_id, asset=asset)
 
     async def update_asset(
@@ -296,7 +298,9 @@ class MediaService:
         actor: str,
         body: MediaAssetUpdateRequest,
     ) -> MediaAssetRead:
-        asset = await self._repo.get_asset(db, tenant_id=tenant_id, asset_id=asset_id)
+        asset = await self._repo.get_asset(
+            db, tenant_id=tenant_id, asset_id=asset_id, for_update=True
+        )
         if body.title is not None:
             asset.title = body.title.strip()
         if body.alt_text is not None:
@@ -328,7 +332,9 @@ class MediaService:
         asset_id: str,
         actor: str,
     ) -> None:
-        asset = await self._repo.get_asset(db, tenant_id=tenant_id, asset_id=asset_id)
+        asset = await self._repo.get_asset(
+            db, tenant_id=tenant_id, asset_id=asset_id, for_update=True
+        )
         usages = await self._repo.count_active_usages(db, tenant_id=tenant_id, asset_id=asset.id)
         if usages > 0:
             raise HTTPException(
@@ -377,17 +383,20 @@ class MediaProcessingWorker:
                 processed += 1
         return processed
 
-    async def _cleanup_keys(self, *, bucket: str, keys: list[str], tenant_id: str) -> None:
+    async def _cleanup_keys(self, *, bucket: str, keys: list[str], tenant_id: str) -> list[str]:
+        failed_keys: list[str] = []
         for key in keys:
             try:
                 await self._storage.delete_object(bucket=bucket, object_key=key)
             except Exception:
+                failed_keys.append(key)
                 logger.warning(
                     "Failed compensating MinIO cleanup for derived object tenant=%s key=%s",
                     tenant_id,
                     key,
                     exc_info=True,
                 )
+        return failed_keys
 
     async def process_job(self, *, tenant_id: str, job_id: str) -> bool:
         async with open_tenant_session(tenant_id, session_factory=self._session_factory) as db:
@@ -528,24 +537,36 @@ class MediaProcessingWorker:
                 await db.commit()
                 return True
 
-            uploaded_keys: list[str] = []
+            existing_variant_keys = {
+                str(v["key"])
+                for v in (current_asset.variants_json or {}).values()
+                if isinstance(v, dict) and v.get("key")
+            }
+            attempted_keys: list[str] = []
             try:
+                if web_key not in existing_variant_keys:
+                    attempted_keys.append(web_key)
                 await self._storage.put_bytes(
                     bucket=bucket,
                     object_key=web_key,
                     data=result.web_bytes,
                     content_type="image/webp",
                 )
-                uploaded_keys.append(web_key)
+                if thumb_key not in existing_variant_keys:
+                    attempted_keys.append(thumb_key)
                 await self._storage.put_bytes(
                     bucket=bucket,
                     object_key=thumb_key,
                     data=result.thumb_bytes,
                     content_type="image/webp",
                 )
-                uploaded_keys.append(thumb_key)
             except (ObjectStorageError, OSError, RuntimeError) as exc:
-                await self._cleanup_keys(bucket=bucket, keys=uploaded_keys, tenant_id=tenant_id)
+                failed_cleanup = await self._cleanup_keys(
+                    bucket=bucket, keys=attempted_keys, tenant_id=tenant_id
+                )
+                err_msg = str(exc)
+                if failed_cleanup:
+                    err_msg = f"{err_msg} (cleanup incomplete for: {', '.join(failed_cleanup)})"
                 await self._repo.fail_processing_job(
                     db,
                     tenant_id=tenant_id,
@@ -555,7 +576,7 @@ class MediaProcessingWorker:
                     attempt_count=attempt_count,
                     max_attempts=max_attempts,
                     error_code="media_processing_error",
-                    error_message=str(exc),
+                    error_message=err_msg,
                     retryable=True,
                 )
                 await db.commit()
@@ -589,10 +610,12 @@ class MediaProcessingWorker:
                     await db.commit()
                 else:
                     await db.rollback()
-                    await self._cleanup_keys(bucket=bucket, keys=uploaded_keys, tenant_id=tenant_id)
+                    await self._cleanup_keys(
+                        bucket=bucket, keys=attempted_keys, tenant_id=tenant_id
+                    )
                     return False
             except Exception:
                 await db.rollback()
-                await self._cleanup_keys(bucket=bucket, keys=uploaded_keys, tenant_id=tenant_id)
+                await self._cleanup_keys(bucket=bucket, keys=attempted_keys, tenant_id=tenant_id)
                 raise
         return True
