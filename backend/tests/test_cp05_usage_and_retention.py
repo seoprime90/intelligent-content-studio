@@ -461,7 +461,7 @@ async def test_retention_sweeper_failed_24h_deleted_7d_orphan_partial_failure_an
             byte_size=123,
             width=10,
             height=10,
-            storage_bucket="icpe-media",
+            storage_bucket=media_svc._settings.minio_bucket,
             original_object_key=f"tenants/{t1}/assets/med_orphan_1/original.png",
             title="orphan",
             alt_text="",
@@ -472,7 +472,7 @@ async def test_retention_sweeper_failed_24h_deleted_7d_orphan_partial_failure_an
         orphan.status = "uploading"
         orphan.updated_at = now - timedelta(hours=26)
         await store.put_bytes(
-            bucket="icpe-media",
+            bucket=media_svc._settings.minio_bucket,
             object_key=orphan.original_object_key,
             data=b"orphan",
             content_type="image/png",
@@ -538,9 +538,10 @@ async def test_retention_sweeper_failed_24h_deleted_7d_orphan_partial_failure_an
         sweeper2.sweep_asset(tenant_id=t1, asset_id=del_old.id, now=future_now),
     )
     assert results.count(True) == 1
-    assert ("icpe-media", f"tenants/{t1}/assets/{del_old.id}/original.png") not in store._objects
-    assert ("icpe-media", f"tenants/{t1}/assets/{del_old.id}/web.webp") not in store._objects
-    assert ("icpe-media", f"tenants/{t1}/assets/{del_old.id}/thumb.webp") not in store._objects
+    bucket = media_svc._settings.minio_bucket
+    assert (bucket, f"tenants/{t1}/assets/{del_old.id}/original.png") not in store._objects
+    assert (bucket, f"tenants/{t1}/assets/{del_old.id}/web.webp") not in store._objects
+    assert (bucket, f"tenants/{t1}/assets/{del_old.id}/thumb.webp") not in store._objects
 
     # Tenant 2's recent soft-deleted asset and MinIO object remain completely untouched
-    assert ("icpe-media", f"tenants/{t2}/assets/{t2_asset.id}/original.png") in store._objects
+    assert (bucket, f"tenants/{t2}/assets/{t2_asset.id}/original.png") in store._objects
