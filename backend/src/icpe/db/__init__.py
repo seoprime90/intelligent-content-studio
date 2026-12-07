@@ -21,6 +21,16 @@ from icpe.db.auth_models import (
     User,
 )
 from icpe.db.base import Base
+from icpe.db.media_models import (
+    MediaAsset,
+    MediaAssetUsage,
+    MediaAuditEvent,
+    MediaProcessingDispatch,
+    MediaProcessingJob,
+    WordPressMediaMapping,
+    WordPressMediaSyncDispatch,
+    WordPressMediaSyncJob,
+)
 from icpe.db.models import (
     AnalysisResult,
     ClusterVersion,
@@ -100,6 +110,14 @@ __all__ = [
     "WordPressSyncDispatch",
     "WordPressSyncEvent",
     "WordPressSyncJob",
+    "MediaAsset",
+    "MediaAssetUsage",
+    "MediaAuditEvent",
+    "MediaProcessingDispatch",
+    "MediaProcessingJob",
+    "WordPressMediaMapping",
+    "WordPressMediaSyncDispatch",
+    "WordPressMediaSyncJob",
     "dispose_engine",
     "get_auth_db",
     "get_auth_engine",

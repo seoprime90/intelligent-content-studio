@@ -13,6 +13,7 @@ from icpe.api.v1 import (
     inventory,
     keywords,
     mappings,
+    media,
     projects,
     seo,
     sites,
@@ -41,3 +42,4 @@ api_v1_router.include_router(seo.trusted_sources_router)
 api_v1_router.include_router(wordpress.router)
 api_v1_router.include_router(wordpress.project_router)
 api_v1_router.include_router(wordpress.jobs_router)
+api_v1_router.include_router(media.router)

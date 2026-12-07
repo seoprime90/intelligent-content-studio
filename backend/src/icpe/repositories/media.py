@@ -1,0 +1,455 @@
+"""Tenant-scoped repository for CP-05 Media Library, processing jobs, and audit events."""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime, timedelta
+from typing import Any
+
+from fastapi import HTTPException, status
+from sqlalchemy import func, or_, select, update
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from icpe.db.media_models import (
+    MediaAsset,
+    MediaAssetUsage,
+    MediaAuditEvent,
+    MediaProcessingDispatch,
+    MediaProcessingJob,
+)
+from icpe.db.models import new_id
+
+
+class MediaRepository:
+    """Persistence helpers for `media_assets`, `media_processing_jobs`, and audit events."""
+
+    async def get_active_by_sha256(
+        self, db: AsyncSession, *, tenant_id: str, sha256_original: str
+    ) -> MediaAsset | None:
+        stmt = select(MediaAsset).where(
+            MediaAsset.tenant_id == tenant_id,
+            MediaAsset.sha256_original == sha256_original,
+            MediaAsset.deleted_at.is_(None),
+        )
+        return (await db.execute(stmt)).scalar_one_or_none()
+
+    async def get_tenant_usage_totals(self, db: AsyncSession, *, tenant_id: str) -> tuple[int, int]:
+        stmt = select(
+            func.coalesce(func.sum(MediaAsset.byte_size), 0),
+            func.count(MediaAsset.id),
+        ).where(
+            MediaAsset.tenant_id == tenant_id,
+            MediaAsset.deleted_at.is_(None),
+        )
+        row = (await db.execute(stmt)).one()
+        return int(row[0] or 0), int(row[1] or 0)
+
+    async def create_asset_idempotent(
+        self,
+        db: AsyncSession,
+        *,
+        asset_id: str,
+        tenant_id: str,
+        site_id: str | None,
+        sha256_original: str,
+        original_filename: str,
+        mime_type: str,
+        byte_size: int,
+        width: int,
+        height: int,
+        storage_bucket: str,
+        original_object_key: str,
+        title: str,
+        alt_text: str,
+        caption: str,
+        category: str,
+        tags: list[str],
+    ) -> tuple[MediaAsset, bool]:
+        now = datetime.now(UTC)
+        dialect = db.bind.dialect.name if db.bind is not None else ""
+        if dialect == "postgresql":
+            stmt = (
+                pg_insert(MediaAsset)
+                .values(
+                    id=asset_id,
+                    tenant_id=tenant_id,
+                    site_id=site_id,
+                    sha256_original=sha256_original,
+                    original_filename=original_filename,
+                    mime_type=mime_type,
+                    byte_size=byte_size,
+                    width=width,
+                    height=height,
+                    storage_bucket=storage_bucket,
+                    original_object_key=original_object_key,
+                    variants_json={},
+                    title=title,
+                    alt_text=alt_text,
+                    caption=caption,
+                    category=category,
+                    tags_json=tags,
+                    status="processing",
+                    created_at=now,
+                    updated_at=now,
+                )
+                .on_conflict_do_nothing(
+                    index_elements=[MediaAsset.tenant_id, MediaAsset.sha256_original],
+                    index_where=MediaAsset.deleted_at.is_(None),
+                )
+            )
+            res = await db.execute(stmt)
+            inserted = int(getattr(res, "rowcount", 0) or 0) > 0
+            existing = await self.get_active_by_sha256(
+                db, tenant_id=tenant_id, sha256_original=sha256_original
+            )
+            if existing is None:
+                raise RuntimeError("Canonical media asset missing after idempotent insert.")
+            return existing, inserted
+
+        existing = await self.get_active_by_sha256(
+            db, tenant_id=tenant_id, sha256_original=sha256_original
+        )
+        if existing is not None:
+            return existing, False
+
+        asset = MediaAsset(
+            id=asset_id,
+            tenant_id=tenant_id,
+            site_id=site_id,
+            sha256_original=sha256_original,
+            original_filename=original_filename,
+            mime_type=mime_type,
+            byte_size=byte_size,
+            width=width,
+            height=height,
+            storage_bucket=storage_bucket,
+            original_object_key=original_object_key,
+            variants_json={},
+            title=title,
+            alt_text=alt_text,
+            caption=caption,
+            category=category,
+            tags_json=tags,
+            status="processing",
+        )
+        db.add(asset)
+        await db.flush()
+        return asset, True
+
+    async def create_processing_job_with_dispatch(
+        self,
+        db: AsyncSession,
+        *,
+        tenant_id: str,
+        media_asset_id: str,
+    ) -> MediaProcessingJob:
+        now = datetime.now(UTC)
+        job = MediaProcessingJob(
+            id=new_id("mpj"),
+            tenant_id=tenant_id,
+            media_asset_id=media_asset_id,
+            status="queued",
+        )
+        db.add(job)
+        await db.flush()
+        db.add(
+            MediaProcessingDispatch(
+                job_id=job.id,
+                tenant_id=tenant_id,
+                status="queued",
+                available_at=now,
+                lease_expires_at=None,
+            )
+        )
+        await db.flush()
+        return job
+
+    async def list_due_dispatch(
+        self, db: AsyncSession, *, limit: int = 20, now: datetime | None = None
+    ) -> list[tuple[str, str]]:
+        ts = now or datetime.now(UTC)
+        stmt = (
+            select(MediaProcessingDispatch.job_id, MediaProcessingDispatch.tenant_id)
+            .where(
+                or_(
+                    (
+                        (MediaProcessingDispatch.status == "queued")
+                        & (MediaProcessingDispatch.available_at <= ts)
+                    ),
+                    (
+                        (MediaProcessingDispatch.status == "running")
+                        & (MediaProcessingDispatch.lease_expires_at.is_not(None))
+                        & (MediaProcessingDispatch.lease_expires_at < ts)
+                    ),
+                )
+            )
+            .order_by(MediaProcessingDispatch.available_at.asc())
+            .limit(limit)
+        )
+        return [(row[0], row[1]) for row in (await db.execute(stmt)).all()]
+
+    async def claim_processing_job(
+        self,
+        db: AsyncSession,
+        *,
+        tenant_id: str,
+        job_id: str,
+        worker_id: str,
+        lease_seconds: int = 120,
+        now: datetime | None = None,
+    ) -> MediaProcessingJob | None:
+        ts = now or datetime.now(UTC)
+        lease_until = ts + timedelta(seconds=lease_seconds)
+        stmt = (
+            select(MediaProcessingJob)
+            .where(
+                MediaProcessingJob.id == job_id,
+                MediaProcessingJob.tenant_id == tenant_id,
+                or_(
+                    (
+                        (MediaProcessingJob.status == "queued")
+                        & (
+                            MediaProcessingJob.next_retry_at.is_(None)
+                            | (MediaProcessingJob.next_retry_at <= ts)
+                        )
+                    ),
+                    (
+                        (MediaProcessingJob.status == "running")
+                        & (MediaProcessingJob.lease_expires_at.is_not(None))
+                        & (MediaProcessingJob.lease_expires_at < ts)
+                    ),
+                ),
+            )
+            .with_for_update(skip_locked=True)
+        )
+        job = (await db.execute(stmt)).scalar_one_or_none()
+        if job is None:
+            return None
+
+        job.status = "running"
+        job.worker_id = worker_id
+        job.fencing_token = int(job.fencing_token) + 1
+        job.lease_expires_at = lease_until
+        job.attempt_count = int(job.attempt_count) + 1
+        job.started_at = job.started_at or ts
+        job.updated_at = ts
+
+        await db.execute(
+            update(MediaProcessingDispatch)
+            .where(MediaProcessingDispatch.job_id == job.id)
+            .values(status="running", available_at=ts, lease_expires_at=lease_until)
+        )
+        await db.flush()
+        return job
+
+    async def complete_processing_job(
+        self,
+        db: AsyncSession,
+        *,
+        tenant_id: str,
+        job_id: str,
+        media_asset_id: str,
+        fencing_token: int,
+        variants_json: dict[str, Any],
+        width: int,
+        height: int,
+    ) -> bool:
+        ts = datetime.now(UTC)
+        res = await db.execute(
+            update(MediaProcessingJob)
+            .where(
+                MediaProcessingJob.id == job_id,
+                MediaProcessingJob.tenant_id == tenant_id,
+                MediaProcessingJob.fencing_token == fencing_token,
+            )
+            .values(
+                status="completed",
+                lease_expires_at=None,
+                completed_at=ts,
+                updated_at=ts,
+            )
+        )
+        if int(getattr(res, "rowcount", 0) or 0) == 0:
+            return False
+
+        await db.execute(
+            update(MediaAsset)
+            .where(MediaAsset.id == media_asset_id, MediaAsset.tenant_id == tenant_id)
+            .values(
+                status="ready",
+                width=width,
+                height=height,
+                variants_json=variants_json,
+                error_code=None,
+                error_message=None,
+                updated_at=ts,
+            )
+        )
+        await db.execute(
+            update(MediaProcessingDispatch)
+            .where(MediaProcessingDispatch.job_id == job_id)
+            .values(status="done", lease_expires_at=None)
+        )
+        return True
+
+    async def fail_processing_job(
+        self,
+        db: AsyncSession,
+        *,
+        tenant_id: str,
+        job_id: str,
+        media_asset_id: str,
+        fencing_token: int,
+        attempt_count: int,
+        max_attempts: int,
+        error_code: str,
+        error_message: str,
+        retryable: bool,
+    ) -> bool:
+        ts = datetime.now(UTC)
+        should_retry = retryable and attempt_count < max_attempts
+        new_status = "queued" if should_retry else "failed"
+        next_retry = ts + timedelta(seconds=15 * attempt_count) if should_retry else None
+        dispatch_status = "queued" if should_retry else "done"
+
+        res = await db.execute(
+            update(MediaProcessingJob)
+            .where(
+                MediaProcessingJob.id == job_id,
+                MediaProcessingJob.tenant_id == tenant_id,
+                MediaProcessingJob.fencing_token == fencing_token,
+            )
+            .values(
+                status=new_status,
+                lease_expires_at=None,
+                next_retry_at=next_retry,
+                error_code=error_code,
+                error_message=error_message,
+                completed_at=None if should_retry else ts,
+                updated_at=ts,
+            )
+        )
+        if int(getattr(res, "rowcount", 0) or 0) == 0:
+            return False
+
+        if not should_retry:
+            await db.execute(
+                update(MediaAsset)
+                .where(MediaAsset.id == media_asset_id, MediaAsset.tenant_id == tenant_id)
+                .values(
+                    status="failed",
+                    error_code=error_code,
+                    error_message=error_message,
+                    updated_at=ts,
+                )
+            )
+        await db.execute(
+            update(MediaProcessingDispatch)
+            .where(MediaProcessingDispatch.job_id == job_id)
+            .values(
+                status=dispatch_status,
+                available_at=next_retry or ts,
+                lease_expires_at=None,
+            )
+        )
+        return True
+
+    async def get_asset(self, db: AsyncSession, *, tenant_id: str, asset_id: str) -> MediaAsset:
+        stmt = select(MediaAsset).where(
+            MediaAsset.id == asset_id,
+            MediaAsset.tenant_id == tenant_id,
+            MediaAsset.deleted_at.is_(None),
+        )
+        asset = (await db.execute(stmt)).scalar_one_or_none()
+        if asset is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND, detail="Media asset not found."
+            )
+        return asset
+
+    async def list_assets(
+        self,
+        db: AsyncSession,
+        *,
+        tenant_id: str,
+        site_id: str | None = None,
+        category: str | None = None,
+        status_filter: str | None = None,
+        query_text: str | None = None,
+        limit: int = 24,
+        offset: int = 0,
+    ) -> tuple[list[MediaAsset], int]:
+        filters = [MediaAsset.tenant_id == tenant_id, MediaAsset.deleted_at.is_(None)]
+        if site_id:
+            filters.append(MediaAsset.site_id == site_id)
+        if category:
+            filters.append(MediaAsset.category == category)
+        if status_filter:
+            filters.append(MediaAsset.status == status_filter)
+        if query_text and query_text.strip():
+            like = f"%{query_text.strip()}%"
+            filters.append(
+                or_(
+                    MediaAsset.title.ilike(like),
+                    MediaAsset.alt_text.ilike(like),
+                    MediaAsset.caption.ilike(like),
+                    MediaAsset.original_filename.ilike(like),
+                )
+            )
+
+        total = int(
+            (await db.execute(select(func.count(MediaAsset.id)).where(*filters))).scalar_one()
+        )
+        rows = list(
+            (
+                await db.execute(
+                    select(MediaAsset)
+                    .where(*filters)
+                    .order_by(MediaAsset.created_at.desc())
+                    .limit(limit)
+                    .offset(offset)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        return rows, total
+
+    async def count_active_usages(self, db: AsyncSession, *, tenant_id: str, asset_id: str) -> int:
+        stmt = select(func.count(MediaAssetUsage.id)).where(
+            MediaAssetUsage.tenant_id == tenant_id,
+            MediaAssetUsage.media_asset_id == asset_id,
+        )
+        return int((await db.execute(stmt)).scalar_one() or 0)
+
+    async def soft_delete_asset(
+        self, db: AsyncSession, *, tenant_id: str, asset: MediaAsset
+    ) -> MediaAsset:
+        now = datetime.now(UTC)
+        asset.status = "archived"
+        asset.deleted_at = now
+        asset.updated_at = now
+        await db.flush()
+        return asset
+
+    async def append_audit_event(
+        self,
+        db: AsyncSession,
+        *,
+        tenant_id: str,
+        media_asset_id: str,
+        actor: str,
+        action: str,
+        details_json: dict[str, Any] | None = None,
+    ) -> MediaAuditEvent:
+        ev = MediaAuditEvent(
+            id=new_id("mae"),
+            tenant_id=tenant_id,
+            media_asset_id=media_asset_id,
+            actor=actor,
+            action=action,
+            details_json=details_json or {},
+        )
+        db.add(ev)
+        await db.flush()
+        return ev

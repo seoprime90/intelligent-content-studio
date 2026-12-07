@@ -1,0 +1,456 @@
+"""CP-05 Media Library service and bounded async image-processing worker."""
+
+from __future__ import annotations
+
+import asyncio
+from pathlib import Path
+from typing import Any
+
+from fastapi import HTTPException, status
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from icpe.config import Settings, get_settings
+from icpe.db.media_models import MediaAsset
+from icpe.db.models import new_id
+from icpe.db.session import open_tenant_session
+from icpe.integrations.object_storage import (
+    ObjectStorageBackend,
+    ObjectStorageError,
+    build_asset_object_key,
+)
+from icpe.repositories.media import MediaRepository
+from icpe.repositories.sites import SiteRepository
+from icpe.schemas.media import (
+    MediaAssetListResponse,
+    MediaAssetRead,
+    MediaAssetUpdateRequest,
+)
+from icpe.services.image_processing import (
+    ImageValidationError,
+    process_image_bounded,
+    validate_image_bytes,
+)
+
+
+class MediaService:
+    """Orchestrates tenant-isolated media uploads, quotas, presigned URLs, and lifecycle."""
+
+    def __init__(
+        self,
+        *,
+        storage: ObjectStorageBackend,
+        media_repo: MediaRepository | None = None,
+        site_repo: SiteRepository | None = None,
+        settings: Settings | None = None,
+    ) -> None:
+        self._storage = storage
+        self._repo = media_repo or MediaRepository()
+        self._site_repo = site_repo
+        self._settings = settings or get_settings()
+
+    async def _to_read(
+        self,
+        db: AsyncSession,
+        *,
+        tenant_id: str,
+        asset: MediaAsset,
+        include_urls: bool = True,
+        deduplicated: bool = False,
+    ) -> MediaAssetRead:
+        usage_count = await self._repo.count_active_usages(
+            db, tenant_id=tenant_id, asset_id=asset.id
+        )
+        preview_url: str | None = None
+        thumb_url: str | None = None
+        if include_urls:
+            ttl = self._settings.media_presigned_url_ttl_seconds
+            variants = asset.variants_json or {}
+            web_key = (
+                variants.get("web", {}).get("key")
+                if isinstance(variants.get("web"), dict)
+                else None
+            )
+            thumb_key = (
+                variants.get("thumb", {}).get("key")
+                if isinstance(variants.get("thumb"), dict)
+                else None
+            )
+            target_preview_key = str(web_key) if web_key else asset.original_object_key
+            preview_url = await self._storage.presign_get(
+                bucket=asset.storage_bucket,
+                object_key=target_preview_key,
+                ttl_seconds=ttl,
+            )
+            if thumb_key:
+                thumb_url = await self._storage.presign_get(
+                    bucket=asset.storage_bucket,
+                    object_key=str(thumb_key),
+                    ttl_seconds=ttl,
+                )
+        return MediaAssetRead(
+            id=asset.id,
+            tenant_id=asset.tenant_id,
+            site_id=asset.site_id,
+            sha256_original=asset.sha256_original,
+            original_filename=asset.original_filename,
+            mime_type=asset.mime_type,
+            byte_size=asset.byte_size,
+            width=asset.width,
+            height=asset.height,
+            title=asset.title,
+            alt_text=asset.alt_text,
+            caption=asset.caption,
+            category=asset.category,
+            tags=list(asset.tags_json or []),
+            status=asset.status,
+            error_code=asset.error_code,
+            error_message=asset.error_message,
+            variants=dict(asset.variants_json or {}),
+            preview_url=preview_url,
+            thumb_url=thumb_url,
+            usage_count=usage_count,
+            deduplicated=deduplicated,
+            created_at=asset.created_at,
+            updated_at=asset.updated_at,
+        )
+
+    async def upload_asset(
+        self,
+        db: AsyncSession,
+        *,
+        tenant_id: str,
+        actor: str,
+        filename: str,
+        data: bytes,
+        site_id: str | None = None,
+        title: str = "",
+        alt_text: str = "",
+        caption: str = "",
+        category: str = "general",
+        tags: list[str] | None = None,
+    ) -> MediaAssetRead:
+        if site_id and self._site_repo is not None:
+            await self._site_repo.get_site(db, tenant_id, site_id)
+
+        try:
+            mime_type, ext, width, height, sha256_original = await asyncio.to_thread(
+                validate_image_bytes,
+                data,
+                max_upload_bytes=self._settings.media_max_upload_bytes,
+                max_image_pixels=self._settings.media_max_image_pixels,
+            )
+        except ImageValidationError as exc:
+            status_code = (
+                status.HTTP_413_CONTENT_TOO_LARGE
+                if exc.code == "file_too_large"
+                else status.HTTP_422_UNPROCESSABLE_CONTENT
+            )
+            raise HTTPException(
+                status_code=status_code,
+                detail={"code": exc.code, "message": exc.message},
+            ) from exc
+
+        # Fast-path tenant-scoped SHA-256 deduplication before quota check or MinIO write.
+        existing = await self._repo.get_active_by_sha256(
+            db, tenant_id=tenant_id, sha256_original=sha256_original
+        )
+        if existing is not None:
+            return await self._to_read(db, tenant_id=tenant_id, asset=existing, deduplicated=True)
+
+        # Enforce configurable tenant quota policy.
+        used_bytes, used_count = await self._repo.get_tenant_usage_totals(db, tenant_id=tenant_id)
+        if (
+            self._settings.media_tenant_quota_bytes is not None
+            and used_bytes + len(data) > self._settings.media_tenant_quota_bytes
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+                detail="Tenant media storage byte quota exceeded.",
+            )
+        if (
+            self._settings.media_tenant_quota_count is not None
+            and used_count + 1 > self._settings.media_tenant_quota_count
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Tenant media asset count quota exceeded.",
+            )
+
+        asset_id = new_id("med")
+        bucket = self._settings.minio_bucket
+        object_key = build_asset_object_key(
+            tenant_id=tenant_id, asset_id=asset_id, filename=f"original.{ext}"
+        )
+        safe_filename = Path(filename or f"upload.{ext}").name[:255]
+
+        await self._storage.put_bytes(
+            bucket=bucket,
+            object_key=object_key,
+            data=data,
+            content_type=mime_type,
+        )
+
+        asset, created_new = await self._repo.create_asset_idempotent(
+            db,
+            asset_id=asset_id,
+            tenant_id=tenant_id,
+            site_id=site_id,
+            sha256_original=sha256_original,
+            original_filename=safe_filename,
+            mime_type=mime_type,
+            byte_size=len(data),
+            width=width,
+            height=height,
+            storage_bucket=bucket,
+            original_object_key=object_key,
+            title=title.strip() or safe_filename,
+            alt_text=alt_text.strip(),
+            caption=caption.strip(),
+            category=category.strip() or "general",
+            tags=[t.strip() for t in (tags or []) if t.strip()],
+        )
+
+        if not created_new:
+            # Concurrent upload lost the partial unique index race; clean up redundant object.
+            await self._storage.delete_object(bucket=bucket, object_key=object_key)
+            await db.commit()
+            return await self._to_read(db, tenant_id=tenant_id, asset=asset, deduplicated=True)
+
+        await self._repo.create_processing_job_with_dispatch(
+            db, tenant_id=tenant_id, media_asset_id=asset.id
+        )
+        await self._repo.append_audit_event(
+            db,
+            tenant_id=tenant_id,
+            media_asset_id=asset.id,
+            actor=actor,
+            action="upload",
+            details_json={"mime_type": mime_type, "byte_size": len(data)},
+        )
+        await db.commit()
+        return await self._to_read(db, tenant_id=tenant_id, asset=asset, deduplicated=False)
+
+    async def list_assets(
+        self,
+        db: AsyncSession,
+        *,
+        tenant_id: str,
+        site_id: str | None = None,
+        category: str | None = None,
+        status_filter: str | None = None,
+        query_text: str | None = None,
+        limit: int = 24,
+        offset: int = 0,
+    ) -> MediaAssetListResponse:
+        rows, total = await self._repo.list_assets(
+            db,
+            tenant_id=tenant_id,
+            site_id=site_id,
+            category=category,
+            status_filter=status_filter,
+            query_text=query_text,
+            limit=limit,
+            offset=offset,
+        )
+        items = [await self._to_read(db, tenant_id=tenant_id, asset=row) for row in rows]
+        return MediaAssetListResponse(items=items, total=total, limit=limit, offset=offset)
+
+    async def get_asset(self, db: AsyncSession, *, tenant_id: str, asset_id: str) -> MediaAssetRead:
+        asset = await self._repo.get_asset(db, tenant_id=tenant_id, asset_id=asset_id)
+        return await self._to_read(db, tenant_id=tenant_id, asset=asset)
+
+    async def update_asset(
+        self,
+        db: AsyncSession,
+        *,
+        tenant_id: str,
+        asset_id: str,
+        actor: str,
+        body: MediaAssetUpdateRequest,
+    ) -> MediaAssetRead:
+        asset = await self._repo.get_asset(db, tenant_id=tenant_id, asset_id=asset_id)
+        if body.title is not None:
+            asset.title = body.title.strip()
+        if body.alt_text is not None:
+            asset.alt_text = body.alt_text.strip()
+        if body.caption is not None:
+            asset.caption = body.caption.strip()
+        if body.category is not None:
+            asset.category = body.category.strip()
+        if body.tags is not None:
+            asset.tags_json = [t.strip() for t in body.tags if t.strip()]
+
+        await self._repo.append_audit_event(
+            db,
+            tenant_id=tenant_id,
+            media_asset_id=asset.id,
+            actor=actor,
+            action="metadata_update",
+            details_json={"fields": list(body.model_dump(exclude_none=True).keys())},
+        )
+        await db.commit()
+        await db.refresh(asset)
+        return await self._to_read(db, tenant_id=tenant_id, asset=asset)
+
+    async def delete_asset(
+        self,
+        db: AsyncSession,
+        *,
+        tenant_id: str,
+        asset_id: str,
+        actor: str,
+    ) -> None:
+        asset = await self._repo.get_asset(db, tenant_id=tenant_id, asset_id=asset_id)
+        usages = await self._repo.count_active_usages(db, tenant_id=tenant_id, asset_id=asset.id)
+        if usages > 0:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=(
+                    f"Media asset is referenced by {usages} article revision(s) "
+                    "and cannot be deleted."
+                ),
+            )
+        await self._repo.soft_delete_asset(db, tenant_id=tenant_id, asset=asset)
+        await self._repo.append_audit_event(
+            db,
+            tenant_id=tenant_id,
+            media_asset_id=asset.id,
+            actor=actor,
+            action="archive",
+            details_json={"soft_deleted": True},
+        )
+        await db.commit()
+
+
+class MediaProcessingWorker:
+    """Bounded async image-processing worker for `media_processing_jobs`."""
+
+    def __init__(
+        self,
+        *,
+        session_factory: async_sessionmaker[AsyncSession],
+        storage: ObjectStorageBackend,
+        worker_id: str = "media-proc-worker-1",
+        settings: Settings | None = None,
+    ) -> None:
+        self._session_factory = session_factory
+        self._storage = storage
+        self._worker_id = worker_id
+        self._settings = settings or get_settings()
+        self._repo = MediaRepository()
+        self._semaphore = asyncio.Semaphore(self._settings.media_processing_max_concurrency)
+
+    async def poll_once(self) -> int:
+        async with self._session_factory() as db:
+            due = await self._repo.list_due_dispatch(db, limit=10)
+        processed = 0
+        for job_id, tenant_id in due:
+            if await self.process_job(tenant_id=tenant_id, job_id=job_id):
+                processed += 1
+        return processed
+
+    async def process_job(self, *, tenant_id: str, job_id: str) -> bool:
+        async with open_tenant_session(tenant_id, session_factory=self._session_factory) as db:
+            job = await self._repo.claim_processing_job(
+                db, tenant_id=tenant_id, job_id=job_id, worker_id=self._worker_id
+            )
+            if job is None:
+                return False
+            asset = await self._repo.get_asset(db, tenant_id=tenant_id, asset_id=job.media_asset_id)
+            fencing_token = int(job.fencing_token)
+            attempt_count = int(job.attempt_count)
+            max_attempts = int(job.max_attempts)
+            bucket = asset.storage_bucket
+            orig_key = asset.original_object_key
+            asset_id = asset.id
+            await db.commit()
+
+        # Perform MinIO download, Pillow EXIF-strip/WebP encoding, and upload lock-free.
+        try:
+            raw_bytes = await self._storage.get_bytes(bucket=bucket, object_key=orig_key)
+            result = await process_image_bounded(
+                raw_bytes,
+                semaphore=self._semaphore,
+                max_upload_bytes=self._settings.media_max_upload_bytes,
+                max_image_pixels=self._settings.media_max_image_pixels,
+            )
+            web_key = build_asset_object_key(
+                tenant_id=tenant_id, asset_id=asset_id, filename="web.webp"
+            )
+            thumb_key = build_asset_object_key(
+                tenant_id=tenant_id, asset_id=asset_id, filename="thumb.webp"
+            )
+            await self._storage.put_bytes(
+                bucket=bucket, object_key=web_key, data=result.web_bytes, content_type="image/webp"
+            )
+            await self._storage.put_bytes(
+                bucket=bucket,
+                object_key=thumb_key,
+                data=result.thumb_bytes,
+                content_type="image/webp",
+            )
+            variants: dict[str, Any] = {
+                "web": {"key": web_key, "bytes": len(result.web_bytes), "mime_type": "image/webp"},
+                "thumb": {
+                    "key": thumb_key,
+                    "bytes": len(result.thumb_bytes),
+                    "mime_type": "image/webp",
+                },
+            }
+        except ImageValidationError as exc:
+            async with open_tenant_session(tenant_id, session_factory=self._session_factory) as db:
+                await self._repo.fail_processing_job(
+                    db,
+                    tenant_id=tenant_id,
+                    job_id=job_id,
+                    media_asset_id=asset_id,
+                    fencing_token=fencing_token,
+                    attempt_count=attempt_count,
+                    max_attempts=max_attempts,
+                    error_code=exc.code,
+                    error_message=exc.message,
+                    retryable=False,
+                )
+                await db.commit()
+            return True
+        except (ObjectStorageError, OSError, RuntimeError) as exc:
+            async with open_tenant_session(tenant_id, session_factory=self._session_factory) as db:
+                await self._repo.fail_processing_job(
+                    db,
+                    tenant_id=tenant_id,
+                    job_id=job_id,
+                    media_asset_id=asset_id,
+                    fencing_token=fencing_token,
+                    attempt_count=attempt_count,
+                    max_attempts=max_attempts,
+                    error_code="media_processing_error",
+                    error_message=str(exc),
+                    retryable=True,
+                )
+                await db.commit()
+            return True
+
+        async with open_tenant_session(tenant_id, session_factory=self._session_factory) as db:
+            ok = await self._repo.complete_processing_job(
+                db,
+                tenant_id=tenant_id,
+                job_id=job_id,
+                media_asset_id=asset_id,
+                fencing_token=fencing_token,
+                variants_json=variants,
+                width=result.width,
+                height=result.height,
+            )
+            if ok:
+                await self._repo.append_audit_event(
+                    db,
+                    tenant_id=tenant_id,
+                    media_asset_id=asset_id,
+                    actor=self._worker_id,
+                    action="process",
+                    details_json={"width": result.width, "height": result.height},
+                )
+                await db.commit()
+            else:
+                await db.rollback()
+        return True

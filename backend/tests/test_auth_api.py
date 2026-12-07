@@ -1241,6 +1241,10 @@ async def test_production_cors_hardens_allowed_headers(monkeypatch: pytest.Monke
     monkeypatch.setenv("ICPE_JWT_ACTIVE_KID", "prod-k1")
     monkeypatch.setenv("ICPE_JWT_PRIVATE_KEY_PEM", priv_pem)
     monkeypatch.setenv("ICPE_JWT_VERIFICATION_KEYS", json.dumps({"prod-k1": pub_pem}))
+    monkeypatch.setenv("MINIO_ENDPOINT", "minio.internal:9000")
+    monkeypatch.setenv("MINIO_USE_SSL", "true")
+    monkeypatch.setenv("MINIO_ACCESS_KEY", "prod-minio-access-key")
+    monkeypatch.setenv("MINIO_SECRET_KEY", "prod-minio-secret-key-123")
     get_settings.cache_clear()
     try:
         prod_app = create_app()
