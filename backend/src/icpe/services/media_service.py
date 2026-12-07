@@ -98,6 +98,7 @@ class MediaService:
             original_filename=asset.original_filename,
             mime_type=asset.mime_type,
             byte_size=asset.byte_size,
+            derived_byte_size=int(asset.derived_byte_size),
             width=asset.width,
             height=asset.height,
             title=asset.title,
@@ -376,6 +377,18 @@ class MediaProcessingWorker:
                 processed += 1
         return processed
 
+    async def _cleanup_keys(self, *, bucket: str, keys: list[str], tenant_id: str) -> None:
+        for key in keys:
+            try:
+                await self._storage.delete_object(bucket=bucket, object_key=key)
+            except Exception:
+                logger.warning(
+                    "Failed compensating MinIO cleanup for derived object tenant=%s key=%s",
+                    tenant_id,
+                    key,
+                    exc_info=True,
+                )
+
     async def process_job(self, *, tenant_id: str, job_id: str) -> bool:
         async with open_tenant_session(tenant_id, session_factory=self._session_factory) as db:
             job = await self._repo.claim_processing_job(
@@ -383,16 +396,33 @@ class MediaProcessingWorker:
             )
             if job is None:
                 return False
-            asset = await self._repo.get_asset(db, tenant_id=tenant_id, asset_id=job.media_asset_id)
             fencing_token = int(job.fencing_token)
             attempt_count = int(job.attempt_count)
             max_attempts = int(job.max_attempts)
+            asset_id = job.media_asset_id
+            _, asset = await self._repo.get_job_and_asset_for_processing(
+                db, tenant_id=tenant_id, job_id=job_id, media_asset_id=asset_id
+            )
+            if asset is None or asset.deleted_at is not None:
+                await self._repo.fail_processing_job(
+                    db,
+                    tenant_id=tenant_id,
+                    job_id=job_id,
+                    media_asset_id=asset_id,
+                    fencing_token=fencing_token,
+                    attempt_count=attempt_count,
+                    max_attempts=max_attempts,
+                    error_code="asset_deleted",
+                    error_message="Media asset was deleted before processing.",
+                    retryable=False,
+                )
+                await db.commit()
+                return True
             bucket = asset.storage_bucket
             orig_key = asset.original_object_key
-            asset_id = asset.id
             await db.commit()
 
-        # Perform MinIO download, Pillow EXIF-strip/WebP encoding, and upload lock-free.
+        # Perform MinIO download and Pillow EXIF-strip/WebP encoding lock-free.
         try:
             raw_bytes = await self._storage.get_bytes(bucket=bucket, object_key=orig_key)
             result = await process_image_bounded(
@@ -407,15 +437,7 @@ class MediaProcessingWorker:
             thumb_key = build_asset_object_key(
                 tenant_id=tenant_id, asset_id=asset_id, filename="thumb.webp"
             )
-            await self._storage.put_bytes(
-                bucket=bucket, object_key=web_key, data=result.web_bytes, content_type="image/webp"
-            )
-            await self._storage.put_bytes(
-                bucket=bucket,
-                object_key=thumb_key,
-                data=result.thumb_bytes,
-                content_type="image/webp",
-            )
+            derived_bytes = len(result.web_bytes) + len(result.thumb_bytes)
             variants: dict[str, Any] = {
                 "web": {"key": web_key, "bytes": len(result.web_bytes), "mime_type": "image/webp"},
                 "thumb": {
@@ -457,27 +479,120 @@ class MediaProcessingWorker:
                 await db.commit()
             return True
 
+        # Serialize derived-byte quota check, fencing-token validation, MinIO derived writes,
+        # and DB completion under the tenant quota lock so concurrent jobs cannot exceed quota.
         async with open_tenant_session(tenant_id, session_factory=self._session_factory) as db:
-            ok = await self._repo.complete_processing_job(
-                db,
-                tenant_id=tenant_id,
-                job_id=job_id,
-                media_asset_id=asset_id,
-                fencing_token=fencing_token,
-                variants_json=variants,
-                width=result.width,
-                height=result.height,
+            await self._repo.acquire_tenant_quota_lock(db, tenant_id=tenant_id)
+            current_job, current_asset = await self._repo.get_job_and_asset_for_processing(
+                db, tenant_id=tenant_id, job_id=job_id, media_asset_id=asset_id
             )
-            if ok:
-                await self._repo.append_audit_event(
+            if (
+                current_job is None
+                or current_job.status != "running"
+                or int(current_job.fencing_token) != fencing_token
+            ):
+                await db.rollback()
+                return False
+
+            if current_asset is None or current_asset.deleted_at is not None:
+                await self._repo.fail_processing_job(
                     db,
                     tenant_id=tenant_id,
+                    job_id=job_id,
                     media_asset_id=asset_id,
-                    actor=self._worker_id,
-                    action="process",
-                    details_json={"width": result.width, "height": result.height},
+                    fencing_token=fencing_token,
+                    attempt_count=attempt_count,
+                    max_attempts=max_attempts,
+                    error_code="asset_deleted",
+                    error_message="Media asset was deleted during processing.",
+                    retryable=False,
                 )
                 await db.commit()
-            else:
+                return True
+
+            used_bytes, _ = await self._repo.get_tenant_usage_totals(db, tenant_id=tenant_id)
+            delta_bytes = derived_bytes - int(current_asset.derived_byte_size)
+            if used_bytes + delta_bytes > self._settings.media_tenant_quota_bytes:
+                await self._repo.fail_processing_job(
+                    db,
+                    tenant_id=tenant_id,
+                    job_id=job_id,
+                    media_asset_id=asset_id,
+                    fencing_token=fencing_token,
+                    attempt_count=attempt_count,
+                    max_attempts=max_attempts,
+                    error_code="tenant_quota_exceeded",
+                    error_message="Tenant media storage byte quota exceeded by derived variants.",
+                    retryable=False,
+                )
+                await db.commit()
+                return True
+
+            uploaded_keys: list[str] = []
+            try:
+                await self._storage.put_bytes(
+                    bucket=bucket,
+                    object_key=web_key,
+                    data=result.web_bytes,
+                    content_type="image/webp",
+                )
+                uploaded_keys.append(web_key)
+                await self._storage.put_bytes(
+                    bucket=bucket,
+                    object_key=thumb_key,
+                    data=result.thumb_bytes,
+                    content_type="image/webp",
+                )
+                uploaded_keys.append(thumb_key)
+            except (ObjectStorageError, OSError, RuntimeError) as exc:
+                await self._cleanup_keys(bucket=bucket, keys=uploaded_keys, tenant_id=tenant_id)
+                await self._repo.fail_processing_job(
+                    db,
+                    tenant_id=tenant_id,
+                    job_id=job_id,
+                    media_asset_id=asset_id,
+                    fencing_token=fencing_token,
+                    attempt_count=attempt_count,
+                    max_attempts=max_attempts,
+                    error_code="media_processing_error",
+                    error_message=str(exc),
+                    retryable=True,
+                )
+                await db.commit()
+                return True
+
+            try:
+                ok = await self._repo.complete_processing_job(
+                    db,
+                    tenant_id=tenant_id,
+                    job_id=job_id,
+                    media_asset_id=asset_id,
+                    fencing_token=fencing_token,
+                    variants_json=variants,
+                    derived_byte_size=derived_bytes,
+                    width=result.width,
+                    height=result.height,
+                )
+                if ok:
+                    await self._repo.append_audit_event(
+                        db,
+                        tenant_id=tenant_id,
+                        media_asset_id=asset_id,
+                        actor=self._worker_id,
+                        action="process",
+                        details_json={
+                            "width": result.width,
+                            "height": result.height,
+                            "derived_byte_size": derived_bytes,
+                        },
+                    )
+                    await db.commit()
+                else:
+                    await db.rollback()
+                    await self._cleanup_keys(bucket=bucket, keys=uploaded_keys, tenant_id=tenant_id)
+                    return False
+            except Exception:
                 await db.rollback()
+                await self._cleanup_keys(bucket=bucket, keys=uploaded_keys, tenant_id=tenant_id)
+                raise
         return True

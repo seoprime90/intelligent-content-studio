@@ -1,6 +1,6 @@
 # CP-05: Media Library & Asset Management — Technical Architecture Blueprint v1.0
 
-- **Status:** Approved — Implementation Not Started (Product Owner Approved; pending documentation PR merge before `CP05-PR1`)
+- **Status:** In Progress (`CP05-PR1` implemented on `feat/cp-05-media-storage-and-library` / PR #38; `CP05-PR2`–`PR4` pending)
 - **Date:** 2026-12-06
 - **Prerequisites:** CP-02 (`dbd298d`), CP-04 (PRs #31–#35, `1ded743bb1b5732159e9e3069996fb44864a60c8`)
 - **Governing ADRs:**
@@ -73,13 +73,13 @@ flowchart LR
 
 ---
 
-## 4. Proposed ERD & Tenant-Aware Data Model (`0010_cp05_media_library`)
+## 4. Proposed ERD & Tenant-Aware Data Model (`0010_cp05_media_library` + `0011_cp05_media_derived_bytes`)
 
 All tenant-scoped tables inherit `TenantScopedMixin` + `TimestampMixin`, enforce composite foreign keys `(..., tenant_id)`, and enable `ENABLE` + `FORCE ROW LEVEL SECURITY` (`FOR ALL`) under `icpe_app_runtime` (`NOBYPASSRLS`).
 
 1. **`media_assets`**
    - `id` (`med_...`), `tenant_id`, `site_id` (nullable composite FK `(site_id, tenant_id) -> sites (id, tenant_id)` with `ON DELETE SET NULL (site_id)` so deleting a `Site` nulls only `site_id` and preserves `tenant_id`).
-   - `sha256_original` (`String(64)`), `original_filename`, `mime_type`, `byte_size`, `width`, `height`.
+   - `sha256_original` (`String(64)`), `original_filename`, `mime_type`, `byte_size`, `derived_byte_size` (added in `0011_cp05_media_derived_bytes`, tracks total bytes of stored derived variants `web.webp` + `thumb.webp`), `width`, `height`.
    - `storage_bucket`, `original_object_key`, `variants_json` (`thumb`, `web`).
    - `title`, `alt_text` (Persian), `caption` (Persian), `category`, `tags_json`.
    - `status` (`uploading | processing | ready | failed | archived | deleting`), `error_code`, `error_message`, `deleted_at`.
@@ -109,7 +109,12 @@ All tenant-scoped tables inherit `TenantScopedMixin` + `TimestampMixin`, enforce
 - **Object Key Layout:**
   - Original: `tenants/{tenant_id}/assets/{media_asset_id}/original.{ext}`
   - Derived variants: `tenants/{tenant_id}/assets/{media_asset_id}/thumb.webp`, `tenants/{tenant_id}/assets/{media_asset_id}/web.webp`
-- **Access & Quotas:** Backend validates magic bytes, size (`<= 10 MB`), and tenant quotas (`1 GiB` / `500` active assets by default; `deleted_at IS NULL` assets count toward active quota, soft-deleted/archived assets are excluded, and deduplicated uploads do not re-consume quota). Concurrent uploads are serialized per tenant via `pg_advisory_xact_lock(hashtext('media_quota'), hashtext(:tid))` with compensating MinIO cleanup on DB failure; presigned `GET` URLs (`TTL <= 300s`) are minted only after `FORCE RLS` ownership verification.
+- **Access & Quotas:** Backend validates magic bytes, size (`<= 10 MB`), and tenant quotas (`1 GiB` / `500` active assets by default).
+  - **Byte-Accounting Definition & Lifecycle:** Tenant storage usage equals `SUM(byte_size + derived_byte_size)` across active assets (`deleted_at IS NULL`), covering both the original uploaded object and all successfully stored derived variant objects (`web.webp` + `thumb.webp`).
+  - **Upload vs. Worker Enforcement:** `MediaService.upload_asset()` checks `used_bytes + len(data)` and active count before writing `original.{ext}` to MinIO; `MediaProcessingWorker.process_job()` re-checks `used_bytes + (derived_bytes - current.derived_byte_size)` alongside `fencing_token` and `deleted_at IS NULL` before writing `web.webp`/`thumb.webp` to MinIO (refusing derived writes and failing with `tenant_quota_exceeded` if quota would be exceeded).
+  - **Deduplication & Soft Delete:** Deduplicated uploads return the existing active record without re-charging original or derived bytes; soft-deleted assets (`deleted_at IS NOT NULL`) are excluded from both byte and asset-count quotas; failed MinIO writes/commits run compensating object cleanup so retries and lost fencing tokens never double-count or orphan derived objects.
+  - **Concurrency Serialization:** Both upload quota checks and worker derived-byte completion serialize per tenant via `pg_advisory_xact_lock(hashtext('media_quota'), hashtext(:tid))`. Because PostgreSQL `hashtext` produces 32-bit hashes, rare hash collisions can theoretically cause unrelated tenants to serialize unnecessarily; this only affects lock wait and never compromises tenant isolation (enforced by `FORCE RLS`) or quota correctness.
+  - **Presigned URLs:** Presigned `GET` URLs (`TTL <= 300s`) are minted only after `FORCE RLS` ownership verification.
 
 ---
 
@@ -135,16 +140,16 @@ All tenant-scoped tables inherit `TenantScopedMixin` + `TimestampMixin`, enforce
 
 ## 8. PR Implementation Plan
 
-| PR | Task ID | Scope | Dependencies | Risk | Test Plan |
-| --- | --- | --- | --- | --- | --- |
-| **1** | `CP05-PR1` | MinIO client/config, `0010` migration (`FORCE RLS` + composite FKs), `media_assets` upload/list/update/delete APIs, quota & magic-byte guards | CP-04 | Med | Alembic cycle, RLS cross-tenant tests, magic-byte/size/SVG/GIF rejection tests |
-| **2** | `CP05-PR2` | Async image-processing worker (EXIF strip, WebP/thumb), presigned URLs (`<= 300s`), `media_asset_usages` tracking & orphan sweeper | `CP05-PR1` | Med | Image bomb (`>25 MP`), corrupted file, EXIF GPS strip, fencing/retry tests |
-| **3** | `CP05-PR3` | WordPress `/wp/v2/media` adapter (`SSRFNetworkBackend`), SHA-256 dedup, read-back, `requires_attention`, `gutenberg.py` + `WpPreflightService` `media_asset_id` resolution | `CP05-PR2`, CP-04 | High | `respx` WP media upload/read-back/timeout tests, SSRF tests, preflight integration |
-| **4** | `CP05-PR4` | `/media` library UI, Persian alt/caption editor, article/SEO image picker, WP media status & recovery UI | `CP05-PR3` | Low–Med | Vitest component tests, ESLint, `tsc`, `vite build` |
+| PR | Task ID | Scope | Dependencies | Risk | Test Plan | Status |
+| --- | --- | --- | --- | --- | --- | --- |
+| **1** | `CP05-PR1` | MinIO client/config, `0010` + `0011` migrations (`FORCE RLS`, composite FKs, `derived_byte_size`), `media_assets` upload/list/update/delete APIs, presigned URLs (`<= 300s`), async image-processing worker (EXIF strip, WebP/thumb), actual original+derived quota & magic-byte guards | CP-04 | Med | Alembic cycle, RLS cross-tenant tests, magic-byte/size/SVG/GIF rejection, image bomb (`>25 MP`), EXIF GPS strip, concurrent upload/worker quota & retry tests | **In Review (PR #38)** |
+| **2** | `CP05-PR2` | `media_asset_usages` article-revision tracking & orphan/7-day retention sweeper | `CP05-PR1` | Med | Usage reference `409` delete protection, sweeper retention & MinIO cleanup tests | Pending |
+| **3** | `CP05-PR3` | WordPress `/wp/v2/media` adapter (`SSRFNetworkBackend`), SHA-256 dedup, read-back, `requires_attention`, `gutenberg.py` + `WpPreflightService` `media_asset_id` resolution | `CP05-PR2`, CP-04 | High | `respx` WP media upload/read-back/timeout tests, SSRF tests, preflight integration | Pending |
+| **4** | `CP05-PR4` | `/media` library UI, Persian alt/caption editor, article/SEO image picker, WP media status & recovery UI | `CP05-PR3` | Low–Med | Vitest component tests, ESLint, `tsc`, `vite build` | Pending |
 
 ---
 
-## 9. Engineering Validation Items (During `CP05-PR1`–`PR3`)
-1. Confirm MinIO SDK choice (`minio` vs `aioboto3`/sync `boto3` via `asyncio.to_thread`) and local/CI `docker-compose` MinIO service wiring.
-2. Confirm exact `ImageBlock` schema migration/backwards-compatibility so existing CP-02/CP-04 `core/image` blocks with external `src` continue passing preflight alongside new `media_asset_id`-backed blocks.
-3. Confirm per-tenant default storage quota (`bytes` and `asset_count`) configuration keys in `config.py`.
+## 9. Engineering Validation Items
+1. ~~Confirm MinIO SDK choice and local/CI `docker-compose` MinIO service wiring.~~ **Completed (`CP05-PR1`):** Selected `minio` wrapped in `asyncio.to_thread` with Chainguard MinIO pinned in `docker-compose.dev.yml` and `.github/workflows/ci.yml`.
+2. Confirm exact `ImageBlock` schema migration/backwards-compatibility so existing CP-02/CP-04 `core/image` blocks with external `src` continue passing preflight alongside new `media_asset_id`-backed blocks (`CP05-PR3`).
+3. ~~Confirm per-tenant default storage quota (`bytes` and `asset_count`) configuration keys in `config.py`.~~ **Completed (`CP05-PR1`):** `MEDIA_TENANT_QUOTA_BYTES = 1073741824` (`1 GiB`) and `MEDIA_TENANT_QUOTA_COUNT = 500` active assets (strictly positive).

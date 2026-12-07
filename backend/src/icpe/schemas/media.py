@@ -18,6 +18,7 @@ class MediaAssetRead(BaseModel):
     original_filename: str
     mime_type: str
     byte_size: int
+    derived_byte_size: int = 0
     width: int
     height: int
     title: str

@@ -34,7 +34,11 @@ class MediaRepository:
         return (await db.execute(stmt)).scalar_one_or_none()
 
     async def acquire_tenant_quota_lock(self, db: AsyncSession, *, tenant_id: str) -> None:
-        """Acquire a transaction-scoped advisory lock per tenant (no cross-tenant contention)."""
+        """Acquire a transaction-scoped advisory lock keyed by 32-bit tenant hash.
+
+        Rare 32-bit `hashtext` collisions can serialize unrelated tenants without
+        affecting tenant isolation (enforced by FORCE RLS) or quota correctness.
+        """
         dialect = db.bind.dialect.name if db.bind is not None else ""
         if dialect == "postgresql":
             await db.execute(
@@ -44,7 +48,7 @@ class MediaRepository:
 
     async def get_tenant_usage_totals(self, db: AsyncSession, *, tenant_id: str) -> tuple[int, int]:
         stmt = select(
-            func.coalesce(func.sum(MediaAsset.byte_size), 0),
+            func.coalesce(func.sum(MediaAsset.byte_size + MediaAsset.derived_byte_size), 0),
             func.count(MediaAsset.id),
         ).where(
             MediaAsset.tenant_id == tenant_id,
@@ -87,6 +91,7 @@ class MediaRepository:
                     original_filename=original_filename,
                     mime_type=mime_type,
                     byte_size=byte_size,
+                    derived_byte_size=0,
                     width=width,
                     height=height,
                     storage_bucket=storage_bucket,
@@ -129,6 +134,7 @@ class MediaRepository:
             original_filename=original_filename,
             mime_type=mime_type,
             byte_size=byte_size,
+            derived_byte_size=0,
             width=width,
             height=height,
             storage_bucket=storage_bucket,
@@ -251,6 +257,30 @@ class MediaRepository:
         await db.flush()
         return job
 
+    async def get_job_and_asset_for_processing(
+        self,
+        db: AsyncSession,
+        *,
+        tenant_id: str,
+        job_id: str,
+        media_asset_id: str,
+    ) -> tuple[MediaProcessingJob | None, MediaAsset | None]:
+        job_stmt = (
+            select(MediaProcessingJob)
+            .where(
+                MediaProcessingJob.id == job_id,
+                MediaProcessingJob.tenant_id == tenant_id,
+            )
+            .with_for_update()
+        )
+        asset_stmt = select(MediaAsset).where(
+            MediaAsset.id == media_asset_id,
+            MediaAsset.tenant_id == tenant_id,
+        )
+        job = (await db.execute(job_stmt)).scalar_one_or_none()
+        asset = (await db.execute(asset_stmt)).scalar_one_or_none()
+        return job, asset
+
     async def complete_processing_job(
         self,
         db: AsyncSession,
@@ -260,6 +290,7 @@ class MediaRepository:
         media_asset_id: str,
         fencing_token: int,
         variants_json: dict[str, Any],
+        derived_byte_size: int,
         width: int,
         height: int,
     ) -> bool:
@@ -289,6 +320,7 @@ class MediaRepository:
                 width=width,
                 height=height,
                 variants_json=variants_json,
+                derived_byte_size=derived_byte_size,
                 error_code=None,
                 error_message=None,
                 updated_at=ts,

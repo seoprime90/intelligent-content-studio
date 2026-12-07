@@ -926,3 +926,281 @@ async def test_media_worker_retry_and_terminal_failure(
         assert j_row.status == "queued"
         assert j_row.attempt_count == 1
         assert j_row.next_retry_at is not None
+
+
+@pytest.mark.asyncio
+async def test_derived_bytes_included_in_quota_dedup_and_soft_delete(
+    db_session: AsyncSession, db_engine: AsyncEngine
+) -> None:
+    from fastapi import HTTPException
+
+    from icpe.services.media_service import MediaService
+
+    factory = async_sessionmaker(bind=db_engine, expire_on_commit=False, autoflush=False)
+    repo = MediaRepository()
+    store = InMemoryObjectStorage()
+    t1 = f"ten-dquota-{uuid.uuid4().hex[:6]}"
+    async with factory() as s:
+        s.add(Tenant(id=t1, name="Derived Quota", status="active"))
+        await s.commit()
+
+    png1 = _make_png_bytes(48, 48, (30, 120, 200))
+    png2 = _make_png_bytes(49, 49, (200, 40, 60))
+
+    # Measure expected derived size by running with generous quota first on a probe or
+    # setting quota after processing asset 1.
+    generous = Settings(_env_file=None, icpe_env="test", media_tenant_quota_bytes=5_000_000)
+    svc_gen = MediaService(storage=store, settings=generous)
+    async with open_tenant_session(t1, session_factory=factory) as s:
+        a1 = await svc_gen.upload_asset(s, tenant_id=t1, actor="ed-1", filename="a1.png", data=png1)
+        job1_id = (
+            await s.execute(
+                select(MediaProcessingJob.id).where(MediaProcessingJob.media_asset_id == a1.id)
+            )
+        ).scalar_one()
+
+    worker = MediaProcessingWorker(session_factory=factory, storage=store, settings=generous)
+    assert await worker.process_job(tenant_id=t1, job_id=job1_id) is True
+
+    async with open_tenant_session(t1, session_factory=factory) as s:
+        refreshed = await repo.get_asset(s, tenant_id=t1, asset_id=a1.id)
+        assert refreshed.status == "ready"
+        assert refreshed.derived_byte_size > 0
+        expected_derived = (
+            refreshed.variants_json["web"]["bytes"] + refreshed.variants_json["thumb"]["bytes"]
+        )
+        assert refreshed.derived_byte_size == expected_derived
+        used_bytes, used_count = await repo.get_tenant_usage_totals(s, tenant_id=t1)
+        assert used_bytes == len(png1) + expected_derived
+        assert used_count == 1
+
+    # Duplicate upload does not double-count original or derived bytes
+    async with open_tenant_session(t1, session_factory=factory) as s:
+        dup = await svc_gen.upload_asset(
+            s, tenant_id=t1, actor="ed-1", filename="a1-dup.png", data=png1
+        )
+        assert dup.deduplicated is True
+        dup_used_bytes, dup_used_count = await repo.get_tenant_usage_totals(s, tenant_id=t1)
+        assert dup_used_bytes == used_bytes
+        assert dup_used_count == 1
+
+    # Tight quota: fits original png1 + png2, but NOT png1 + derived + png2
+    tight_limit = used_bytes + len(png2) - 1
+    assert tight_limit >= len(png1) + len(png2)
+    svc_tight = MediaService(
+        storage=store,
+        settings=Settings(_env_file=None, icpe_env="test", media_tenant_quota_bytes=tight_limit),
+    )
+    async with open_tenant_session(t1, session_factory=factory) as s:
+        with pytest.raises(HTTPException) as exc_info:
+            await svc_tight.upload_asset(
+                s, tenant_id=t1, actor="ed-1", filename="a2.png", data=png2
+            )
+        assert exc_info.value.status_code == 413
+
+    # Soft-deleting a1 frees both original and derived bytes so png2 can upload
+    async with open_tenant_session(t1, session_factory=factory) as s:
+        await svc_tight.delete_asset(s, tenant_id=t1, asset_id=a1.id, actor="ed-1")
+
+    async with open_tenant_session(t1, session_factory=factory) as s:
+        after_del_bytes, after_del_count = await repo.get_tenant_usage_totals(s, tenant_id=t1)
+        assert after_del_bytes == 0
+        assert after_del_count == 0
+        a2 = await svc_tight.upload_asset(
+            s, tenant_id=t1, actor="ed-1", filename="a2.png", data=png2
+        )
+        assert a2.deduplicated is False
+
+
+@pytest.mark.asyncio
+async def test_processing_job_cannot_exceed_byte_quota_and_skips_minio_writes(
+    db_session: AsyncSession, db_engine: AsyncEngine
+) -> None:
+    from icpe.services.media_service import MediaService
+
+    factory = async_sessionmaker(bind=db_engine, expire_on_commit=False, autoflush=False)
+    repo = MediaRepository()
+    store = InMemoryObjectStorage()
+    t1 = f"ten-pquota-{uuid.uuid4().hex[:6]}"
+    async with factory() as s:
+        s.add(Tenant(id=t1, name="Proc Quota", status="active"))
+        await s.commit()
+
+    png = _make_png_bytes(64, 64, (15, 180, 90))
+    # Quota fits the original PNG upload, but not original + web.webp + thumb.webp
+    tight_settings = Settings(
+        _env_file=None, icpe_env="test", media_tenant_quota_bytes=len(png) + 10
+    )
+    svc = MediaService(storage=store, settings=tight_settings)
+    async with open_tenant_session(t1, session_factory=factory) as s:
+        asset = await svc.upload_asset(s, tenant_id=t1, actor="ed-1", filename="p.png", data=png)
+        job_id = (
+            await s.execute(
+                select(MediaProcessingJob.id).where(MediaProcessingJob.media_asset_id == asset.id)
+            )
+        ).scalar_one()
+
+    keys_before = set(store._objects.keys())
+    worker = MediaProcessingWorker(session_factory=factory, storage=store, settings=tight_settings)
+    assert await worker.process_job(tenant_id=t1, job_id=job_id) is True
+
+    # Derived objects were never written to MinIO
+    assert set(store._objects.keys()) == keys_before
+
+    async with open_tenant_session(t1, session_factory=factory) as s:
+        a_row = await repo.get_asset(s, tenant_id=t1, asset_id=asset.id)
+        assert a_row.status == "failed"
+        assert a_row.error_code == "tenant_quota_exceeded"
+        assert a_row.derived_byte_size == 0
+        used_bytes, _ = await repo.get_tenant_usage_totals(s, tenant_id=t1)
+        assert used_bytes == len(png)
+
+
+@pytest.mark.asyncio
+async def test_concurrent_processing_jobs_cannot_exceed_byte_quota(
+    db_session: AsyncSession, db_engine: AsyncEngine
+) -> None:
+    from icpe.services.media_service import MediaService
+
+    factory = async_sessionmaker(bind=db_engine, expire_on_commit=False, autoflush=False)
+    repo = MediaRepository()
+    store = InMemoryObjectStorage()
+    t1 = f"ten-cproc-{uuid.uuid4().hex[:6]}"
+    async with factory() as s:
+        s.add(Tenant(id=t1, name="Concurrent Proc", status="active"))
+        await s.commit()
+
+    pngs = [_make_png_bytes(40 + i, 40 + i, (i * 50, 90, 140)) for i in range(3)]
+    total_orig = sum(len(p) for p in pngs)
+    # Allow all 3 original uploads + at most 1 asset's derived variants (approx < 600 bytes)
+    quota_bytes = total_orig + 400
+    settings = Settings(_env_file=None, icpe_env="test", media_tenant_quota_bytes=quota_bytes)
+    svc = MediaService(storage=store, settings=settings)
+
+    job_ids: list[str] = []
+    for i, png in enumerate(pngs):
+        async with open_tenant_session(t1, session_factory=factory) as s:
+            asset = await svc.upload_asset(
+                s, tenant_id=t1, actor="ed-1", filename=f"c_{i}.png", data=png
+            )
+            job = (
+                await s.execute(
+                    select(MediaProcessingJob).where(MediaProcessingJob.media_asset_id == asset.id)
+                )
+            ).scalar_one()
+            job_ids.append(job.id)
+
+    worker = MediaProcessingWorker(session_factory=factory, storage=store, settings=settings)
+    await asyncio.gather(*[worker.process_job(tenant_id=t1, job_id=jid) for jid in job_ids])
+
+    async with open_tenant_session(t1, session_factory=factory) as s:
+        used_bytes, used_count = await repo.get_tenant_usage_totals(s, tenant_id=t1)
+        assert used_count == 3
+        assert used_bytes <= quota_bytes
+        rows = (
+            (await s.execute(select(MediaAsset).where(MediaAsset.tenant_id == t1))).scalars().all()
+        )
+        ready_count = sum(1 for r in rows if r.status == "ready")
+        failed_count = sum(1 for r in rows if r.status == "failed")
+        assert ready_count >= 1
+        assert failed_count >= 1
+        assert ready_count + failed_count == 3
+        for r in rows:
+            if r.status == "failed":
+                assert r.derived_byte_size == 0
+                assert r.error_code == "tenant_quota_exceeded"
+                assert ("icpe-media", f"tenants/{t1}/assets/{r.id}/web.webp") not in store._objects
+                assert (
+                    "icpe-media",
+                    f"tenants/{t1}/assets/{r.id}/thumb.webp",
+                ) not in store._objects
+
+
+@pytest.mark.asyncio
+async def test_worker_storage_failure_cleanup_retry_and_stale_fencing(
+    db_session: AsyncSession, db_engine: AsyncEngine
+) -> None:
+    from icpe.integrations.object_storage import ObjectStorageError
+    from icpe.services.media_service import MediaService
+
+    class FlakyThumbStorage(InMemoryObjectStorage):
+        def __init__(self) -> None:
+            super().__init__()
+            self.fail_thumb_once = True
+
+        async def put_bytes(
+            self, *, bucket: str, object_key: str, data: bytes, content_type: str
+        ) -> None:
+            if self.fail_thumb_once and object_key.endswith("/thumb.webp"):
+                self.fail_thumb_once = False
+                raise ObjectStorageError("transient MinIO failure on thumb")
+            await super().put_bytes(
+                bucket=bucket, object_key=object_key, data=data, content_type=content_type
+            )
+
+    factory = async_sessionmaker(bind=db_engine, expire_on_commit=False, autoflush=False)
+    repo = MediaRepository()
+    store = FlakyThumbStorage()
+    t1 = f"ten-flaky-{uuid.uuid4().hex[:6]}"
+    async with factory() as s:
+        s.add(Tenant(id=t1, name="Flaky", status="active"))
+        await s.commit()
+
+    png = _make_png_bytes(32, 32, (90, 120, 150))
+    svc = MediaService(storage=store)
+    async with open_tenant_session(t1, session_factory=factory) as s:
+        asset = await svc.upload_asset(s, tenant_id=t1, actor="ed-1", filename="f.png", data=png)
+        job_id = (
+            await s.execute(
+                select(MediaProcessingJob.id).where(MediaProcessingJob.media_asset_id == asset.id)
+            )
+        ).scalar_one()
+
+    worker = MediaProcessingWorker(session_factory=factory, storage=store, worker_id="w-flaky")
+    # Attempt 1 fails on thumb.webp -> web.webp is cleaned up, no orphans, job queued for retry
+    assert await worker.process_job(tenant_id=t1, job_id=job_id) is True
+    assert ("icpe-media", f"tenants/{t1}/assets/{asset.id}/web.webp") not in store._objects
+    assert ("icpe-media", f"tenants/{t1}/assets/{asset.id}/thumb.webp") not in store._objects
+
+    async with open_tenant_session(t1, session_factory=factory) as s:
+        a_row = await repo.get_asset(s, tenant_id=t1, asset_id=asset.id)
+        j_row = (
+            await s.execute(select(MediaProcessingJob).where(MediaProcessingJob.id == job_id))
+        ).scalar_one()
+        assert a_row.derived_byte_size == 0
+        assert j_row.status == "queued"
+        # Reset next_retry_at so Attempt 2 can run immediately
+        j_row.next_retry_at = None
+        await s.commit()
+
+    # Attempt 2 succeeds cleanly with exact derived_byte_size (no double-counting)
+    assert await worker.process_job(tenant_id=t1, job_id=job_id) is True
+    async with open_tenant_session(t1, session_factory=factory) as s:
+        a_row = await repo.get_asset(s, tenant_id=t1, asset_id=asset.id)
+        assert a_row.status == "ready"
+        expected_derived = (
+            a_row.variants_json["web"]["bytes"] + a_row.variants_json["thumb"]["bytes"]
+        )
+        assert a_row.derived_byte_size == expected_derived
+        used_bytes, _ = await repo.get_tenant_usage_totals(s, tenant_id=t1)
+        assert used_bytes == len(png) + expected_derived
+
+    # Stale fencing token: complete_processing_job returns False and does not mutate asset
+    async with open_tenant_session(t1, session_factory=factory) as s:
+        stale_ok = await repo.complete_processing_job(
+            s,
+            tenant_id=t1,
+            job_id=job_id,
+            media_asset_id=asset.id,
+            fencing_token=999,
+            variants_json={},
+            derived_byte_size=0,
+            width=1,
+            height=1,
+        )
+        assert stale_ok is False
+        await s.rollback()
+
+    async with open_tenant_session(t1, session_factory=factory) as s:
+        a_row = await repo.get_asset(s, tenant_id=t1, asset_id=asset.id)
+        assert a_row.derived_byte_size == expected_derived
