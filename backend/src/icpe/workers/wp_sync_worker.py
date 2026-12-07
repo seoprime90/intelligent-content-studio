@@ -19,14 +19,20 @@ from icpe.db.session import get_session_factory, open_tenant_session
 from icpe.integrations.rankmath import RankMathAdapter, build_approved_rankmath_meta
 from icpe.integrations.wordpress_draft_adapter import WordPressDraftAdapter
 from icpe.repositories.articles import ArticleRepository
+from icpe.repositories.media import MediaRepository, extract_media_asset_usages
 from icpe.repositories.projects import ContentProjectRepository
 from icpe.repositories.seo import SeoEnrichmentRepository
 from icpe.repositories.sites import SiteRepository
 from icpe.repositories.wp_capabilities import WordPressCapabilityRepository
+from icpe.repositories.wp_media import WordPressMediaRepository
 from icpe.repositories.wp_sync import WordPressSyncRepository
 from icpe.security.network import SSRFError
 from icpe.security.secrets import CredentialVault
-from icpe.services.gutenberg import normalize_gutenberg_content, serialize_raw_gutenberg_blocks
+from icpe.services.gutenberg import (
+    ResolvedMediaAsset,
+    normalize_gutenberg_content,
+    serialize_raw_gutenberg_blocks,
+)
 from icpe.services.wp_wakeup import WordPressWakeupBus
 
 logger = logging.getLogger(__name__)
@@ -65,6 +71,8 @@ class WordPressSyncWorker:
         self._seo_repo = SeoEnrichmentRepository()
         self._site_repo = SiteRepository(CredentialVault())
         self._cap_repo = WordPressCapabilityRepository()
+        self._media_repo = MediaRepository()
+        self._wp_media_repo = WordPressMediaRepository()
         self._stopping = False
         self._in_flight: set[asyncio.Task[bool]] = set()
 
@@ -260,10 +268,77 @@ class WordPressSyncWorker:
                     )
                     return True
 
+                raw_blocks = article.blocks_json if isinstance(article.blocks_json, list) else []
+                media_refs = extract_media_asset_usages(raw_blocks)
+                resolved_media: dict[str, ResolvedMediaAsset] = {}
+                if media_refs:
+                    distinct_ids = sorted({mid for _, mid in media_refs})
+                    assets_by_id = await self._media_repo.get_assets_by_ids(
+                        db, tenant_id=tenant_id, asset_ids=distinct_ids
+                    )
+                    mappings_by_id = await self._wp_media_repo.list_mappings_for_assets_on_site(
+                        db, tenant_id=tenant_id, site_id=site_id, media_asset_ids=distinct_ids
+                    )
+                    for _, asset_id in media_refs:
+                        asset = assets_by_id.get(asset_id)
+                        if asset is None or asset.deleted_at is not None or asset.status != "ready":
+                            await self._transition_fenced(
+                                tenant_id=tenant_id,
+                                job_id=job_id,
+                                fencing_token=fencing_token,
+                                new_status="preflight_failed",
+                                dispatch_status="done",
+                                step="media_resolution_failed",
+                                error_code="media_asset_not_ready",
+                                error_message=(
+                                    f"Referenced media asset '{asset_id}' is missing, deleted, "
+                                    "or not ready."
+                                ),
+                                completed_at=datetime.now(UTC),
+                            )
+                            return True
+                        media_mapping = mappings_by_id.get(asset_id)
+                        if (
+                            media_mapping is None
+                            or media_mapping.sync_status != "synced"
+                            or not media_mapping.wp_media_id
+                            or not media_mapping.wp_source_url
+                        ):
+                            err_code = (
+                                "wp_media_requires_attention"
+                                if media_mapping is not None
+                                and media_mapping.sync_status == "requires_attention"
+                                else "media_not_synced_to_wordpress"
+                            )
+                            await self._transition_fenced(
+                                tenant_id=tenant_id,
+                                job_id=job_id,
+                                fencing_token=fencing_token,
+                                new_status="preflight_failed",
+                                dispatch_status="done",
+                                step="media_resolution_failed",
+                                error_code=err_code,
+                                error_message=(
+                                    f"Referenced media asset '{asset_id}' is not synced to "
+                                    f"WordPress site '{site_id}'."
+                                ),
+                                completed_at=datetime.now(UTC),
+                            )
+                            return True
+                        resolved_media[asset_id] = ResolvedMediaAsset(
+                            media_asset_id=asset_id,
+                            wp_media_id=media_mapping.wp_media_id,
+                            wp_source_url=media_mapping.wp_source_url,
+                            default_alt=asset.alt_text,
+                            default_caption=asset.caption,
+                        )
+
                 ser = serialize_raw_gutenberg_blocks(
-                    article.blocks_json if isinstance(article.blocks_json, list) else [],
+                    raw_blocks,
                     site_domain=site.domain,
                     icpe_env=settings.icpe_env,
+                    resolved_media=resolved_media or None,
+                    require_resolved_media=True,
                 )
                 if ser.errors:
                     await self._transition_fenced(

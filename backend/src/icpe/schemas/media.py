@@ -3,9 +3,60 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
+
+
+class WordPressMediaMappingRead(BaseModel):
+    """Per-site WordPress Media Library mapping for a canonical media asset."""
+
+    id: str
+    tenant_id: str
+    site_id: str
+    media_asset_id: str
+    sha256_uploaded: str
+    wp_media_id: str | None = None
+    wp_source_url: str | None = None
+    wp_mime_type: str | None = None
+    sync_status: str
+    last_error: str | None = None
+    last_synced_at: datetime | None = None
+    created_at: datetime
+    updated_at: datetime
+
+
+class WordPressMediaSyncJobRead(BaseModel):
+    """WordPress media upload job state."""
+
+    id: str
+    tenant_id: str
+    site_id: str
+    media_asset_id: str
+    status: str
+    worker_id: str | None = None
+    fencing_token: int
+    lease_expires_at: datetime | None = None
+    attempt_count: int
+    max_attempts: int
+    next_retry_at: datetime | None = None
+    approved_by: str | None = None
+    approved_at: datetime | None = None
+    wp_media_id: str | None = None
+    error_code: str | None = None
+    error_message: str | None = None
+    started_at: datetime | None = None
+    completed_at: datetime | None = None
+    created_at: datetime
+    updated_at: datetime
+
+
+class WordPressMediaResolveRequest(BaseModel):
+    """Manual recovery action for a `requires_attention` WordPress media mapping."""
+
+    action: Literal["attach_existing", "confirm_no_remote_media"]
+    wp_media_id: str | None = Field(default=None, max_length=64)
+    note: str | None = Field(default=None, max_length=1000)
 
 
 class MediaAssetRead(BaseModel):
@@ -34,6 +85,7 @@ class MediaAssetRead(BaseModel):
     thumb_url: str | None = None
     usage_count: int = 0
     deduplicated: bool = False
+    wordpress_mappings: list[WordPressMediaMappingRead] = Field(default_factory=list)
     created_at: datetime
     updated_at: datetime
 

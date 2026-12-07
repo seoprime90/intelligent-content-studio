@@ -24,10 +24,12 @@ from icpe.integrations.object_storage import (
 )
 from icpe.repositories.media import MediaRepository
 from icpe.repositories.sites import SiteRepository
+from icpe.repositories.wp_media import WordPressMediaRepository
 from icpe.schemas.media import (
     MediaAssetListResponse,
     MediaAssetRead,
     MediaAssetUpdateRequest,
+    WordPressMediaMappingRead,
 )
 from icpe.services.image_processing import (
     ImageValidationError,
@@ -62,10 +64,34 @@ class MediaService:
         asset: MediaAsset,
         include_urls: bool = True,
         deduplicated: bool = False,
+        include_mappings: bool = False,
     ) -> MediaAssetRead:
         usage_count = await self._repo.count_protected_usages(
             db, tenant_id=tenant_id, asset_id=asset.id
         )
+        wp_mappings: list[WordPressMediaMappingRead] = []
+        if include_mappings:
+            raw_mappings = await WordPressMediaRepository().list_mappings_for_asset(
+                db, tenant_id=tenant_id, media_asset_id=asset.id
+            )
+            wp_mappings = [
+                WordPressMediaMappingRead(
+                    id=m.id,
+                    tenant_id=m.tenant_id,
+                    site_id=m.site_id,
+                    media_asset_id=m.media_asset_id,
+                    sha256_uploaded=m.sha256_uploaded,
+                    wp_media_id=m.wp_media_id,
+                    wp_source_url=m.wp_source_url,
+                    wp_mime_type=m.wp_mime_type,
+                    sync_status=m.sync_status,
+                    last_error=m.last_error,
+                    last_synced_at=m.last_synced_at,
+                    created_at=m.created_at,
+                    updated_at=m.updated_at,
+                )
+                for m in raw_mappings
+            ]
         preview_url: str | None = None
         thumb_url: str | None = None
         if include_urls:
@@ -117,6 +143,7 @@ class MediaService:
             thumb_url=thumb_url,
             usage_count=usage_count,
             deduplicated=deduplicated,
+            wordpress_mappings=wp_mappings,
             created_at=asset.created_at,
             updated_at=asset.updated_at,
         )
@@ -287,7 +314,7 @@ class MediaService:
 
     async def get_asset(self, db: AsyncSession, *, tenant_id: str, asset_id: str) -> MediaAssetRead:
         asset = await self._repo.get_asset(db, tenant_id=tenant_id, asset_id=asset_id)
-        return await self._to_read(db, tenant_id=tenant_id, asset=asset)
+        return await self._to_read(db, tenant_id=tenant_id, asset=asset, include_mappings=True)
 
     async def update_asset(
         self,

@@ -50,6 +50,18 @@ class MediaRepository:
         )
         return (await db.execute(stmt)).scalar_one_or_none()
 
+    async def get_assets_by_ids(
+        self, db: AsyncSession, *, tenant_id: str, asset_ids: list[str]
+    ) -> dict[str, MediaAsset]:
+        if not asset_ids:
+            return {}
+        stmt = select(MediaAsset).where(
+            MediaAsset.tenant_id == tenant_id,
+            MediaAsset.id.in_(asset_ids),
+        )
+        rows = (await db.execute(stmt)).scalars().all()
+        return {row.id: row for row in rows}
+
     async def acquire_tenant_quota_lock(self, db: AsyncSession, *, tenant_id: str) -> None:
         """Acquire a transaction-scoped advisory lock keyed by 32-bit tenant hash.
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import html
 import json
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from html.parser import HTMLParser
 from typing import Any
@@ -41,6 +42,17 @@ class GutenbergIssue:
     code: str
     message: str
     block_index: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ResolvedMediaAsset:
+    """Verified WordPress media reference resolved from `wordpress_media_mappings`."""
+
+    media_asset_id: str
+    wp_media_id: str
+    wp_source_url: str
+    default_alt: str = ""
+    default_caption: str = ""
 
 
 @dataclass(slots=True)
@@ -181,6 +193,8 @@ def _serialize_single_block(
     *,
     site_domain: str = "",
     icpe_env: str = "development",
+    resolved_media: Mapping[str, ResolvedMediaAsset] | None = None,
+    require_resolved_media: bool = False,
 ) -> str:
     if isinstance(block, HeadingBlock):
         attrs = json.dumps({"level": block.level}, separators=(",", ":"))
@@ -224,6 +238,42 @@ def _serialize_single_block(
             "<!-- /wp:separator -->"
         )
     if isinstance(block, ImageBlock):
+        if block.media_asset_id and block.media_asset_id.strip():
+            asset_id = block.media_asset_id.strip()
+            resolved = resolved_media.get(asset_id) if resolved_media is not None else None
+            if resolved is not None:
+                safe_src = validate_image_src(
+                    resolved.wp_source_url, site_domain=site_domain, icpe_env=icpe_env
+                )
+                escaped_src = html.escape(safe_src, quote=True)
+                alt_val = block.alt if block.alt.strip() else resolved.default_alt
+                cap_val = block.caption if block.caption.strip() else resolved.default_caption
+                escaped_alt = html.escape(alt_val, quote=True)
+                caption_html = (
+                    f'<figcaption class="wp-element-caption">{html.escape(cap_val)}</figcaption>'
+                    if cap_val.strip()
+                    else ""
+                )
+                wp_id_clean = resolved.wp_media_id.strip()
+                attrs_dict: dict[str, Any] = {"sizeSlug": "large", "linkDestination": "none"}
+                if wp_id_clean.isdigit():
+                    attrs_dict = {"id": int(wp_id_clean), **attrs_dict}
+                attrs_json = json.dumps(attrs_dict, separators=(",", ":"))
+                class_attr = (
+                    f' class="wp-image-{html.escape(wp_id_clean, quote=True)}"'
+                    if wp_id_clean
+                    else ""
+                )
+                return (
+                    f"<!-- wp:image {attrs_json} -->\n"
+                    f'<figure class="wp-block-image size-large">'
+                    f'<img src="{escaped_src}" alt="{escaped_alt}"{class_attr}/>'
+                    f"{caption_html}</figure>\n"
+                    "<!-- /wp:image -->"
+                )
+            if require_resolved_media:
+                raise ValueError(f"Media asset '{asset_id}' is not synced to WordPress.")
+
         escaped_alt = html.escape(block.alt, quote=True)
         caption_html = (
             f'<figcaption class="wp-element-caption">{html.escape(block.caption)}</figcaption>'
@@ -291,10 +341,18 @@ def serialize_gutenberg_blocks(
     *,
     site_domain: str = "",
     icpe_env: str = "development",
+    resolved_media: Mapping[str, ResolvedMediaAsset] | None = None,
+    require_resolved_media: bool = False,
 ) -> str:
     """Serialize canonical Gutenberg blocks deterministically with HTML-escaped content."""
     parts = [
-        _serialize_single_block(block, site_domain=site_domain, icpe_env=icpe_env)
+        _serialize_single_block(
+            block,
+            site_domain=site_domain,
+            icpe_env=icpe_env,
+            resolved_media=resolved_media,
+            require_resolved_media=require_resolved_media,
+        )
         for block in blocks
     ]
     return "\n\n".join(parts)
@@ -305,6 +363,8 @@ def serialize_raw_gutenberg_blocks(
     *,
     site_domain: str = "",
     icpe_env: str = "development",
+    resolved_media: Mapping[str, ResolvedMediaAsset] | None = None,
+    require_resolved_media: bool = False,
 ) -> GutenbergSerializationResult:
     """Serialize raw block dicts with safe fallback, image URL checks, and HTML validation."""
     parts: list[str] = []
@@ -389,12 +449,21 @@ def serialize_raw_gutenberg_blocks(
 
         try:
             serialized_block = _serialize_single_block(
-                block, site_domain=site_domain, icpe_env=icpe_env
+                block,
+                site_domain=site_domain,
+                icpe_env=icpe_env,
+                resolved_media=resolved_media,
+                require_resolved_media=require_resolved_media,
             )
         except ValueError as exc:
-            code = (
-                "invalid_image_src" if isinstance(block, ImageBlock) else "invalid_block_structure"
-            )
+            if isinstance(block, ImageBlock):
+                code = (
+                    "media_not_synced_to_wordpress"
+                    if "not synced to WordPress" in str(exc)
+                    else "invalid_image_src"
+                )
+            else:
+                code = "invalid_block_structure"
             errors.append(
                 GutenbergIssue(
                     code=code,

@@ -71,3 +71,10 @@ add_action('init', function () {
 2. Add the Service Account's `client_email` as a **Restricted** (read-only) user inside Google Search Console for your property (e.g. `sc-domain:example.com` or `https://example.com/`).
 3. In ICPE (`/keywords/sites`), open **تنظیم اتصال -> Google Search Console**, enter the Property URI, and paste the Service Account JSON.
 4. Trigger **همگام‌سازی سایت** to import historical query/page/date clicks, impressions, CTR, and average position. Search volume remains `null` (`نامشخص`) because GSC does not supply search volume.
+
+## 4. WordPress Media Library Sync & Recovery (`CP-05`)
+
+1. Ensure the WordPress site capability check reports `media_upload_supported: true` (`POST /api/v1/sites/{site_id}/wordpress/discover`).
+2. Enqueue asynchronous media upload via `POST /api/v1/sites/{site_id}/media/{asset_id}/wordpress-upload` (`202 Accepted`). `WordPressMediaSyncWorker` downloads the EXIF-stripped `web.webp` variant from MinIO, deduplicates by `(tenant_id, site_id, sha256_uploaded)`, uploads via `SSRFNetworkBackend` (`POST /wp-json/wp/v2/media`), and verifies persistence with `GET /wp-json/wp/v2/media/{id}?context=edit`.
+3. If an upload times out, returns an ambiguous 5xx, or fails `context=edit` read-back verification, the mapping transitions to `requires_attention` (never blindly retrying `POST /wp/v2/media`). Resolve via `POST /api/v1/wordpress/media-mappings/{mapping_id}/resolve` using `attach_existing` (with numeric `wp_media_id` verified against the site domain) or `confirm_no_remote_media`.
+4. `WpPreflightService` and `WordPressSyncWorker` block draft delivery if any `core/image` `media_asset_id` is not `ready` or not `synced` on the target site.
