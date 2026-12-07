@@ -81,7 +81,7 @@ All tenant-scoped tables inherit `TenantScopedMixin` + `TimestampMixin`, enforce
    - `storage_bucket`, `original_object_key`, `variants_json` (`thumb`, `web`).
    - `title`, `alt_text` (Persian), `caption` (Persian), `category`, `tags_json`.
    - `status` (`uploading | processing | ready | failed | archived | deleting`), `error_code`, `error_message`, `deleted_at`.
-   - `UniqueConstraint("id", "tenant_id")`.
+   - `UniqueConstraint("id", "tenant_id")` and partial unique index `uq_media_assets_tenant_sha256_active` on `(tenant_id, sha256_original) WHERE deleted_at IS NULL` (guarantees concurrent uploads cannot create duplicate active canonical assets for the same tenant; duplicate uploads return the existing active record idempotently without cross-tenant deduplication).
 2. **`media_asset_usages`**
    - `id`, `tenant_id`, `media_asset_id`, `project_id`, `article_id`, `article_version` (`int`), `block_index` (`int`).
    - Composite FKs to `media_assets (id, tenant_id)` and `articles (id, project_id, tenant_id)`.
@@ -91,10 +91,12 @@ All tenant-scoped tables inherit `TenantScopedMixin` + `TimestampMixin`, enforce
    - `wp_media_id` (`String(64)`, nullable until verified), `wp_source_url` (`Text`, nullable), `wp_mime_type`.
    - `sync_status` (`pending | uploading | synced | requires_attention | failed`), `last_error`, `last_synced_at`.
    - Composite FKs to `sites (id, tenant_id)` and `media_assets (id, tenant_id)`.
-   - `UniqueConstraint("tenant_id", "site_id", "media_asset_id")` and `UniqueConstraint("tenant_id", "site_id", "sha256_uploaded")`.
-4. **`media_jobs` & `media_job_dispatch`**
-   - Logically separated image-processing queue following `0009` (`FOR UPDATE SKIP LOCKED`, `fencing_token`, `lease_expires_at`, non-sensitive dispatch index with composite FK `(job_id, tenant_id)` and no `icpe_mcp_readonly` grant).
-5. **`media_audit_events`**
+   - `UniqueConstraint("tenant_id", "site_id", "media_asset_id")` and `UniqueConstraint("tenant_id", "site_id", "sha256_uploaded", name="uq_wp_media_mappings_tenant_site_sha256")`.
+4. **`media_processing_jobs` & `media_processing_dispatch`**
+   - Logically separated image-processing queue following `0009` (`FOR UPDATE SKIP LOCKED`, `fencing_token`, `lease_expires_at`, composite FK to `media_assets (id, tenant_id)`, and non-sensitive `media_processing_dispatch` outbox index with composite FK `(job_id, tenant_id) -> media_processing_jobs (id, tenant_id)` and no `icpe_mcp_readonly` grant).
+5. **`wordpress_media_sync_jobs` & `wordpress_media_sync_dispatch`**
+   - Logically separated WordPress media-upload queue (distinct from CP-04's `wordpress_sync_jobs` / `wordpress_sync_dispatch` draft-sync tables while sharing the same independent worker runtime, `FOR UPDATE SKIP LOCKED`, `fencing_token`, and `lease_expires_at`). Enforces `FORCE RLS`, composite FKs to `sites (id, tenant_id)` and `media_assets (id, tenant_id)`, and pairs with `wordpress_media_sync_dispatch` (composite FK `(job_id, tenant_id) -> wordpress_media_sync_jobs (id, tenant_id)`, no `icpe_mcp_readonly` grant). Updates `wordpress_media_mappings` after `context=edit` read-back verification.
+6. **`media_audit_events`**
    - Append-only audit log (`SELECT, INSERT` only for `icpe_app_runtime`) recording `upload`, `process`, `metadata_update`, `wp_upload`, `archive`, `delete`.
 
 ---
@@ -124,7 +126,7 @@ All tenant-scoped tables inherit `TenantScopedMixin` + `TimestampMixin`, enforce
 ## 7. Security, Idempotency & Cleanup
 
 - **Security:** Reject `SVG`/`GIF`; validate magic bytes + Pillow `verify()` + `Image.MAX_IMAGE_PIXELS` (`25 MP`); run `exif_transpose()` then strip all EXIF/GPS/XMP metadata; enforce `FORCE RLS` and composite FKs; reuse `SSRFNetworkBackend` for WordPress media calls; redact all credentials/signed URLs from audit logs.
-- **Idempotency & Recovery:** Deduplicate WordPress uploads by `(tenant_id, site_id, sha256_uploaded)`; require `GET /wp-json/wp/v2/media/{id}?context=edit` read-back verification; transition ambiguous first-write timeouts to `requires_attention`.
+- **Idempotency & Recovery:** Canonical uploads deduplicate atomically per `(tenant_id, sha256_original)` via `uq_media_assets_tenant_sha256_active` (`INSERT ... ON CONFLICT DO NOTHING` + re-select existing active row); WordPress uploads deduplicate per `(tenant_id, site_id, sha256_uploaded)` via `uq_wp_media_mappings_tenant_site_sha256`. Require `GET /wp-json/wp/v2/media/{id}?context=edit` read-back verification; transition ambiguous first-write timeouts to `requires_attention`.
 - **Cleanup:** Periodic sweeper removes MinIO objects for `failed` uploads (>24h) and soft-deleted assets past the `7-day` retention window only when `media_asset_usages` count is `0`.
 
 ---

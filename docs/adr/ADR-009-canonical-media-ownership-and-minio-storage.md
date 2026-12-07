@@ -16,8 +16,10 @@ CP-02 introduced `Article.blocks_json` (`core/image`) and CP-04 deferred binary 
 
 ### 2. Tenant-Scoped Deduplication Boundaries
 - **No cross-tenant deduplication** in MinIO or PostgreSQL. Every object key is tenant-prefixed (`tenants/{tenant_id}/assets/{media_asset_id}/...`) and every database row is protected by composite foreign keys and PostgreSQL `FORCE ROW LEVEL SECURITY`.
-- **Canonical asset deduplication** (`sha256_original`) is strictly **tenant-scoped**.
-- **WordPress media deduplication** is strictly scoped to **`(tenant_id, site_id, sha256_uploaded)`** via a database unique constraint so each WordPress site receives at most one copy of identical image bytes.
+- **Canonical asset deduplication (`sha256_original`)** is strictly **tenant-scoped** and enforced at the database layer by the partial unique index `uq_media_assets_tenant_sha256_active` on `media_assets (tenant_id, sha256_original) WHERE deleted_at IS NULL`:
+  - Concurrent uploads for the same `(tenant_id, sha256_original)` cannot create duplicate canonical assets because PostgreSQL enforces `uq_media_assets_tenant_sha256_active` atomically (`INSERT ... ON CONFLICT DO NOTHING` followed by tenant-scoped `SELECT`).
+  - When a duplicate active asset exists for the same tenant, `POST /api/v1/media/upload` returns the existing canonical `media_asset` record idempotently without creating a duplicate database row or duplicate MinIO object.
+- **WordPress media deduplication** is strictly scoped to **`(tenant_id, site_id, sha256_uploaded)`** via a database unique constraint (`uq_wp_media_mappings_tenant_site_sha256`) on `wordpress_media_mappings` so each WordPress site receives at most one copy of identical image bytes.
 
 ### 3. V1 Direct-Upload Boundary (Remote Import Deferred to V2)
 - **V1 accepts direct user-uploaded files only** via authenticated multipart upload (`POST /api/v1/media/upload`).
