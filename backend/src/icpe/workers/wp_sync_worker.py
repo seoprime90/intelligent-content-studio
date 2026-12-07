@@ -303,6 +303,10 @@ class WordPressSyncWorker:
                     else "none"
                 )
                 rm_detected = bool(capability and capability.rankmath_detected)
+                # `wordpress_site_capabilities` stores a single `rankmath_advertised_mode` enum
+                # (`rest_meta | rankmath_api | none`) without a separate `rankmath_api_advertised`
+                # flag; never infer API availability from `rankmath_detected` alone.
+                rm_api_available = rm_advertised_mode == "rankmath_api"
                 rankmath_meta = build_approved_rankmath_meta(
                     seo_title=seo.seo_title,
                     meta_description=seo.meta_description,
@@ -420,6 +424,7 @@ class WordPressSyncWorker:
                     rankmath_meta=rankmath_meta,
                     rm_advertised_mode=rm_advertised_mode,
                     rm_detected=rm_detected,
+                    rm_api_available=rm_api_available,
                 )
             return True
         finally:
@@ -1048,12 +1053,14 @@ class WordPressSyncWorker:
         rankmath_meta: Mapping[str, Any],
         rm_advertised_mode: Literal["rest_meta", "rankmath_api", "none"],
         rm_detected: bool,
+        rm_api_available: bool = False,
     ) -> None:
         rm_result = await rm_adapter.sync_post_meta(
             wp_post_id=wp_post_id,
             meta=rankmath_meta,
             advertised_mode=rm_advertised_mode,
             rankmath_detected=rm_detected,
+            rankmath_api_available=rm_api_available,
         )
         now = datetime.now(UTC)
         async with open_tenant_session(tenant_id, session_factory=self._session_factory) as db:

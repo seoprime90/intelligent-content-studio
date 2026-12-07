@@ -806,3 +806,151 @@ async def test_retry_seo_sync_fencing_prevents_stale_worker_update(
     await db_session.refresh(job_row)
     assert job_row.worker_id == "other-worker"
     assert job_row.status == "running"
+
+
+@pytest.mark.asyncio
+async def test_worker_propagates_rankmath_api_available_and_enforces_fallback_policy(
+    api_client: AsyncClient, db_session: AsyncSession, db_engine: AsyncEngine
+) -> None:
+    """Verify process_job -> _execute_rankmath_sync -> RankMathAdapter capability propagation."""
+    ids = await _seed_rankmath_project(
+        db_session,
+        tenant_id="tenant-rm-worker-prop",
+        advertised_mode="rest_meta",
+        rankmath_detected=True,
+    )
+    headers = {"X-Tenant-Id": ids["tenant_id"], "X-Dev-User": "editor-1", "X-Role": "editor"}
+
+    db_session.add(
+        WordPressPostMapping(
+            id=f"map_{uuid.uuid4().hex[:8]}",
+            tenant_id=ids["tenant_id"],
+            site_id=ids["site_id"],
+            project_id=ids["project_id"],
+            article_id=ids["article_id"],
+            article_version=1,
+            seo_enrichment_id=ids["seo_id"],
+            seo_version=1,
+            wp_post_id="901",
+            wp_post_type="post",
+            requested_status="draft",
+            remote_status="draft",
+            sync_status="draft_created",
+        )
+    )
+    await db_session.commit()
+
+    recorded_calls: list[dict[str, object]] = []
+
+    class _SpyRankMathAdapter(RankMathAdapter):
+        async def sync_post_meta(self, **kwargs: object) -> object:  # type: ignore[override]
+            recorded_calls.append(dict(kwargs))
+            return await super().sync_post_meta(**kwargs)  # type: ignore[arg-type]
+
+    factory = async_sessionmaker(bind=db_engine, expire_on_commit=False, autoflush=False)
+    worker = WordPressSyncWorker(
+        session_factory=factory,
+        worker_id="worker-rm-prop",
+        rankmath_adapter_factory=lambda **kw: _SpyRankMathAdapter(**kw),
+    )
+
+    # 1. rest_meta + rankmath_detected=True + 400 rest_invalid_param on `meta` ->
+    # Worker MUST pass rankmath_api_available=False and deny fallback.
+    seo_resp = await api_client.post(
+        f"/api/v1/projects/{ids['project_id']}/wordpress/seo-sync", headers=headers
+    )
+    assert seo_resp.status_code == 202
+    job_id = seo_resp.json()["id"]
+
+    update_meta_calls = 0
+    with respx.mock(assert_all_called=False) as mock:
+
+        def _count_update_meta(request: httpx.Request) -> httpx.Response:
+            nonlocal update_meta_calls
+            update_meta_calls += 1
+            return httpx.Response(200, json={"success": True})
+
+        mock.post("https://wp-rm.example/wp-json/wp/v2/posts/901").mock(
+            return_value=httpx.Response(
+                400,
+                json={
+                    "code": "rest_invalid_param",
+                    "message": "Invalid parameter(s): meta",
+                    "data": {"params": {"meta": "meta is not registered"}},
+                },
+            )
+        )
+        mock.post("https://wp-rm.example/wp-json/rankmath/v1/updateMeta").mock(
+            side_effect=_count_update_meta
+        )
+        assert await worker.poll_once() == 1
+
+    assert update_meta_calls == 0
+    assert len(recorded_calls) == 1
+    assert recorded_calls[0]["advertised_mode"] == "rest_meta"
+    assert recorded_calls[0]["rankmath_detected"] is True
+    assert recorded_calls[0]["rankmath_api_available"] is False
+
+    job_after = (await api_client.get(f"/api/v1/wordpress/jobs/{job_id}", headers=headers)).json()
+    assert job_after["status"] == "partial_failure"
+    assert job_after["error_code"] == "rankmath_meta_unwritable"
+
+    # 2. Generic 400, 401, 403, 502 in Worker path -> no fallback
+    for code, body in [
+        (400, {"code": "rest_bad_request", "message": "Generic 400"}),
+        (401, {"code": "rest_unauthorized", "message": "Unauthorized"}),
+        (403, {"code": "rest_cannot_edit", "message": "Forbidden"}),
+        (502, {"code": "bad_gateway", "message": "Upstream error"}),
+    ]:
+        retry_r = await api_client.post(f"/api/v1/wordpress/jobs/{job_id}/retry", headers=headers)
+        assert retry_r.status_code == 200
+        with respx.mock(assert_all_called=False) as mock:
+            mock.post("https://wp-rm.example/wp-json/wp/v2/posts/901").mock(
+                return_value=httpx.Response(code, json=body)
+            )
+            mock.post("https://wp-rm.example/wp-json/rankmath/v1/updateMeta").mock(
+                side_effect=_count_update_meta
+            )
+            assert await worker.poll_once() == 1
+        assert update_meta_calls == 0
+        j_state = (await api_client.get(f"/api/v1/wordpress/jobs/{job_id}", headers=headers)).json()
+        assert j_state["status"] == "partial_failure"
+
+    # 3. Explicitly advertised rankmath_api mode -> Worker passes rankmath_api_available=True
+    cap = (
+        await db_session.execute(
+            select(WordPressSiteCapability).where(WordPressSiteCapability.site_id == ids["site_id"])
+        )
+    ).scalar_one()
+    cap.rankmath_advertised_mode = "rankmath_api"
+    await db_session.commit()
+
+    retry_ok = await api_client.post(f"/api/v1/wordpress/jobs/{job_id}/retry", headers=headers)
+    assert retry_ok.status_code == 200
+
+    expected_meta = {
+        "rank_math_title": "عنوان سئو رنک‌مث",
+        "rank_math_description": "توضیحات متای رنک‌مث",
+        "rank_math_focus_keyword": "رنک‌مث, سئو وردپرس",
+        "rank_math_canonical_url": "https://wp-rm.example/rankmath-persian-draft/",
+        "rank_math_robots": ["index", "follow"],
+    }
+    with respx.mock(assert_all_called=False) as mock:
+        mock.post("https://wp-rm.example/wp-json/rankmath/v1/updateMeta").mock(
+            side_effect=_count_update_meta
+        )
+        mock.get("https://wp-rm.example/wp-json/wp/v2/posts/901").mock(
+            return_value=httpx.Response(
+                200, json={"id": 901, "status": "draft", "meta": expected_meta}
+            )
+        )
+        assert await worker.poll_once() == 1
+
+    assert update_meta_calls == 1
+    assert recorded_calls[-1]["advertised_mode"] == "rankmath_api"
+    assert recorded_calls[-1]["rankmath_api_available"] is True
+
+    final_job = (await api_client.get(f"/api/v1/wordpress/jobs/{job_id}", headers=headers)).json()
+    assert final_job["status"] == "completed"
+    await db_session.refresh(cap)
+    assert cap.rankmath_write_verified is True
