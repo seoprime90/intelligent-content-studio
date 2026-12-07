@@ -224,14 +224,22 @@ def _serialize_single_block(
             "<!-- /wp:separator -->"
         )
     if isinstance(block, ImageBlock):
-        safe_src = validate_image_src(block.src, site_domain=site_domain, icpe_env=icpe_env)
-        escaped_src = html.escape(safe_src, quote=True)
         escaped_alt = html.escape(block.alt, quote=True)
         caption_html = (
             f'<figcaption class="wp-element-caption">{html.escape(block.caption)}</figcaption>'
             if block.caption.strip()
             else ""
         )
+        if not block.src.strip() and block.media_asset_id:
+            escaped_id = html.escape(block.media_asset_id.strip(), quote=True)
+            return (
+                "<!-- wp:image -->\n"
+                f'<figure class="wp-block-image" data-media-asset-id="{escaped_id}">'
+                f"{caption_html}</figure>\n"
+                "<!-- /wp:image -->"
+            )
+        safe_src = validate_image_src(block.src, site_domain=site_domain, icpe_env=icpe_env)
+        escaped_src = html.escape(safe_src, quote=True)
         return (
             "<!-- wp:image -->\n"
             f'<figure class="wp-block-image"><img src="{escaped_src}" alt="{escaped_alt}"/>'
