@@ -86,3 +86,19 @@ class WordPressCapabilityRepository:
         existing.icpe_correlation_meta_verified = True
         await db.flush()
         return True
+
+    async def mark_rankmath_write_verified(
+        self,
+        db: AsyncSession,
+        *,
+        tenant_id: str,
+        site_id: str,
+        verified: bool,
+    ) -> bool:
+        """Persist `rankmath_write_verified` after an authenticated write + read-back cycle."""
+        existing = await self.get_by_site(db, tenant_id=tenant_id, site_id=site_id)
+        if existing is None:
+            return False
+        existing.rankmath_write_verified = verified
+        await db.flush()
+        return True

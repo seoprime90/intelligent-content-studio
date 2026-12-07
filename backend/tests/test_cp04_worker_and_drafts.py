@@ -298,7 +298,8 @@ async def test_idempotent_draft_create_and_worker_execution(
 
     job_resp = await api_client.get(f"/api/v1/wordpress/jobs/{job_id}", headers=headers_viewer)
     assert job_resp.status_code == 200
-    assert job_resp.json()["status"] == "completed"
+    assert job_resp.json()["status"] == "partial_failure"
+    assert map_resp.json()["sync_status"] == "partial_seo_failed"
     assert len(job_resp.json()["events"]) >= 3
 
     # Creating a second draft when mapping already exists -> 409 Conflict
@@ -561,7 +562,7 @@ async def test_update_draft_omits_status_detects_drift_and_verifies_readback(
     ok_job = (
         await api_client.get(f"/api/v1/wordpress/jobs/{ok_job_id}", headers=headers_editor)
     ).json()
-    assert ok_job["status"] == "completed"
+    assert ok_job["status"] == "partial_failure"
 
 
 @pytest.mark.asyncio
@@ -1228,7 +1229,7 @@ async def test_correlation_lookup_paginates_past_page_one_and_fails_closed_on_in
     job_data = (
         await api_client.get(f"/api/v1/wordpress/jobs/{job_id}", headers=headers_editor)
     ).json()
-    assert job_data["status"] == "completed"
+    assert job_data["status"] == "partial_failure"
     assert job_data["wp_post_id"] == "777"
 
     # Direct adapter test: page 2 failure or exceeding max_pages fails closed (never returns None)

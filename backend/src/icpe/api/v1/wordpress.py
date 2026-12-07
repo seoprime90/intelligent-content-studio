@@ -224,6 +224,26 @@ async def update_wordpress_draft(
     return _to_job_read(job)
 
 
+@project_router.post(
+    "/seo-sync",
+    response_model=WordPressSyncJobRead,
+    status_code=status.HTTP_202_ACCEPTED,
+)
+async def sync_wordpress_seo(
+    project_id: str,
+    ctx: Annotated[TenantContext, Depends(require_roles(*EDITOR_ROLES))],
+    db: Annotated[AsyncSession, Depends(get_tenant_db)],
+    service: Annotated[WpPublishService, Depends(get_wp_publish_service)],
+) -> WordPressSyncJobRead:
+    job = await service.enqueue_seo_sync(
+        db,
+        tenant_id=ctx.tenant_id,
+        project_id=project_id,
+        actor=ctx.actor,
+    )
+    return _to_job_read(job)
+
+
 @project_router.get("/mapping", response_model=WordPressPostMappingRead)
 async def get_wordpress_mapping(
     project_id: str,
