@@ -1352,8 +1352,6 @@ function SeoWorkspace({
       </SectionCard>
 
       {project && <WordPressPublishPanel projectId={project.id} siteId={project.site_id} />}
-
-      {project && <WordPressPublishPanel projectId={project.id} siteId={project.site_id} />}
     </div>
   );
 }

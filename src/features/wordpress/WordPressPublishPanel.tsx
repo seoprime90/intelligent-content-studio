@@ -144,6 +144,7 @@ export function WordPressPublishPanel({
   };
 
   const handleCreateDraft = async () => {
+    if (!confirmDraftOnly) return;
     setBusyAction("create_draft");
     setNotice(null);
     try {
@@ -161,6 +162,7 @@ export function WordPressPublishPanel({
   };
 
   const handleUpdateDraft = async (wpPostId: string) => {
+    if (!confirmDraftOnly) return;
     setBusyAction("update_draft");
     setNotice(null);
     try {
@@ -178,6 +180,7 @@ export function WordPressPublishPanel({
   };
 
   const handleSyncSeo = async () => {
+    if (!confirmDraftOnly) return;
     setBusyAction("seo_sync");
     setNotice(null);
     try {
@@ -198,6 +201,7 @@ export function WordPressPublishPanel({
   };
 
   const handleRetryJob = async (jobId: string) => {
+    if (!confirmDraftOnly) return;
     setBusyAction("retry");
     setNotice(null);
     try {
@@ -406,8 +410,8 @@ export function WordPressPublishPanel({
                     onCheckedChange={(v) => setConfirmDraftOnly(Boolean(v))}
                   />
                   <Label htmlFor="wp-confirm-draft-only" className="text-xs leading-relaxed">
-                    تأیید می‌کنم ارسال فقط به‌عنوان پیش‌نویس (`draft`) در وردپرس انجام شود و انتشار
-                    عمومی خودکار صورت نگیرد.
+                    تأیید می‌کنم ارسال پیش‌نویس و همگام‌سازی متای سئوی Rank Math فقط پیش‌نویس
+                    (`draft`) را در وردپرس ایجاد یا ویرایش کند و انتشار عمومی انجام نشود.
                   </Label>
                 </div>
 
@@ -453,7 +457,7 @@ export function WordPressPublishPanel({
                         type="button"
                         variant="outline"
                         size="sm"
-                        disabled={busyAction !== null}
+                        disabled={busyAction !== null || !confirmDraftOnly}
                         onClick={handleSyncSeo}
                       >
                         {busyAction === "seo_sync" ? (
@@ -493,7 +497,7 @@ export function WordPressPublishPanel({
                   type="button"
                   size="sm"
                   variant="outline"
-                  disabled={busyAction !== null}
+                  disabled={busyAction !== null || !confirmDraftOnly}
                   onClick={() =>
                     partialFailureJob ? handleRetryJob(partialFailureJob.id) : handleSyncSeo()
                   }
@@ -629,7 +633,7 @@ export function WordPressPublishPanel({
                             type="button"
                             size="sm"
                             variant="outline"
-                            disabled={busyAction !== null}
+                            disabled={busyAction !== null || !confirmDraftOnly}
                             onClick={() => handleRetryJob(activeJob.id)}
                           >
                             <RefreshCw className="me-1 h-3.5 w-3.5" />

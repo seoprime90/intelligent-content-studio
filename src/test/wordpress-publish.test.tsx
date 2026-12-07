@@ -6,9 +6,15 @@ import { AuthContext } from "@/features/auth/AuthContext";
 import type { AuthContextValue } from "@/features/auth/authTypes";
 import { WordPressCapabilitiesDialog } from "@/features/wordpress/WordPressCapabilitiesDialog";
 import { WordPressPublishPanel } from "@/features/wordpress/WordPressPublishPanel";
+import * as demoPolicyModule from "@/features/auth/demoPolicy";
+import { SiteProvider } from "@/features/keywords/SiteContext";
+import { SeoEnrichmentPage } from "@/features/seo/SeoEnrichmentPage";
+import * as hydratedModule from "@/hooks/use-hydrated";
 import {
   IcpeApiError,
   icpeClient,
+  type ArticleDto,
+  type ContentProjectDto,
   type WordPressCapabilityDto,
   type WordPressPostMappingDto,
   type WordPressPreflightReportDto,
@@ -226,6 +232,9 @@ describe("CP04-PR5 WordPress Publish & Capabilities UI", () => {
     const retrySpy = vi
       .spyOn(icpeClient, "retryWordPressJob")
       .mockResolvedValue(makeJob({ status: "queued", job_type: "retry_seo_sync" }));
+    const syncSeoSpy = vi
+      .spyOn(icpeClient, "syncWordPressSeo")
+      .mockResolvedValue(makeJob({ status: "queued", job_type: "retry_seo_sync" }));
 
     const { host, unmount } = mount(<WordPressPublishPanel projectId="proj-1" siteId="site-1" />);
     await flushUi();
@@ -234,12 +243,43 @@ describe("CP04-PR5 WordPress Publish & Capabilities UI", () => {
     expect(host.textContent).toContain("همگام‌سازی متای Rank Math کامل نشد");
     expect(host.textContent).toContain("draft_created");
 
+    const syncSeoBtn = Array.from(host.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("همگام‌سازی مجدد سئو (Rank Math)"),
+    ) as HTMLButtonElement;
     const retryBtn = Array.from(host.querySelectorAll("button")).find((b) =>
       b.textContent?.includes("تلاش مجدد همگام‌سازی سئو"),
-    );
+    ) as HTMLButtonElement;
+    expect(syncSeoBtn).toBeTruthy();
     expect(retryBtn).toBeTruthy();
+    expect(syncSeoBtn.disabled).toBe(true);
+    expect(retryBtn.disabled).toBe(true);
+
+    // Clicking before confirmation must not call the API
     await act(async () => {
-      retryBtn!.click();
+      syncSeoBtn.click();
+      retryBtn.click();
+    });
+    await flushUi();
+    expect(syncSeoSpy).not.toHaveBeenCalled();
+    expect(retrySpy).not.toHaveBeenCalled();
+
+    // Confirm draft-only checkbox -> both actions become enabled
+    const checkbox = host.querySelector("#wp-confirm-draft-only") as HTMLButtonElement;
+    await act(async () => {
+      checkbox.click();
+    });
+    await flushUi();
+    expect(syncSeoBtn.disabled).toBe(false);
+    expect(retryBtn.disabled).toBe(false);
+
+    await act(async () => {
+      syncSeoBtn.click();
+    });
+    await flushUi();
+    expect(syncSeoSpy).toHaveBeenCalledWith("proj-1");
+
+    await act(async () => {
+      retryBtn.click();
     });
     await flushUi();
     expect(retrySpy).toHaveBeenCalledWith("wpj-1");
@@ -335,6 +375,102 @@ describe("CP04-PR5 WordPress Publish & Capabilities UI", () => {
     });
     await flushUi();
     expect(discoverSpy).toHaveBeenCalledWith("site-1");
+
+    unmount();
+  });
+
+  it("renders exactly one WordPressPublishPanel on SeoEnrichmentPage", async () => {
+    vi.spyOn(hydratedModule, "useHydrated").mockReturnValue(true);
+    vi.spyOn(demoPolicyModule, "isDemoModeAllowed").mockReturnValue(false);
+    vi.spyOn(icpeClient, "health").mockResolvedValue({
+      status: "ok",
+      database: "ok",
+      redis: "ok",
+      nine_router_configured: true,
+    });
+    vi.spyOn(icpeClient, "listSites").mockResolvedValue([
+      {
+        siteId: "site-1",
+        tenantId: "ten-1",
+        name: "سایت تست",
+        domain: "wp.example",
+        status: "active",
+        connections: {
+          wordpress: "not_connected",
+          rankmath: "not_connected",
+          gsc: "not_connected",
+        },
+        lastSyncAt: null,
+      },
+    ]);
+    const project: ContentProjectDto = {
+      id: "proj-1",
+      site_id: "site-1",
+      tenant_id: "ten-1",
+      title: "پروژه تست",
+      slug: "test-proj",
+      status: "approved",
+      language: "fa",
+      created_by: "editor@example.com",
+      approved_brief_id: "brf-1",
+      approved_article_id: "art-1",
+      approved_seo_enrichment_id: null,
+      keywords: [],
+      latest_brief: null,
+      created_at: "2026-12-06T00:00:00Z",
+      updated_at: "2026-12-06T00:00:00Z",
+    };
+    const article: ArticleDto = {
+      id: "art-1",
+      project_id: "proj-1",
+      site_id: "site-1",
+      tenant_id: "ten-1",
+      brief_id: "brf-1",
+      version: 1,
+      status: "approved",
+      ready_for_handoff: true,
+      title: "مقاله تست",
+      slug: "test-article",
+      excerpt: null,
+      language: "fa",
+      blocks: [],
+      serialized_html: "<p>test</p>",
+      word_count: 1,
+      ai_provider_name: null,
+      ai_model_key: null,
+      ai_correlation_id: null,
+      input_tokens: null,
+      output_tokens: null,
+      measured_cost_usd: null,
+      estimated_cost_usd: null,
+      cost_basis: "unknown",
+      submitted_by: null,
+      submitted_at: null,
+      reviewed_by: null,
+      reviewed_at: null,
+      decision_note: null,
+      created_at: "2026-12-06T00:00:00Z",
+      updated_at: "2026-12-06T00:00:00Z",
+    };
+    vi.spyOn(icpeClient, "listProjects").mockResolvedValue([project]);
+    vi.spyOn(icpeClient, "listArticles").mockResolvedValue([article]);
+    vi.spyOn(icpeClient, "listSeoEnrichments").mockResolvedValue([]);
+    vi.spyOn(icpeClient, "listTrustedSources").mockResolvedValue([]);
+    vi.spyOn(icpeClient, "getWordPressMapping").mockRejectedValue(
+      new IcpeApiError(404, "Not found"),
+    );
+    vi.spyOn(icpeClient, "listSiteWordPressJobs").mockResolvedValue([]);
+
+    const { host, unmount } = mount(
+      <SiteProvider>
+        <SeoEnrichmentPage initialProjectId="proj-1" initialArticleId="art-1" />
+      </SiteProvider>,
+    );
+    await flushUi(12);
+
+    const matches =
+      host.textContent?.match(/تحویل پیش‌نویس به WordPress و همگام‌سازی Rank Math/g) ?? [];
+    expect(matches).toHaveLength(1);
 
     unmount();
   });
