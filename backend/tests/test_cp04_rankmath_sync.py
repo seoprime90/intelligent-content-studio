@@ -360,8 +360,43 @@ async def test_phase2_rankmath_api_strategy_and_strict_fallback_rules() -> None:
         assert res.strategy_used == "rankmath_api"
         assert update_meta_calls == 1
 
-    # 2. Explicit REST meta incompatibility (400 rest_invalid_param on meta) falls back
-    # when rankmath_detected=True
+    # 2. Explicit REST meta incompatibility (400 rest_invalid_param on meta) FAILS CLOSED
+    # when Rank Math API is NOT explicitly advertised/verified, even if rankmath_detected=True
+    with respx.mock(assert_all_called=False) as mock:
+        fallback_called = False
+
+        def _no_fallback(request: httpx.Request) -> httpx.Response:
+            nonlocal fallback_called
+            fallback_called = True
+            return httpx.Response(200, json={"success": True})
+
+        mock.post("https://wp-rm.example/wp-json/wp/v2/posts/503").mock(
+            return_value=httpx.Response(
+                400,
+                json={
+                    "code": "rest_invalid_param",
+                    "message": "Invalid parameter(s): meta",
+                    "data": {"params": {"meta": "meta is not registered"}},
+                },
+            )
+        )
+        mock.post("https://wp-rm.example/wp-json/rankmath/v1/updateMeta").mock(
+            side_effect=_no_fallback
+        )
+        res = await adapter.sync_post_meta(
+            wp_post_id="503",
+            meta=meta,
+            advertised_mode="rest_meta",
+            rankmath_detected=True,
+            rankmath_api_available=False,
+        )
+        assert res.ok is False
+        assert res.verified is False
+        assert res.error_code == "rankmath_meta_unwritable"
+        assert fallback_called is False
+
+    # 3. Fallback is allowed ONLY when BOTH rest_invalid_param on `meta` AND
+    # Rank Math API capability is explicitly advertised/verified
     with respx.mock(assert_all_called=False) as mock:
         mock.post("https://wp-rm.example/wp-json/wp/v2/posts/503").mock(
             return_value=httpx.Response(
@@ -380,17 +415,23 @@ async def test_phase2_rankmath_api_strategy_and_strict_fallback_rules() -> None:
             return_value=httpx.Response(200, json={"id": 503, "status": "draft", "meta": meta})
         )
         res = await adapter.sync_post_meta(
-            wp_post_id="503", meta=meta, advertised_mode="rest_meta", rankmath_detected=True
+            wp_post_id="503",
+            meta=meta,
+            advertised_mode="rest_meta",
+            rankmath_detected=True,
+            rankmath_api_available=True,
         )
         assert res.ok is True
         assert res.verified is True
         assert res.strategy_used == "rankmath_api"
 
-    # 3. Generic 400 or 401/403 NEVER falls back to rankmath/v1/updateMeta
+    # 4. Generic 400, 401/403, or 5xx NEVER falls back to rankmath/v1/updateMeta
+    # even when rankmath_api_available=True
     for status_code, payload in [
         (400, {"code": "rest_bad_request", "message": "Generic 400"}),
         (403, {"code": "rest_cannot_edit", "message": "Forbidden"}),
         (401, {"code": "rest_unauthorized", "message": "Unauthorized"}),
+        (502, {"code": "bad_gateway", "message": "Upstream error"}),
     ]:
         with respx.mock(assert_all_called=False) as mock:
             fallback_called = False
@@ -407,7 +448,11 @@ async def test_phase2_rankmath_api_strategy_and_strict_fallback_rules() -> None:
                 side_effect=_should_not_run
             )
             res = await adapter.sync_post_meta(
-                wp_post_id="504", meta=meta, advertised_mode="rest_meta", rankmath_detected=True
+                wp_post_id="504",
+                meta=meta,
+                advertised_mode="rest_meta",
+                rankmath_detected=True,
+                rankmath_api_available=True,
             )
             assert res.ok is False
             assert res.verified is False

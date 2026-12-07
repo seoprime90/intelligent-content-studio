@@ -187,6 +187,7 @@ class RankMathAdapter:
         meta: Mapping[str, Any],
         advertised_mode: Literal["rest_meta", "rankmath_api", "none"],
         rankmath_detected: bool = False,
+        rankmath_api_available: bool = False,
     ) -> RankMathSyncResult:
         """Write approved Rank Math `meta` to an existing WP post and verify via `context=edit`."""
         filtered_meta = {
@@ -235,11 +236,19 @@ class RankMathAdapter:
                     f"{self.base_url}/wp-json/wp/v2/posts/{wp_post_id}",
                     json={"meta": filtered_meta},
                 )
-                if (
-                    write_resp.status_code == 400
-                    and rankmath_detected
-                    and _is_rest_meta_incompatibility(write_resp)
-                ):
+                if _is_rest_meta_incompatibility(write_resp):
+                    if not rankmath_api_available:
+                        return RankMathSyncResult(
+                            ok=False,
+                            verified=False,
+                            strategy_used=strategy_used,
+                            submitted_keys=submitted_keys,
+                            error_code="rankmath_meta_unwritable",
+                            message=(
+                                "WordPress rejected REST `meta` parameter and Rank Math API "
+                                "capability is not explicitly advertised/verified; failing closed."
+                            ),
+                        )
                     strategy_used = "rankmath_api"
                     write_resp = await self._post_update_meta(
                         client, wp_post_id=wp_post_id, meta=filtered_meta

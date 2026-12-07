@@ -1,13 +1,13 @@
 # CP04-PR4: Rank Math Synchronization — Technical Architecture & Design
 
-- **Status:** Proposed (Phase 1 Design for Product Owner Review)
+- **Status:** Approved and Implemented (CP04-PR4)
 - **Date:** 2026-12-06
-- **Branch Context:** `main` (post CP04-PR1 `8042131`, CP04-PR2 `a0bffb4`, CP04-PR3 `551c7f2`)
+- **Branch Context:** `feat/cp-04-rankmath-sync` (based on `main` `551c7f2`)
 - **Authoritative References:**
   - [content-production-cp04.md](content-production-cp04.md)
   - [ADR-003: Rank Math Metadata Retrieval Strategy](../adr/ADR-003-rankmath-metadata.md)
   - [ADR-006: WordPress SSRF & Outbound Network Isolation Policy](../adr/ADR-006-wordpress-ssrf-network-isolation.md)
-  - [ADR-007: Rank Math Metadata Write & Partial-Sync Strategy](../adr/ADR-007-rankmath-write-and-partial-sync.md) *(Proposed)*
+  - [ADR-007: Rank Math Metadata Write & Partial-Sync Strategy](../adr/ADR-007-rankmath-write-and-partial-sync.md) *(Accepted — Implemented in CP04-PR4)*
   - [ADR-008: Asynchronous Worker, Job Recovery & Idempotent Draft Creation](../adr/ADR-008-async-worker-and-idempotent-drafts.md)
 
 ---
@@ -78,7 +78,7 @@ Source of truth: `ArticleSeoEnrichment` (`seo_title`, `meta_description`, `focus
 | `rank_math_focus_keyword` | `focus_keyword`, `secondary_keywords_json` | `str`, comma-joined, primary first | `", ".join(dedup_nonempty)` | Normalized comma-separated list equality |
 | `rank_math_canonical_url` | `canonical_url` | `str \| None`, valid `http(s)` URL | Included only if non-empty | Exact `.strip()` equality (if sent) |
 | `rank_math_robots` | `robots_json` | `list[str]` (`index\|noindex`, `follow\|nofollow`) | `["index"\|"noindex", "follow"\|"nofollow"]` | Set equality on tokens (accepts WP `list[str]` or comma-joined `str`) |
-| `rank_math_schema_*` | `schema_json` | **Deferred / Optional** | Only if explicitly registered & writable in `OPTIONS` schema | Not required for V1 `synced` unless explicitly sent; `schema_json` remains canonical in ICPE |
+| `rank_math_schema_*` / `schema_json_ld` | `schema_json` | **Excluded in V1** | Not transferred in V1 | `schema_json` remains canonical in ICPE; never inject `<script type="application/ld+json">` into Gutenberg HTML |
 
 > **Note:** `rank_math_seo_score` is informational/computed by Rank Math and is **not** forced on write in V1.
 
@@ -91,8 +91,8 @@ Source of truth: `ArticleSeoEnrichment` (`seo_title`, `meta_description`, `focus
    - **Request:** `POST /wp-json/wp/v2/posts/{wp_post_id}` with `json={"meta": <core_meta_dict>}` (**omits** `status`, `title`, `content`, `slug`).
    - **Expected Response:** HTTP `200`, JSON post object.
    - **Read-Back:** `GET /wp-json/wp/v2/posts/{wp_post_id}?context=edit`.
-   - **Failure:** If `400`/`403` indicates meta is protected and `rankmath_detected` is `True`, fall back to Strategy 2 (`rankmath_api`); otherwise return failure (`partial_failure`).
-2. **Strategy 2 — `rankmath_api` (Secondary when `rankmath_advertised_mode == "rankmath_api"` or `rest_meta` rejected):**
+   - **Failure:** If WordPress explicitly reports REST `meta` registration incompatibility (`400 rest_invalid_param` on `meta`) **AND** Rank Math API capability is explicitly advertised or verified as available (`rankmath_api_available`), fall back to Strategy 2 (`rankmath_api`). Rank Math plugin detection alone (`rankmath_detected=True`), generic `400`, `401`/`403`, and `5xx`/timeouts **never** trigger fallback; fail closed to `partial_failure` (`partial_seo_failed`).
+2. **Strategy 2 — `rankmath_api` (When `rankmath_advertised_mode == "rankmath_api"`, or authorized fallback):**
    - **Preconditions:** `rankmath_detected` is `True`.
    - **Request:** `POST /wp-json/rankmath/v1/updateMeta` with `json={"objectType": "post", "objectID": int(wp_post_id), "meta": <core_meta_dict>}`.
    - **Expected Response:** HTTP `200` (e.g., `{"success": true}` or slug/array response).
@@ -138,8 +138,15 @@ Source of truth: `ArticleSeoEnrichment` (`seo_title`, `meta_description`, `focus
 
 ---
 
-## 9. Unresolved Decisions for Product Owner Approval
+## 9. Final Approved Decisions (CP04-PR4)
 
-1. **Rank Math Schema Meta (`rank_math_schema_*`) in V1:** Confirm whether V1 should transfer **only** the 5 core fields (`rank_math_title`, `rank_math_description`, `rank_math_focus_keyword`, `rank_math_canonical_url`, `rank_math_robots`) while keeping `schema_json` as ICPE's canonical reference (recommended, since Rank Math Pro vs Free serialize `rank_math_schema_*` differently and do not expose a stable REST schema contract).
-2. **`updateMeta` Without Read-Back Visibility:** Confirm that if a site uses `rankmath/v1/updateMeta` (where `GET /wp/v2/posts/{id}?context=edit` does not expose `rank_math_*` in `meta`), ICPE should **fail closed** to `partial_failure` / `partial_seo_failed` (keeping `rankmath_write_verified=False`) rather than trusting HTTP 200 from `updateMeta` alone.
-3. **`ADR-007` Acceptance:** Confirm readiness to promote [ADR-007](../adr/ADR-007-rankmath-write-and-partial-sync.md) from `Proposed` to `Accepted` upon CP04-PR4 implementation approval.
+1. **Five-Field V1 Metadata Scope:** V1 transfers only these five Rank Math core fields:
+   - `rank_math_title`
+   - `rank_math_description`
+   - `rank_math_focus_keyword`
+   - `rank_math_canonical_url`
+   - `rank_math_robots`
+2. **Schema Canonical Ownership:** `schema_json` remains canonical in ICPE. ICPE must never inject `<script type="application/ld+json">` into Gutenberg content and must not transfer `schema_json_ld` or `rank_math_schema_*` in V1.
+3. **Mandatory Authenticated Read-Back Verification:** A successful HTTP `200` response from `rankmath/v1/updateMeta` (or `rest_meta`) is not sufficient proof of persistence. Authenticated `GET /wp-json/wp/v2/posts/{id}?context=edit` read-back verification is mandatory; missing or mismatched fields result in `job.status = "partial_failure"` and `mapping.sync_status = "partial_seo_failed"`, and `rankmath_write_verified` remains `False` unless read-back verification succeeds.
+4. **Strict Fallback Authorization:** Fallback from `rest_meta` to `POST /wp-json/rankmath/v1/updateMeta` is allowed only when WordPress explicitly reports REST `meta` registration incompatibility (`400 rest_invalid_param` on `meta`) **and** Rank Math API availability is explicitly advertised or verified.
+5. **`ADR-007` Accepted:** [ADR-007](../adr/ADR-007-rankmath-write-and-partial-sync.md) is promoted to `Accepted (Implemented in CP04-PR4)`.
