@@ -223,6 +223,85 @@ class WpPublishService:
         await self._wakeup.publish_wakeup(job_id=job.id, tenant_id=tenant_id)
         return job
 
+    async def enqueue_seo_sync(
+        self,
+        db: AsyncSession,
+        *,
+        tenant_id: str,
+        project_id: str,
+        actor: str,
+    ) -> WordPressSyncJob:
+        """Enqueue or requeue a Rank Math SEO sync job for an already-mapped WordPress draft."""
+        project = await self._project_repo.get_project(
+            db, tenant_id=tenant_id, project_id=project_id
+        )
+        mapping = await self._sync_repo.get_mapping_by_project(
+            db, tenant_id=tenant_id, project_id=project_id
+        )
+        if mapping is None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="No WordPress draft mapping exists for this project; create a draft first.",
+            )
+
+        report = await self._preflight.run_preflight(db, tenant_id=tenant_id, project_id=project_id)
+        if (
+            not report.ok
+            or report.article_id is None
+            or report.article_version is None
+            or report.seo_enrichment_id is None
+            or report.seo_version is None
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={
+                    "message": "WordPress preflight failed; resolve blocking errors first.",
+                    "blocking_errors": [e.model_dump() for e in report.blocking_errors],
+                },
+            )
+
+        idempotency_key = self._sync_repo.compute_idempotency_key(
+            tenant_id=tenant_id,
+            site_id=project.site_id,
+            project_id=project.id,
+            article_id=report.article_id,
+            article_version=report.article_version,
+            seo_enrichment_id=report.seo_enrichment_id,
+            seo_version=report.seo_version,
+            job_type="retry_seo_sync",
+        )
+        existing_job = await self._sync_repo.get_job_by_idempotency_key(
+            db, tenant_id=tenant_id, idempotency_key=idempotency_key
+        )
+        if existing_job is not None:
+            if existing_job.status == "partial_failure":
+                updated = await self._sync_repo.requeue_job_for_retry(
+                    db, tenant_id=tenant_id, job=existing_job, actor=actor
+                )
+                await db.commit()
+                await self._wakeup.publish_wakeup(job_id=updated.id, tenant_id=tenant_id)
+                return updated
+            if existing_job.status not in ("cancelled", "failed"):
+                return existing_job
+
+        job = await self._sync_repo.create_job_with_dispatch(
+            db,
+            tenant_id=tenant_id,
+            site_id=project.site_id,
+            project_id=project.id,
+            article_id=report.article_id,
+            article_version=report.article_version,
+            seo_enrichment_id=report.seo_enrichment_id,
+            seo_version=report.seo_version,
+            idempotency_key=idempotency_key,
+            job_type="retry_seo_sync",
+            approved_by=actor,
+            wp_post_id=mapping.wp_post_id,
+        )
+        await db.commit()
+        await self._wakeup.publish_wakeup(job_id=job.id, tenant_id=tenant_id)
+        return job
+
     async def get_mapping(
         self,
         db: AsyncSession,
@@ -276,6 +355,8 @@ class WpPublishService:
                 status_code=status.HTTP_409_CONFLICT,
                 detail=f"Cannot retry job in status '{job.status}'.",
             )
+        if job.status == "partial_failure":
+            job.job_type = "retry_seo_sync"
         updated = await self._sync_repo.requeue_job_for_retry(
             db, tenant_id=tenant_id, job=job, actor=actor
         )
