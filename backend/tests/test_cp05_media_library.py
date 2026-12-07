@@ -185,6 +185,21 @@ def test_production_minio_and_media_settings_validation() -> None:
     with pytest.raises(ValueError, match="MEDIA_MAX_UPLOAD_BYTES"):
         Settings(_env_file=None, icpe_env="test", media_max_upload_bytes=20 * 1024 * 1024)
 
+    defaults = Settings(_env_file=None, icpe_env="test")
+    assert defaults.media_tenant_quota_bytes == 1_073_741_824
+    assert defaults.media_tenant_quota_count == 500
+
+    for bad_val in (0, -1):
+        with pytest.raises(ValueError, match="MEDIA_TENANT_QUOTA_BYTES"):
+            Settings(_env_file=None, icpe_env="test", media_tenant_quota_bytes=bad_val)
+        with pytest.raises(ValueError, match="MEDIA_TENANT_QUOTA_COUNT"):
+            Settings(_env_file=None, icpe_env="test", media_tenant_quota_count=bad_val)
+
+    with pytest.raises(ValueError):
+        Settings(_env_file=None, icpe_env="test", media_tenant_quota_bytes=None)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        Settings(_env_file=None, icpe_env="test", media_tenant_quota_count=None)  # type: ignore[arg-type]
+
 
 @pytest.mark.asyncio
 async def test_real_minio_private_bucket_and_presigned_get() -> None:
@@ -600,17 +615,36 @@ async def test_alembic_0010_cycle_rls_and_grants(test_db_url: str) -> None:
                         text("UPDATE media_audit_events SET action = 'tamper' WHERE id = 'mae_a'")
                     )
 
+            async with engine.begin() as conn:
+                await conn.execute(text("SET LOCAL ROLE icpe_app_runtime"))
+                await conn.execute(
+                    text("SELECT set_config('app.current_tenant_id', 'ten-a', true)")
+                )
+                with pytest.raises(ProgrammingError):
+                    await conn.execute(text("DELETE FROM media_audit_events WHERE id = 'mae_a'"))
+
+            async with engine.begin() as conn:
+                await conn.execute(text("SET LOCAL ROLE icpe_app_runtime"))
+                await conn.execute(
+                    text("SELECT set_config('app.current_tenant_id', 'ten-b', true)")
+                )
+                audit_b = (
+                    await conn.execute(text("SELECT count(*) FROM media_audit_events"))
+                ).scalar_one()
+                assert audit_b == 0
+
             # Audit retention: permanent asset purge must preserve media_audit_events
             async with engine.begin() as conn:
                 await conn.execute(text("DELETE FROM media_assets WHERE id = 'med_a'"))
-                audit_cnt = (
+                audit_row = (
                     await conn.execute(
                         text(
-                            "SELECT count(*) FROM media_audit_events WHERE media_asset_id = 'med_a'"
+                            "SELECT media_asset_id, tenant_id, action "
+                            "FROM media_audit_events WHERE id = 'mae_a'"
                         )
                     )
-                ).scalar_one()
-                assert audit_cnt == 1
+                ).one()
+                assert audit_row == ("med_a", "ten-a", "upload")
         finally:
             await engine.dispose()
     finally:
@@ -822,6 +856,26 @@ async def test_concurrent_uploads_cannot_exceed_tenant_quota(
     statuses = await asyncio.gather(*[_upload_unique(i) for i in range(4)])
     assert statuses.count(201) == 1
     assert statuses.count(409) == 3
+
+    # Deduplicated repeat in t1 succeeds without consuming additional quota;
+    # t2's quota is completely isolated from t1.
+    dup_png = _make_png_bytes(16, 16, (0, 10, 10))
+    t2 = f"ten-cquota2-{uuid.uuid4().hex[:6]}"
+    async with factory() as s:
+        s.add(Tenant(id=t2, name="Isolated Quota", status="active"))
+        await s.commit()
+
+    async with open_tenant_session(t1, session_factory=factory) as s:
+        dup_res = await svc.upload_asset(
+            s, tenant_id=t1, actor="ed-1", filename="dup.png", data=dup_png
+        )
+        assert dup_res.deduplicated is True
+
+    async with open_tenant_session(t2, session_factory=factory) as s:
+        t2_res = await svc.upload_asset(
+            s, tenant_id=t2, actor="ed-2", filename="t2.png", data=_make_png_bytes(19, 16)
+        )
+        assert t2_res.deduplicated is False
 
 
 @pytest.mark.asyncio

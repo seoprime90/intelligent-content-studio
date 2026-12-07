@@ -30,6 +30,8 @@
 | Soft-Delete Retention | `7 days` |
 | MinIO Bucket Policy | Private (no anonymous/public access) |
 | Presigned Preview URL TTL | Max `300 seconds` |
+| Tenant Storage Byte Quota | `1073741824` bytes (`1 GiB`, strictly positive) |
+| Tenant Active Asset Count Quota | `500` active assets (strictly positive) |
 
 ### 1.3 Deferred to V2
 - Remote URL image importing / sideloading (V1 accepts direct user uploads only).
@@ -97,7 +99,7 @@ All tenant-scoped tables inherit `TenantScopedMixin` + `TimestampMixin`, enforce
 5. **`wordpress_media_sync_jobs` & `wordpress_media_sync_dispatch`**
    - Logically separated WordPress media-upload queue (distinct from CP-04's `wordpress_sync_jobs` / `wordpress_sync_dispatch` draft-sync tables while sharing the same independent worker runtime, `FOR UPDATE SKIP LOCKED`, `fencing_token`, and `lease_expires_at`). Enforces `FORCE RLS`, composite FKs to `sites (id, tenant_id)` and `media_assets (id, tenant_id)`, and pairs with `wordpress_media_sync_dispatch` (composite FK `(job_id, tenant_id) -> wordpress_media_sync_jobs (id, tenant_id)`, no `icpe_mcp_readonly` grant). Updates `wordpress_media_mappings` after `context=edit` read-back verification.
 6. **`media_audit_events`**
-   - Append-only audit log (`SELECT, INSERT` only for `icpe_app_runtime`) with `FK (tenant_id) -> tenants (id) ON DELETE RESTRICT` (no cascade on `media_assets` so audit history survives permanent asset purges) recording `upload`, `process`, `metadata_update`, `wp_upload`, `archive`, `delete`.
+   - Append-only audit log (`SELECT, INSERT` only for `icpe_app_runtime`) with `FK (tenant_id) -> tenants (id) ON DELETE RESTRICT` (no FK or cascade on `media_assets`: `media_asset_id` is a historical identifier preserved unchanged when assets are permanently purged) recording `upload`, `process`, `metadata_update`, `wp_upload`, `archive`, `delete`.
 
 ---
 
@@ -107,7 +109,7 @@ All tenant-scoped tables inherit `TenantScopedMixin` + `TimestampMixin`, enforce
 - **Object Key Layout:**
   - Original: `tenants/{tenant_id}/assets/{media_asset_id}/original.{ext}`
   - Derived variants: `tenants/{tenant_id}/assets/{media_asset_id}/thumb.webp`, `tenants/{tenant_id}/assets/{media_asset_id}/web.webp`
-- **Access & Quotas:** Backend validates magic bytes, size (`<= 10 MB`), and tenant quota (serialized per tenant via `pg_advisory_xact_lock` with compensating MinIO cleanup on DB failure) before persisting; presigned `GET` URLs (`TTL <= 300s`) are minted only after `FORCE RLS` ownership verification.
+- **Access & Quotas:** Backend validates magic bytes, size (`<= 10 MB`), and tenant quotas (`1 GiB` / `500` active assets by default; `deleted_at IS NULL` assets count toward active quota, soft-deleted/archived assets are excluded, and deduplicated uploads do not re-consume quota). Concurrent uploads are serialized per tenant via `pg_advisory_xact_lock(hashtext('media_quota'), hashtext(:tid))` with compensating MinIO cleanup on DB failure; presigned `GET` URLs (`TTL <= 300s`) are minted only after `FORCE RLS` ownership verification.
 
 ---
 

@@ -209,8 +209,8 @@ class Settings(BaseSettings):
     media_presigned_url_ttl_seconds: int = 300
     media_soft_delete_retention_days: int = 7
     media_processing_max_concurrency: int = 4
-    media_tenant_quota_bytes: int | None = None
-    media_tenant_quota_count: int | None = None
+    media_tenant_quota_bytes: int = 1_073_741_824  # 1 GiB approved V1 default
+    media_tenant_quota_count: int = 500  # 500 active assets approved V1 default
 
     @model_validator(mode="after")
     def validate_production_security(self) -> Self:
@@ -248,6 +248,10 @@ class Settings(BaseSettings):
             raise ValueError("MEDIA_MAX_IMAGE_PIXELS must be between 1 and 25000000 pixels.")
         if self.media_soft_delete_retention_days < 1 or self.media_processing_max_concurrency < 1:
             raise ValueError("Invalid media retention or processing concurrency configuration.")
+        if self.media_tenant_quota_bytes < 1 or self.media_tenant_quota_count < 1:
+            raise ValueError(
+                "MEDIA_TENANT_QUOTA_BYTES and MEDIA_TENANT_QUOTA_COUNT must be strictly positive."
+            )
         endpoint = self.minio_endpoint.strip()
         if (
             not endpoint

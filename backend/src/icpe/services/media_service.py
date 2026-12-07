@@ -164,20 +164,14 @@ class MediaService:
         if existing is not None:
             return await self._to_read(db, tenant_id=tenant_id, asset=existing, deduplicated=True)
 
-        # Enforce configurable tenant quota policy.
+        # Enforce approved tenant-scoped quota policy (active assets only).
         used_bytes, used_count = await self._repo.get_tenant_usage_totals(db, tenant_id=tenant_id)
-        if (
-            self._settings.media_tenant_quota_bytes is not None
-            and used_bytes + len(data) > self._settings.media_tenant_quota_bytes
-        ):
+        if used_bytes + len(data) > self._settings.media_tenant_quota_bytes:
             raise HTTPException(
                 status_code=status.HTTP_413_CONTENT_TOO_LARGE,
                 detail="Tenant media storage byte quota exceeded.",
             )
-        if (
-            self._settings.media_tenant_quota_count is not None
-            and used_count + 1 > self._settings.media_tenant_quota_count
-        ):
+        if used_count + 1 > self._settings.media_tenant_quota_count:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
                 detail="Tenant media asset count quota exceeded.",
