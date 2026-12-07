@@ -1581,8 +1581,9 @@ async def test_minio_adapter_ambiguous_put_transport_error_cleanup_and_retry(
 
     worker = MediaProcessingWorker(session_factory=factory, storage=adapter, worker_id="w-sdk")
     assert await worker.process_job(tenant_id=t1, job_id=keep_job_id) is True
-    keep_web_key = ("icpe-media", f"tenants/{t1}/assets/{keep_asset.id}/web.webp")
-    keep_thumb_key = ("icpe-media", f"tenants/{t1}/assets/{keep_asset.id}/thumb.webp")
+    bucket = svc._settings.minio_bucket
+    keep_web_key = (bucket, f"tenants/{t1}/assets/{keep_asset.id}/web.webp")
+    keep_thumb_key = (bucket, f"tenants/{t1}/assets/{keep_asset.id}/thumb.webp")
     assert keep_web_key in objects and keep_thumb_key in objects
 
     # Now upload test asset and simulate ambiguous ReadTimeoutError after thumb.webp PUT
@@ -1598,8 +1599,8 @@ async def test_minio_adapter_ambiguous_put_transport_error_cleanup_and_retry(
         ).scalar_one()
 
     assert await worker.process_job(tenant_id=t1, job_id=job_id) is True
-    assert ("icpe-media", f"tenants/{t1}/assets/{asset.id}/web.webp") not in objects
-    assert ("icpe-media", f"tenants/{t1}/assets/{asset.id}/thumb.webp") not in objects
+    assert (bucket, f"tenants/{t1}/assets/{asset.id}/web.webp") not in objects
+    assert (bucket, f"tenants/{t1}/assets/{asset.id}/thumb.webp") not in objects
     assert keep_web_key in objects and keep_thumb_key in objects
 
     # Next attempt: simulate S3Error during cleanup -> incomplete cleanup reported accurately
