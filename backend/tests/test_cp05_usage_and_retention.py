@@ -732,3 +732,177 @@ async def test_retention_sweeper_failed_24h_deleted_7d_orphan_partial_failure_an
 
     # Tenant 2's recent soft-deleted asset and MinIO object remain completely untouched
     assert (bucket, f"tenants/{t2}/assets/{t2_asset.id}/original.png") in store._objects
+
+
+@pytest.mark.asyncio
+async def test_usage_registration_vs_sweeper_locking_race(
+    db_session: AsyncSession, db_engine: AsyncEngine
+) -> None:
+    factory = async_sessionmaker(bind=db_engine, expire_on_commit=False, autoflush=False)
+    store = InMemoryObjectStorage()
+    media_svc = MediaService(storage=store)
+    media_repo = MediaRepository()
+    art_repo = ArticleRepository()
+    now = datetime.now(UTC)
+    bucket = media_svc._settings.minio_bucket
+
+    t1 = f"ten-urace-{uuid.uuid4().hex[:6]}"
+    site1, proj1, brief1 = await _seed_project_and_brief(factory, tenant_id=t1, suffix=t1[-6:])
+
+    # Case 1: Usage registration wins FOR KEY SHARE first -> sweeper skips & never deletes MinIO
+    async with open_tenant_session(t1, session_factory=factory) as s:
+        a1 = await media_svc.upload_asset(
+            s, tenant_id=t1, actor="ed-1", filename="u1.png", data=_make_png(32, 32, (11, 22, 33))
+        )
+    worker = MediaProcessingWorker(session_factory=factory, storage=store)
+    assert await worker.poll_once() == 1
+
+    # Make a1 eligible for sweep (failed > 24h) while its MinIO objects exist
+    async with open_tenant_session(t1, session_factory=factory) as s:
+        a1_row = (await s.execute(select(MediaAsset).where(MediaAsset.id == a1.id))).scalar_one()
+        a1_row.status = "failed"
+        a1_row.updated_at = now - timedelta(hours=25)
+        await s.commit()
+
+    usage_locked = asyncio.Event()
+    allow_usage_commit = asyncio.Event()
+
+    async def _register_usage_tx() -> None:
+        blocks = [ImageBlock(media_asset_id=a1.id, alt="u1").model_dump()]
+        async with open_tenant_session(t1, session_factory=factory) as s:
+            art = await art_repo.create_article(
+                s,
+                tenant_id=t1,
+                project_id=proj1,
+                site_id=site1,
+                brief_id=brief1,
+                version=1,
+                title="U1",
+                slug="u1",
+                excerpt=None,
+                language="fa",
+                blocks_json=blocks,
+                serialized_html="<p>u1</p>",
+                word_count=1,
+                ai_provider_name=None,
+                ai_model_key=None,
+                ai_correlation_id=None,
+                input_tokens=None,
+                output_tokens=None,
+                measured_cost_usd=None,
+                estimated_cost_usd=None,
+                cost_basis="unknown",
+            )
+            await media_repo.sync_article_usages(
+                s,
+                tenant_id=t1,
+                project_id=proj1,
+                article_id=art.id,
+                article_version=1,
+                blocks_json=blocks,
+            )
+            usage_locked.set()
+            await asyncio.wait_for(allow_usage_commit.wait(), timeout=5.0)
+            await s.commit()
+
+    reg_task = asyncio.create_task(_register_usage_tx())
+    await asyncio.wait_for(usage_locked.wait(), timeout=5.0)
+
+    sweeper = MediaRetentionSweeper(session_factory=factory, storage=store, worker_id="sw-urace")
+    # While FOR KEY SHARE is held, sweeper skips the locked row
+    assert await sweeper.sweep_asset(tenant_id=t1, asset_id=a1.id, now=now) is False
+    allow_usage_commit.set()
+    await reg_task
+
+    # After commit, sweeper still refuses to purge because usage exists
+    assert await sweeper.sweep_once(now=now) == 0
+    assert (bucket, f"tenants/{t1}/assets/{a1.id}/original.png") in store._objects
+    assert (bucket, f"tenants/{t1}/assets/{a1.id}/web.webp") in store._objects
+    assert (bucket, f"tenants/{t1}/assets/{a1.id}/thumb.webp") in store._objects
+
+    # Case 2: Sweeper wins FOR UPDATE first -> usage registration waits and fails safely
+    async with open_tenant_session(t1, session_factory=factory) as s:
+        a2 = await media_svc.upload_asset(
+            s, tenant_id=t1, actor="ed-1", filename="u2.png", data=_make_png(34, 34, (44, 55, 66))
+        )
+    assert await worker.poll_once() == 1
+    async with open_tenant_session(t1, session_factory=factory) as s:
+        a2_row = (await s.execute(select(MediaAsset).where(MediaAsset.id == a2.id))).scalar_one()
+        a2_row.status = "failed"
+        a2_row.updated_at = now - timedelta(hours=25)
+        await s.commit()
+
+    sweep_claimed = asyncio.Event()
+    allow_sweep_commit = asyncio.Event()
+
+    async def _sweep_claim_tx() -> None:
+        async with open_tenant_session(t1, session_factory=factory) as s:
+            claimed = await media_repo.claim_asset_for_sweep(
+                s,
+                tenant_id=t1,
+                asset_id=a2.id,
+                lease_tag="sweep:race-2",
+                failed_cutoff=now - timedelta(hours=24),
+                deleted_cutoff=now - timedelta(days=7),
+                stale_deleting_cutoff=now - timedelta(seconds=120),
+                orphan_cutoff=now - timedelta(hours=24),
+                now=now,
+            )
+            assert claimed is not None
+            sweep_claimed.set()
+            await asyncio.wait_for(allow_sweep_commit.wait(), timeout=5.0)
+            await s.commit()
+
+    claim_task = asyncio.create_task(_sweep_claim_tx())
+    await asyncio.wait_for(sweep_claimed.wait(), timeout=5.0)
+
+    async def _attempt_usage_registration() -> bool:
+        blocks = [ImageBlock(media_asset_id=a2.id, alt="u2").model_dump()]
+        async with open_tenant_session(t1, session_factory=factory) as s:
+            try:
+                art = await art_repo.create_article(
+                    s,
+                    tenant_id=t1,
+                    project_id=proj1,
+                    site_id=site1,
+                    brief_id=brief1,
+                    version=2,
+                    title="U2",
+                    slug="u2",
+                    excerpt=None,
+                    language="fa",
+                    blocks_json=blocks,
+                    serialized_html="<p>u2</p>",
+                    word_count=1,
+                    ai_provider_name=None,
+                    ai_model_key=None,
+                    ai_correlation_id=None,
+                    input_tokens=None,
+                    output_tokens=None,
+                    measured_cost_usd=None,
+                    estimated_cost_usd=None,
+                    cost_basis="unknown",
+                )
+                await media_repo.sync_article_usages(
+                    s,
+                    tenant_id=t1,
+                    project_id=proj1,
+                    article_id=art.id,
+                    article_version=2,
+                    blocks_json=blocks,
+                )
+                await s.commit()
+                return True
+            except ValidationConflictError:
+                await s.rollback()
+                return False
+
+    reg2_task = asyncio.create_task(_attempt_usage_registration())
+    await asyncio.sleep(0.05)
+    assert not reg2_task.done()  # Blocked on sweeper's FOR UPDATE lock
+    allow_sweep_commit.set()
+    await claim_task
+    assert await reg2_task is False
+
+    async with open_tenant_session(t1, session_factory=factory) as s:
+        assert await media_repo.count_all_usages(s, tenant_id=t1, asset_id=a2.id) == 0

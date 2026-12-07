@@ -550,20 +550,23 @@ class MediaRepository:
             return 0
 
         distinct_ids = sorted({mid for _, mid in refs})
-        found_rows = (
-            (
-                await db.execute(
-                    select(MediaAsset.id).where(
-                        MediaAsset.tenant_id == tenant_id,
-                        MediaAsset.id.in_(distinct_ids),
-                        MediaAsset.deleted_at.is_(None),
-                        MediaAsset.status != "deleting",
-                    )
-                )
+        dialect = db.bind.dialect.name if db.bind is not None else ""
+        # Lock referenced MediaAsset rows in deterministic id order with FOR KEY SHARE so
+        # concurrent usage registrations do not block each other while serializing against
+        # MediaRetentionSweeper's FOR UPDATE claim.
+        lock_stmt = (
+            select(MediaAsset.id)
+            .where(
+                MediaAsset.tenant_id == tenant_id,
+                MediaAsset.id.in_(distinct_ids),
+                MediaAsset.deleted_at.is_(None),
+                MediaAsset.status != "deleting",
             )
-            .scalars()
-            .all()
+            .order_by(MediaAsset.id.asc())
         )
+        if dialect == "postgresql":
+            lock_stmt = lock_stmt.with_for_update(key_share=True)
+        found_rows = (await db.execute(lock_stmt)).scalars().all()
         found_set = set(found_rows)
         missing = [mid for mid in distinct_ids if mid not in found_set]
         if missing:
