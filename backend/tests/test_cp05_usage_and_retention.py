@@ -906,3 +906,178 @@ async def test_usage_registration_vs_sweeper_locking_race(
 
     async with open_tenant_session(t1, session_factory=factory) as s:
         assert await media_repo.count_all_usages(s, tenant_id=t1, asset_id=a2.id) == 0
+
+
+@pytest.mark.asyncio
+async def test_expired_processing_worker_vs_sweeper_race_and_legitimate_retry(
+    db_session: AsyncSession, db_engine: AsyncEngine
+) -> None:
+    from icpe.db.media_models import MediaProcessingJob
+
+    worker_started = asyncio.Event()
+    allow_worker_continue = asyncio.Event()
+
+    class CoordinatedRaceStorage(InMemoryObjectStorage):
+        def __init__(self) -> None:
+            super().__init__()
+            self.pause_first_get = True
+            self.fail_orig_delete_once = True
+            self.fail_first_put_web_once = False
+
+        async def get_bytes(self, *, bucket: str, object_key: str) -> bytes:
+            data = await super().get_bytes(bucket=bucket, object_key=object_key)
+            if self.pause_first_get:
+                self.pause_first_get = False
+                worker_started.set()
+                await asyncio.wait_for(allow_worker_continue.wait(), timeout=5.0)
+            return data
+
+        async def put_bytes(
+            self, *, bucket: str, object_key: str, data: bytes, content_type: str
+        ) -> int:
+            if self.fail_first_put_web_once and object_key.endswith("/web.webp"):
+                self.fail_first_put_web_once = False
+                raise ObjectStorageError("transient put failure for retry test")
+            return await super().put_bytes(
+                bucket=bucket, object_key=object_key, data=data, content_type=content_type
+            )
+
+        async def delete_object(self, *, bucket: str, object_key: str) -> None:
+            if self.fail_orig_delete_once and object_key.endswith("/original.png"):
+                self.fail_orig_delete_once = False
+                raise ObjectStorageError("partial delete failure on original")
+            await super().delete_object(bucket=bucket, object_key=object_key)
+
+    factory = async_sessionmaker(bind=db_engine, expire_on_commit=False, autoflush=False)
+    store = CoordinatedRaceStorage()
+    media_svc = MediaService(storage=store)
+    media_repo = MediaRepository()
+    now = datetime.now(UTC)
+    bucket = media_svc._settings.minio_bucket
+
+    t1 = f"ten-wswrace-{uuid.uuid4().hex[:6]}"
+    async with factory() as s:
+        s.add(Tenant(id=t1, name="Worker Sweeper Race", status="active"))
+        await s.commit()
+
+    async with open_tenant_session(t1, session_factory=factory) as s:
+        a1 = await media_svc.upload_asset(
+            s, tenant_id=t1, actor="ed-1", filename="ws1.png", data=_make_png(32, 32, (12, 34, 56))
+        )
+        j1_id = (
+            await s.execute(
+                select(MediaProcessingJob.id).where(MediaProcessingJob.media_asset_id == a1.id)
+            )
+        ).scalar_one()
+
+    worker = MediaProcessingWorker(session_factory=factory, storage=store, worker_id="w-stale")
+    worker_task = asyncio.create_task(worker.process_job(tenant_id=t1, job_id=j1_id))
+    await asyncio.wait_for(worker_started.wait(), timeout=5.0)
+
+    # Simulate worker lease expiry + >24h orphan age while worker is paused in processing
+    async with open_tenant_session(t1, session_factory=factory) as s:
+        j_row = (
+            await s.execute(select(MediaProcessingJob).where(MediaProcessingJob.id == j1_id))
+        ).scalar_one()
+        a_row = (await s.execute(select(MediaAsset).where(MediaAsset.id == a1.id))).scalar_one()
+        j_row.lease_expires_at = now - timedelta(seconds=10)
+        a_row.updated_at = now - timedelta(hours=25)
+        await s.commit()
+
+    # Sweeper claims asset, fences expired job, and hits partial MinIO delete failure on original
+    sweeper = MediaRetentionSweeper(session_factory=factory, storage=store, worker_id="sw-ws")
+    assert await sweeper.sweep_asset(tenant_id=t1, asset_id=a1.id, now=now) is False
+
+    async with open_tenant_session(t1, session_factory=factory) as s:
+        a_row = (await s.execute(select(MediaAsset).where(MediaAsset.id == a1.id))).scalar_one()
+        j_row = (
+            await s.execute(select(MediaProcessingJob).where(MediaProcessingJob.id == j1_id))
+        ).scalar_one()
+        assert a_row.status == "deleting"
+        assert j_row.status == "failed"
+        assert j_row.error_code == "sweeper_claimed"
+        assert int(j_row.fencing_token) == 2
+
+    # Release stale worker: it must NOT write derived objects or overwrite status="deleting"
+    allow_worker_continue.set()
+    assert await worker_task is False
+    assert (bucket, f"tenants/{t1}/assets/{a1.id}/web.webp") not in store._objects
+    assert (bucket, f"tenants/{t1}/assets/{a1.id}/thumb.webp") not in store._objects
+
+    # Explicit repository guards: complete/fail cannot transition deleting -> ready/failed
+    async with open_tenant_session(t1, session_factory=factory) as s:
+        assert (
+            await media_repo.complete_processing_job(
+                s,
+                tenant_id=t1,
+                job_id=j1_id,
+                media_asset_id=a1.id,
+                fencing_token=1,
+                variants_json={},
+                derived_byte_size=0,
+                width=32,
+                height=32,
+            )
+            is False
+        )
+        assert (
+            await media_repo.fail_processing_job(
+                s,
+                tenant_id=t1,
+                job_id=j1_id,
+                media_asset_id=a1.id,
+                fencing_token=1,
+                attempt_count=1,
+                max_attempts=3,
+                error_code="x",
+                error_message="x",
+                retryable=False,
+            )
+            is False
+        )
+        await s.rollback()
+
+    async with open_tenant_session(t1, session_factory=factory) as s:
+        a_row = (await s.execute(select(MediaAsset).where(MediaAsset.id == a1.id))).scalar_one()
+        assert a_row.status == "deleting"
+
+    # Sweeper retries after lease expiry and completes permanent purge cleanly
+    assert (
+        await sweeper.sweep_asset(tenant_id=t1, asset_id=a1.id, now=now + timedelta(seconds=130))
+        is True
+    )
+    assert (bucket, f"tenants/{t1}/assets/{a1.id}/original.png") not in store._objects
+    assert (bucket, f"tenants/{t1}/assets/{a1.id}/web.webp") not in store._objects
+    assert (bucket, f"tenants/{t1}/assets/{a1.id}/thumb.webp") not in store._objects
+
+    # Legitimate retry with newer fencing_token still succeeds when asset is NOT deleting
+    store.fail_first_put_web_once = True
+    async with open_tenant_session(t1, session_factory=factory) as s:
+        a2 = await media_svc.upload_asset(
+            s, tenant_id=t1, actor="ed-1", filename="ws2.png", data=_make_png(34, 34, (78, 90, 12))
+        )
+        j2_id = (
+            await s.execute(
+                select(MediaProcessingJob.id).where(MediaProcessingJob.media_asset_id == a2.id)
+            )
+        ).scalar_one()
+
+    assert await worker.process_job(tenant_id=t1, job_id=j2_id) is True
+    async with open_tenant_session(t1, session_factory=factory) as s:
+        j2_row = (
+            await s.execute(select(MediaProcessingJob).where(MediaProcessingJob.id == j2_id))
+        ).scalar_one()
+        assert j2_row.status == "queued"
+        assert int(j2_row.fencing_token) == 1
+        j2_row.next_retry_at = None
+        await s.commit()
+
+    assert await worker.process_job(tenant_id=t1, job_id=j2_id) is True
+    async with open_tenant_session(t1, session_factory=factory) as s:
+        j2_row = (
+            await s.execute(select(MediaProcessingJob).where(MediaProcessingJob.id == j2_id))
+        ).scalar_one()
+        a2_row = (await s.execute(select(MediaAsset).where(MediaAsset.id == a2.id))).scalar_one()
+        assert j2_row.status == "completed"
+        assert int(j2_row.fencing_token) == 2
+        assert a2_row.status == "ready"

@@ -321,6 +321,7 @@ class MediaRepository:
             .where(
                 MediaProcessingJob.id == job_id,
                 MediaProcessingJob.tenant_id == tenant_id,
+                MediaProcessingJob.status == "running",
                 MediaProcessingJob.fencing_token == fencing_token,
             )
             .values(
@@ -333,9 +334,14 @@ class MediaRepository:
         if int(getattr(res, "rowcount", 0) or 0) == 0:
             return False
 
-        await db.execute(
+        asset_res = await db.execute(
             update(MediaAsset)
-            .where(MediaAsset.id == media_asset_id, MediaAsset.tenant_id == tenant_id)
+            .where(
+                MediaAsset.id == media_asset_id,
+                MediaAsset.tenant_id == tenant_id,
+                MediaAsset.deleted_at.is_(None),
+                MediaAsset.status != "deleting",
+            )
             .values(
                 status="ready",
                 width=width,
@@ -347,6 +353,8 @@ class MediaRepository:
                 updated_at=ts,
             )
         )
+        if int(getattr(asset_res, "rowcount", 0) or 0) == 0:
+            return False
         await db.execute(
             update(MediaProcessingDispatch)
             .where(MediaProcessingDispatch.job_id == job_id)
@@ -379,6 +387,7 @@ class MediaRepository:
             .where(
                 MediaProcessingJob.id == job_id,
                 MediaProcessingJob.tenant_id == tenant_id,
+                MediaProcessingJob.status == "running",
                 MediaProcessingJob.fencing_token == fencing_token,
             )
             .values(
@@ -397,7 +406,12 @@ class MediaRepository:
         if not should_retry:
             await db.execute(
                 update(MediaAsset)
-                .where(MediaAsset.id == media_asset_id, MediaAsset.tenant_id == tenant_id)
+                .where(
+                    MediaAsset.id == media_asset_id,
+                    MediaAsset.tenant_id == tenant_id,
+                    MediaAsset.deleted_at.is_(None),
+                    MediaAsset.status != "deleting",
+                )
                 .values(
                     status="failed",
                     error_code=error_code,
@@ -776,6 +790,48 @@ class MediaRepository:
         asset.error_code = lease_tag
         asset.error_message = None
         asset.updated_at = ts
+
+        # Fence and invalidate any non-terminal processing jobs on this asset (whose leases
+        # have already expired) so a stale worker cannot complete, fail, or write objects.
+        fenced_job_ids = list(
+            (
+                await db.execute(
+                    select(MediaProcessingJob.id).where(
+                        MediaProcessingJob.tenant_id == tenant_id,
+                        MediaProcessingJob.media_asset_id == asset.id,
+                        MediaProcessingJob.status.in_(("queued", "running")),
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        if fenced_job_ids:
+            await db.execute(
+                update(MediaProcessingJob)
+                .where(
+                    MediaProcessingJob.tenant_id == tenant_id,
+                    MediaProcessingJob.id.in_(fenced_job_ids),
+                )
+                .values(
+                    status="failed",
+                    fencing_token=MediaProcessingJob.fencing_token + 1,
+                    lease_expires_at=None,
+                    error_code="sweeper_claimed",
+                    error_message="Asset claimed for retention sweep.",
+                    completed_at=ts,
+                    updated_at=ts,
+                )
+            )
+            await db.execute(
+                update(MediaProcessingDispatch)
+                .where(
+                    MediaProcessingDispatch.tenant_id == tenant_id,
+                    MediaProcessingDispatch.job_id.in_(fenced_job_ids),
+                )
+                .values(status="done", lease_expires_at=None)
+            )
+
         await db.flush()
         return asset, keys, prev_status
 

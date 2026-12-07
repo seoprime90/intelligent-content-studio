@@ -412,7 +412,10 @@ class MediaProcessingWorker:
             _, asset = await self._repo.get_job_and_asset_for_processing(
                 db, tenant_id=tenant_id, job_id=job_id, media_asset_id=asset_id
             )
-            if asset is None or asset.deleted_at is not None:
+            if asset is None or asset.status == "deleting":
+                await db.rollback()
+                return False
+            if asset.deleted_at is not None:
                 await self._repo.fail_processing_job(
                     db,
                     tenant_id=tenant_id,
@@ -503,7 +506,10 @@ class MediaProcessingWorker:
                 await db.rollback()
                 return False
 
-            if current_asset is None or current_asset.deleted_at is not None:
+            if current_asset is None or current_asset.status == "deleting":
+                await db.rollback()
+                return False
+            if current_asset.deleted_at is not None:
                 await self._repo.fail_processing_job(
                     db,
                     tenant_id=tenant_id,
