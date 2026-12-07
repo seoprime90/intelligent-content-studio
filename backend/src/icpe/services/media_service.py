@@ -185,15 +185,14 @@ class MediaService:
         )
         safe_filename = Path(filename or f"upload.{ext}").name[:255]
 
-        await self._storage.put_bytes(
-            bucket=bucket,
-            object_key=object_key,
-            data=data,
-            content_type=mime_type,
-        )
         uploaded_object_key: str | None = object_key
-
         try:
+            await self._storage.put_bytes(
+                bucket=bucket,
+                object_key=object_key,
+                data=data,
+                content_type=mime_type,
+            )
             asset, created_new = await self._repo.create_asset_idempotent(
                 db,
                 asset_id=asset_id,
@@ -284,9 +283,7 @@ class MediaService:
         return MediaAssetListResponse(items=items, total=total, limit=limit, offset=offset)
 
     async def get_asset(self, db: AsyncSession, *, tenant_id: str, asset_id: str) -> MediaAssetRead:
-        asset = await self._repo.get_asset(
-            db, tenant_id=tenant_id, asset_id=asset_id, for_update=True
-        )
+        asset = await self._repo.get_asset(db, tenant_id=tenant_id, asset_id=asset_id)
         return await self._to_read(db, tenant_id=tenant_id, asset=asset)
 
     async def update_asset(

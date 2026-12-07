@@ -1408,3 +1408,273 @@ async def test_ambiguous_minio_put_cleanup_retry_and_quota_consistency(
         assert a_row.derived_byte_size == expected_derived
         used_bytes, _ = await repo.get_tenant_usage_totals(s, tenant_id=t1)
         assert used_bytes == len(png) + expected_derived
+
+
+@pytest.mark.asyncio
+async def test_minio_object_storage_normalizes_sdk_and_transport_errors() -> None:
+    from types import SimpleNamespace
+
+    from minio.error import S3Error
+    from urllib3.exceptions import ReadTimeoutError
+
+    from icpe.integrations.object_storage import MinioObjectStorage, ObjectStorageError
+
+    timeout_err = ReadTimeoutError(None, "/icpe-media/obj", "read timed out")  # type: ignore[arg-type]
+    s3_err = S3Error(
+        code="InternalError",
+        message="s3 internal error",
+        resource="/icpe-media/obj",
+        request_id="req-1",
+        host_id="host-1",
+        response=SimpleNamespace(status=500),  # type: ignore[arg-type]
+    )
+    assert not isinstance(timeout_err, (OSError, RuntimeError))
+    assert not isinstance(s3_err, (OSError, RuntimeError))
+
+    class FailingMinioClient:
+        def __init__(self, exc: BaseException) -> None:
+            self._exc = exc
+
+        def put_object(self, **_kw: object) -> None:
+            raise self._exc
+
+        def get_object(self, *_args: object) -> object:
+            raise self._exc
+
+        def remove_object(self, *_args: object) -> None:
+            raise self._exc
+
+        def stat_object(self, *_args: object) -> object:
+            raise self._exc
+
+        def presigned_get_object(self, **_kw: object) -> str:
+            raise self._exc
+
+    key = "tenants/t1/assets/med1/original.png"
+
+    for raw_err in (timeout_err, s3_err):
+        adapter = MinioObjectStorage(endpoint="localhost:9000", access_key="a", secret_key="b")
+        adapter._build_client = lambda e=raw_err: FailingMinioClient(e)  # type: ignore[method-assign]
+
+        with pytest.raises(ObjectStorageError) as put_exc:
+            await adapter.put_bytes(
+                bucket="icpe-media", object_key=key, data=b"x", content_type="image/png"
+            )
+        assert put_exc.value.__cause__ is raw_err
+
+        with pytest.raises(ObjectStorageError) as get_exc:
+            await adapter.get_bytes(bucket="icpe-media", object_key=key)
+        assert get_exc.value.__cause__ is raw_err
+
+        with pytest.raises(ObjectStorageError) as del_exc:
+            await adapter.delete_object(bucket="icpe-media", object_key=key)
+        assert del_exc.value.__cause__ is raw_err
+
+        with pytest.raises(ObjectStorageError) as stat_exc:
+            await adapter.object_exists(bucket="icpe-media", object_key=key)
+        assert stat_exc.value.__cause__ is raw_err
+
+        with pytest.raises(ObjectStorageError) as pre_exc:
+            await adapter.presign_get(bucket="icpe-media", object_key=key, ttl_seconds=60)
+        assert pre_exc.value.__cause__ is raw_err
+
+    # asyncio.CancelledError must never be swallowed
+    cancel_adapter = MinioObjectStorage(endpoint="localhost:9000", access_key="a", secret_key="b")
+    cancel_adapter._build_client = lambda: FailingMinioClient(asyncio.CancelledError())  # type: ignore[method-assign]
+    with pytest.raises(asyncio.CancelledError):
+        await cancel_adapter.put_bytes(
+            bucket="icpe-media", object_key=key, data=b"x", content_type="image/png"
+        )
+
+
+@pytest.mark.asyncio
+async def test_minio_adapter_ambiguous_put_transport_error_cleanup_and_retry(
+    db_session: AsyncSession, db_engine: AsyncEngine
+) -> None:
+    from types import SimpleNamespace
+
+    from minio.error import S3Error
+    from urllib3.exceptions import ReadTimeoutError
+
+    from icpe.integrations.object_storage import MinioObjectStorage
+    from icpe.services.media_service import MediaService
+
+    objects: dict[tuple[str, str], bytes] = {}
+    state = {"fail_thumb_put_once": True, "fail_thumb_del_once": False}
+
+    class MockResp:
+        def __init__(self, payload: bytes) -> None:
+            self._payload = payload
+
+        def read(self) -> bytes:
+            return self._payload
+
+        def close(self) -> None:
+            return None
+
+        def release_conn(self) -> None:
+            return None
+
+    class MockMinioClient:
+        def put_object(
+            self,
+            *,
+            bucket_name: str,
+            object_name: str,
+            data: object,
+            length: int,
+            content_type: str,
+        ) -> None:
+            raw = data.read(length)  # type: ignore[attr-defined]
+            objects[(bucket_name, object_name)] = raw
+            if state["fail_thumb_put_once"] and object_name.endswith("/thumb.webp"):
+                state["fail_thumb_put_once"] = False
+                raise ReadTimeoutError(None, object_name, "ambiguous transport timeout")  # type: ignore[arg-type]
+
+        def get_object(self, bucket_name: str, object_name: str) -> MockResp:
+            return MockResp(objects[(bucket_name, object_name)])
+
+        def remove_object(self, bucket_name: str, object_name: str) -> None:
+            if state["fail_thumb_del_once"] and object_name.endswith("/thumb.webp"):
+                state["fail_thumb_del_once"] = False
+                raise S3Error(
+                    code="InternalError",
+                    message="delete failed",
+                    resource=object_name,
+                    request_id="req-del",
+                    host_id="host-1",
+                    response=SimpleNamespace(status=500),  # type: ignore[arg-type]
+                )
+            objects.pop((bucket_name, object_name), None)
+
+        def presigned_get_object(
+            self, *, bucket_name: str, object_name: str, expires: object
+        ) -> str:
+            return f"https://minio-test.local/{bucket_name}/{object_name}"
+
+    adapter = MinioObjectStorage(endpoint="localhost:9000", access_key="a", secret_key="b")
+    adapter._build_client = lambda: MockMinioClient()  # type: ignore[method-assign]
+
+    factory = async_sessionmaker(bind=db_engine, expire_on_commit=False, autoflush=False)
+    repo = MediaRepository()
+    t1 = f"ten-minio-sdk-{uuid.uuid4().hex[:6]}"
+    async with factory() as s:
+        s.add(Tenant(id=t1, name="SDK Norm", status="active"))
+        await s.commit()
+
+    # Upload and process a committed canonical asset first to verify it is never deleted
+    svc = MediaService(storage=adapter)
+    png_keep = _make_png_bytes(32, 32, (20, 40, 60))
+    png_test = _make_png_bytes(44, 44, (120, 140, 160))
+    state["fail_thumb_put_once"] = False
+    async with open_tenant_session(t1, session_factory=factory) as s:
+        keep_asset = await svc.upload_asset(
+            s, tenant_id=t1, actor="ed-1", filename="keep.png", data=png_keep
+        )
+        keep_job_id = (
+            await s.execute(
+                select(MediaProcessingJob.id).where(
+                    MediaProcessingJob.media_asset_id == keep_asset.id
+                )
+            )
+        ).scalar_one()
+
+    worker = MediaProcessingWorker(session_factory=factory, storage=adapter, worker_id="w-sdk")
+    assert await worker.process_job(tenant_id=t1, job_id=keep_job_id) is True
+    keep_web_key = ("icpe-media", f"tenants/{t1}/assets/{keep_asset.id}/web.webp")
+    keep_thumb_key = ("icpe-media", f"tenants/{t1}/assets/{keep_asset.id}/thumb.webp")
+    assert keep_web_key in objects and keep_thumb_key in objects
+
+    # Now upload test asset and simulate ambiguous ReadTimeoutError after thumb.webp PUT
+    state["fail_thumb_put_once"] = True
+    async with open_tenant_session(t1, session_factory=factory) as s:
+        asset = await svc.upload_asset(
+            s, tenant_id=t1, actor="ed-1", filename="sdk.png", data=png_test
+        )
+        job_id = (
+            await s.execute(
+                select(MediaProcessingJob.id).where(MediaProcessingJob.media_asset_id == asset.id)
+            )
+        ).scalar_one()
+
+    assert await worker.process_job(tenant_id=t1, job_id=job_id) is True
+    assert ("icpe-media", f"tenants/{t1}/assets/{asset.id}/web.webp") not in objects
+    assert ("icpe-media", f"tenants/{t1}/assets/{asset.id}/thumb.webp") not in objects
+    assert keep_web_key in objects and keep_thumb_key in objects
+
+    # Next attempt: simulate S3Error during cleanup -> incomplete cleanup reported accurately
+    async with open_tenant_session(t1, session_factory=factory) as s:
+        j_row = (
+            await s.execute(select(MediaProcessingJob).where(MediaProcessingJob.id == job_id))
+        ).scalar_one()
+        assert j_row.status == "queued"
+        state["fail_thumb_put_once"] = True
+        state["fail_thumb_del_once"] = True
+        j_row.next_retry_at = None
+        await s.commit()
+
+    assert await worker.process_job(tenant_id=t1, job_id=job_id) is True
+    async with open_tenant_session(t1, session_factory=factory) as s:
+        j_row = (
+            await s.execute(select(MediaProcessingJob).where(MediaProcessingJob.id == job_id))
+        ).scalar_one()
+        assert "cleanup incomplete" in (j_row.error_message or "")
+        j_row.next_retry_at = None
+        await s.commit()
+
+    # Final retry succeeds cleanly with accurate quota accounting
+    assert await worker.process_job(tenant_id=t1, job_id=job_id) is True
+    async with open_tenant_session(t1, session_factory=factory) as s:
+        keep_row = await repo.get_asset(s, tenant_id=t1, asset_id=keep_asset.id)
+        test_row = await repo.get_asset(s, tenant_id=t1, asset_id=asset.id)
+        assert test_row.status == "ready"
+        used_bytes, used_count = await repo.get_tenant_usage_totals(s, tenant_id=t1)
+        assert used_count == 2
+        assert used_bytes == (
+            len(png_keep) + keep_row.derived_byte_size + len(png_test) + test_row.derived_byte_size
+        )
+
+
+@pytest.mark.asyncio
+async def test_upload_ambiguous_original_put_cleans_up_orphan(
+    db_session: AsyncSession, db_engine: AsyncEngine
+) -> None:
+    from urllib3.exceptions import ReadTimeoutError
+
+    from icpe.integrations.object_storage import MinioObjectStorage, ObjectStorageError
+    from icpe.services.media_service import MediaService
+
+    objects: dict[tuple[str, str], bytes] = {}
+
+    class AmbiguousOriginalClient:
+        def put_object(
+            self,
+            *,
+            bucket_name: str,
+            object_name: str,
+            data: object,
+            length: int,
+            content_type: str,
+        ) -> None:
+            objects[(bucket_name, object_name)] = data.read(length)  # type: ignore[attr-defined]
+            raise ReadTimeoutError(None, object_name, "timeout after storing original")  # type: ignore[arg-type]
+
+        def remove_object(self, bucket_name: str, object_name: str) -> None:
+            objects.pop((bucket_name, object_name), None)
+
+    adapter = MinioObjectStorage(endpoint="localhost:9000", access_key="a", secret_key="b")
+    adapter._build_client = lambda: AmbiguousOriginalClient()  # type: ignore[method-assign]
+
+    factory = async_sessionmaker(bind=db_engine, expire_on_commit=False, autoflush=False)
+    t1 = f"ten-origamb-{uuid.uuid4().hex[:6]}"
+    async with factory() as s:
+        s.add(Tenant(id=t1, name="Orig Ambig", status="active"))
+        await s.commit()
+
+    svc = MediaService(storage=adapter)
+    png = _make_png_bytes(32, 32, (80, 90, 100))
+    async with open_tenant_session(t1, session_factory=factory) as s:
+        with pytest.raises(ObjectStorageError):
+            await svc.upload_asset(s, tenant_id=t1, actor="ed-1", filename="orig.png", data=png)
+
+    assert objects == {}

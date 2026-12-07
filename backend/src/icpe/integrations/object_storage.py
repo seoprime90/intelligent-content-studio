@@ -5,13 +5,16 @@ from __future__ import annotations
 import asyncio
 import io
 import json
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import timedelta
-from typing import Protocol
+from typing import Protocol, TypeVar
 from urllib.parse import urlencode
 
 from minio import Minio
 from minio.error import S3Error
+
+T = TypeVar("T")
 
 MAX_PRESIGNED_TTL_SECONDS = 300
 
@@ -108,13 +111,21 @@ class MinioObjectStorage:
             region=self.region,
         )
 
+    async def _run_op(self, op_name: str, fn: Callable[[], T]) -> T:
+        try:
+            return await asyncio.to_thread(fn)
+        except ObjectStorageError:
+            raise
+        except Exception as exc:
+            raise ObjectStorageError(f"MinIO {op_name} failed: {exc}") from exc
+
     async def ensure_private_bucket(self, bucket: str) -> None:
         """Idempotently ensure the target bucket exists and remains private."""
 
         def _op() -> None:
             ensure_private_bucket(self._build_client(), bucket=bucket, region=self.region)
 
-        await asyncio.to_thread(_op)
+        await self._run_op("ensure_private_bucket", _op)
 
     async def put_bytes(
         self,
@@ -138,7 +149,7 @@ class MinioObjectStorage:
             )
             return len(data)
 
-        return await asyncio.to_thread(_op)
+        return await self._run_op("put_bytes", _op)
 
     async def get_bytes(self, *, bucket: str, object_key: str) -> bytes:
         key = validate_tenant_object_key(object_key)
@@ -152,7 +163,7 @@ class MinioObjectStorage:
                 resp.close()
                 resp.release_conn()
 
-        return await asyncio.to_thread(_op)
+        return await self._run_op("get_bytes", _op)
 
     async def delete_object(self, *, bucket: str, object_key: str) -> None:
         key = validate_tenant_object_key(object_key)
@@ -161,7 +172,7 @@ class MinioObjectStorage:
             client = self._build_client()
             client.remove_object(bucket, key)
 
-        await asyncio.to_thread(_op)
+        await self._run_op("delete_object", _op)
 
     async def object_exists(self, *, bucket: str, object_key: str) -> bool:
         key = validate_tenant_object_key(object_key)
@@ -176,7 +187,7 @@ class MinioObjectStorage:
                     return False
                 raise
 
-        return await asyncio.to_thread(_op)
+        return await self._run_op("object_exists", _op)
 
     async def presign_get(
         self,
@@ -199,7 +210,7 @@ class MinioObjectStorage:
                 expires=timedelta(seconds=ttl_seconds),
             )
 
-        return await asyncio.to_thread(_op)
+        return await self._run_op("presign_get", _op)
 
 
 class InMemoryObjectStorage:
