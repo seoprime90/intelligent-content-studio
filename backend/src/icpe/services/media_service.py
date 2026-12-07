@@ -739,8 +739,5 @@ class MediaRetentionSweeper:
                     "purged_keys": keys_to_delete,
                 },
             )
-            if purged:
-                await db.commit()
-            else:
-                await db.rollback()
+            await db.commit()
             return purged

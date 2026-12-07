@@ -481,12 +481,16 @@ class MediaRepository:
         )
         return rows, total
 
-    async def count_active_usages(self, db: AsyncSession, *, tenant_id: str, asset_id: str) -> int:
+    async def count_all_usages(self, db: AsyncSession, *, tenant_id: str, asset_id: str) -> int:
+        """Count all `media_asset_usages` rows (active, approved, and historical)."""
         stmt = select(func.count(MediaAssetUsage.id)).where(
             MediaAssetUsage.tenant_id == tenant_id,
             MediaAssetUsage.media_asset_id == asset_id,
         )
         return int((await db.execute(stmt)).scalar_one() or 0)
+
+    async def count_active_usages(self, db: AsyncSession, *, tenant_id: str, asset_id: str) -> int:
+        return await self.count_all_usages(db, tenant_id=tenant_id, asset_id=asset_id)
 
     async def count_protected_usages(
         self, db: AsyncSession, *, tenant_id: str, asset_id: str
@@ -640,10 +644,17 @@ class MediaRepository:
                 MediaProcessingJob.status.in_(("queued", "running")),
             )
         )
+        any_usage_exists = exists(
+            select(MediaAssetUsage.id).where(
+                MediaAssetUsage.tenant_id == MediaAsset.tenant_id,
+                MediaAssetUsage.media_asset_id == MediaAsset.id,
+            )
+        )
         stmt = (
             select(MediaAsset.id)
             .where(
                 MediaAsset.tenant_id == tenant_id,
+                ~any_usage_exists,
                 or_(
                     (
                         (MediaAsset.status == "failed")
@@ -747,7 +758,7 @@ class MediaRepository:
         if not eligible:
             return None
 
-        if await self.count_protected_usages(db, tenant_id=tenant_id, asset_id=asset.id) > 0:
+        if await self.count_all_usages(db, tenant_id=tenant_id, asset_id=asset.id) > 0:
             return None
 
         keys: list[str] = [asset.original_object_key]
@@ -815,7 +826,12 @@ class MediaRepository:
         ).scalar_one_or_none()
         if asset is None:
             return False
-        if await self.count_protected_usages(db, tenant_id=tenant_id, asset_id=asset_id) > 0:
+        if await self.count_all_usages(db, tenant_id=tenant_id, asset_id=asset_id) > 0:
+            asset.status = "archived" if asset.deleted_at is not None else "ready"
+            asset.error_code = None
+            asset.error_message = None
+            asset.updated_at = datetime.now(UTC)
+            await db.flush()
             return False
 
         await self.append_audit_event(

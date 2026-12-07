@@ -366,6 +366,193 @@ async def test_protected_deletion_409_vs_historical_usage_soft_delete(
 
 
 @pytest.mark.asyncio
+async def test_historical_usage_blocks_permanent_purge_and_claim_finalize_race(
+    db_session: AsyncSession, db_engine: AsyncEngine
+) -> None:
+    factory = async_sessionmaker(bind=db_engine, expire_on_commit=False, autoflush=False)
+    store = InMemoryObjectStorage()
+    media_svc = MediaService(storage=store)
+    media_repo = MediaRepository()
+    art_repo = ArticleRepository()
+    now = datetime.now(UTC)
+    bucket = media_svc._settings.minio_bucket
+
+    t1 = f"ten-histpurge-{uuid.uuid4().hex[:6]}"
+    site1, proj1, brief1 = await _seed_project_and_brief(factory, tenant_id=t1, suffix=t1[-6:])
+
+    async with open_tenant_session(t1, session_factory=factory) as s:
+        hist_asset = await media_svc.upload_asset(
+            s, tenant_id=t1, actor="ed-1", filename="hist.png", data=_make_png(32, 32, (5, 10, 15))
+        )
+        zero_asset = await media_svc.upload_asset(
+            s,
+            tenant_id=t1,
+            actor="ed-1",
+            filename="zero.png",
+            data=_make_png(34, 34, (25, 30, 35)),
+        )
+
+    # Process both so original + web.webp + thumb.webp exist in MinIO
+    worker = MediaProcessingWorker(session_factory=factory, storage=store)
+    assert await worker.poll_once() == 2
+
+    # Attach hist_asset to v1, then supersede with v2 so v1 is historical-only
+    blocks_v1 = [ImageBlock(media_asset_id=hist_asset.id, alt="h").model_dump()]
+    async with open_tenant_session(t1, session_factory=factory) as s:
+        art_v1 = await art_repo.create_article(
+            s,
+            tenant_id=t1,
+            project_id=proj1,
+            site_id=site1,
+            brief_id=brief1,
+            version=1,
+            title="V1",
+            slug="v1",
+            excerpt=None,
+            language="fa",
+            blocks_json=blocks_v1,
+            serialized_html="<p>v1</p>",
+            word_count=1,
+            ai_provider_name=None,
+            ai_model_key=None,
+            ai_correlation_id=None,
+            input_tokens=None,
+            output_tokens=None,
+            measured_cost_usd=None,
+            estimated_cost_usd=None,
+            cost_basis="unknown",
+        )
+        await media_repo.sync_article_usages(
+            s,
+            tenant_id=t1,
+            project_id=proj1,
+            article_id=art_v1.id,
+            article_version=1,
+            blocks_json=blocks_v1,
+        )
+        await art_repo.create_article(
+            s,
+            tenant_id=t1,
+            project_id=proj1,
+            site_id=site1,
+            brief_id=brief1,
+            version=2,
+            title="V2",
+            slug="v2",
+            excerpt=None,
+            language="fa",
+            blocks_json=[ParagraphBlock(content="v2").model_dump()],
+            serialized_html="<p>v2</p>",
+            word_count=1,
+            ai_provider_name=None,
+            ai_model_key=None,
+            ai_correlation_id=None,
+            input_tokens=None,
+            output_tokens=None,
+            measured_cost_usd=None,
+            estimated_cost_usd=None,
+            cost_basis="unknown",
+        )
+        await s.commit()
+
+    # Soft-delete both hist_asset (historical-only usage) and zero_asset (zero usages)
+    async with open_tenant_session(t1, session_factory=factory) as s:
+        await media_svc.delete_asset(s, tenant_id=t1, asset_id=hist_asset.id, actor="ed-1")
+        await media_svc.delete_asset(s, tenant_id=t1, asset_id=zero_asset.id, actor="ed-1")
+
+    # Age both past the 7-day retention window
+    async with open_tenant_session(t1, session_factory=factory) as s:
+        for aid in (hist_asset.id, zero_asset.id):
+            row = (await s.execute(select(MediaAsset).where(MediaAsset.id == aid))).scalar_one()
+            row.deleted_at = now - timedelta(days=8)
+        await s.commit()
+
+    sweeper = MediaRetentionSweeper(session_factory=factory, storage=store, worker_id="sw-hist")
+    # Only zero_asset is purged; hist_asset is retained because historical usage > 0
+    assert await sweeper.sweep_once(now=now) == 1
+    assert await sweeper.sweep_asset(tenant_id=t1, asset_id=hist_asset.id, now=now) is False
+
+    # hist_asset DB row, historical usage row, and all MinIO objects remain intact
+    assert (bucket, f"tenants/{t1}/assets/{hist_asset.id}/original.png") in store._objects
+    assert (bucket, f"tenants/{t1}/assets/{hist_asset.id}/web.webp") in store._objects
+    assert (bucket, f"tenants/{t1}/assets/{hist_asset.id}/thumb.webp") in store._objects
+    assert (bucket, f"tenants/{t1}/assets/{zero_asset.id}/original.png") not in store._objects
+    assert (bucket, f"tenants/{t1}/assets/{zero_asset.id}/web.webp") not in store._objects
+    assert (bucket, f"tenants/{t1}/assets/{zero_asset.id}/thumb.webp") not in store._objects
+
+    async with open_tenant_session(t1, session_factory=factory) as s:
+        assert (
+            await s.execute(select(MediaAsset).where(MediaAsset.id == hist_asset.id))
+        ).scalar_one_or_none() is not None
+        assert (
+            await s.execute(select(MediaAsset).where(MediaAsset.id == zero_asset.id))
+        ).scalar_one_or_none() is None
+        assert await media_repo.count_all_usages(s, tenant_id=t1, asset_id=hist_asset.id) == 1
+
+    # Simulate a usage appearing between claim_asset_for_sweep and finalize_asset_purge
+    async with open_tenant_session(t1, session_factory=factory) as s:
+        race_asset = await media_svc.upload_asset(
+            s, tenant_id=t1, actor="ed-1", filename="race.png", data=_make_png(36, 36, (40, 45, 50))
+        )
+    assert await worker.poll_once() == 1
+    async with open_tenant_session(t1, session_factory=factory) as s:
+        await media_svc.delete_asset(s, tenant_id=t1, asset_id=race_asset.id, actor="ed-1")
+    async with open_tenant_session(t1, session_factory=factory) as s:
+        r_row = (
+            await s.execute(select(MediaAsset).where(MediaAsset.id == race_asset.id))
+        ).scalar_one()
+        r_row.deleted_at = now - timedelta(days=8)
+        await s.commit()
+
+    lease_tag = "sweep:test-race"
+    async with open_tenant_session(t1, session_factory=factory) as s:
+        claimed = await media_repo.claim_asset_for_sweep(
+            s,
+            tenant_id=t1,
+            asset_id=race_asset.id,
+            lease_tag=lease_tag,
+            failed_cutoff=now - timedelta(hours=24),
+            deleted_cutoff=now - timedelta(days=7),
+            stale_deleting_cutoff=now - timedelta(seconds=120),
+            orphan_cutoff=now - timedelta(hours=24),
+            now=now,
+        )
+        assert claimed is not None
+        # Usage row appears after claim, before finalize_asset_purge
+        s.add(
+            MediaAssetUsage(
+                id=f"mau_{uuid.uuid4().hex[:12]}",
+                tenant_id=t1,
+                media_asset_id=race_asset.id,
+                project_id=proj1,
+                article_id=art_v1.id,
+                article_version=2,
+                block_index=0,
+            )
+        )
+        await s.commit()
+
+    async with open_tenant_session(t1, session_factory=factory) as s:
+        purged = await media_repo.finalize_asset_purge(
+            s,
+            tenant_id=t1,
+            asset_id=race_asset.id,
+            lease_tag=lease_tag,
+            actor="sw-hist",
+            details_json={},
+        )
+        assert purged is False
+        await s.commit()
+
+    async with open_tenant_session(t1, session_factory=factory) as s:
+        r_after = (
+            await s.execute(select(MediaAsset).where(MediaAsset.id == race_asset.id))
+        ).scalar_one()
+        assert r_after.status == "archived"
+        assert await media_repo.count_all_usages(s, tenant_id=t1, asset_id=race_asset.id) == 1
+
+
+@pytest.mark.asyncio
 async def test_retention_sweeper_failed_24h_deleted_7d_orphan_partial_failure_and_concurrency(
     db_session: AsyncSession, db_engine: AsyncEngine
 ) -> None:
