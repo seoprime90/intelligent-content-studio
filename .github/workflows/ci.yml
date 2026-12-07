@@ -80,6 +80,11 @@ jobs:
       ICPE_CREDENTIAL_ENCRYPTION_KEY: ""
       ICPE_TEST_DATABASE_URL: postgresql+asyncpg://icpe:icpe_ci_test_password@localhost:5432/icpe_test
       REDIS_URL: redis://localhost:6379/0
+      MINIO_ENDPOINT: localhost:9000
+      MINIO_ACCESS_KEY: icpe_minio_ci
+      MINIO_SECRET_KEY: icpe_minio_ci_password
+      MINIO_BUCKET: icpe-media-ci
+      MINIO_USE_SSL: "false"
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -134,6 +139,26 @@ jobs:
               conn.execute('DROP DATABASE IF EXISTS icpe_mig_ci WITH (FORCE)')
           "
 
-      - name: Run pytest suite against isolated PostgreSQL
+      - name: Start isolated MinIO CI service
+        run: |
+          docker run -d --name icpe-ci-minio \
+            -p 127.0.0.1:9000:9000 \
+            -e MINIO_ROOT_USER=icpe_minio_ci \
+            -e MINIO_ROOT_PASSWORD=icpe_minio_ci_password \
+            cgr.dev/chainguard/minio@sha256:83122beb6ea4e23e8c7d7f8732bb3a8eacbf5c3e929c6f2baa5b4dcdf17dd237 server /data
+          for i in $(seq 1 30); do
+            if curl -sf http://127.0.0.1:9000/minio/health/live; then
+              exit 0
+            fi
+            sleep 1
+          done
+          docker logs icpe-ci-minio
+          exit 1
+
+      - name: Run pytest suite against isolated PostgreSQL and MinIO
         working-directory: backend
         run: uv run pytest -v
+
+      - name: Stop isolated MinIO CI service
+        if: always()
+        run: docker rm -f icpe-ci-minio || true

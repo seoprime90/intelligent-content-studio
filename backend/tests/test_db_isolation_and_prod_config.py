@@ -204,6 +204,10 @@ def test_production_valid_config_and_vault_succeed(monkeypatch: pytest.MonkeyPat
         icpe_jwt_active_kid=kid,
         icpe_jwt_private_key_pem=priv_pem,
         icpe_jwt_verification_keys=vkeys_json,
+        minio_endpoint="minio.internal:9000",
+        minio_use_ssl=True,
+        minio_access_key="prod-minio-access-key",
+        minio_secret_key="prod-minio-secret-key-123",
     )
     vault = get_vault(settings)
     assert vault.is_ephemeral is False
@@ -219,6 +223,10 @@ def test_production_valid_config_and_vault_succeed(monkeypatch: pytest.MonkeyPat
     monkeypatch.setenv("ICPE_JWT_ACTIVE_KID", kid)
     monkeypatch.setenv("ICPE_JWT_PRIVATE_KEY_PEM", priv_pem)
     monkeypatch.setenv("ICPE_JWT_VERIFICATION_KEYS", vkeys_json)
+    monkeypatch.setenv("MINIO_ENDPOINT", "minio.internal:9000")
+    monkeypatch.setenv("MINIO_USE_SSL", "true")
+    monkeypatch.setenv("MINIO_ACCESS_KEY", "prod-minio-access-key")
+    monkeypatch.setenv("MINIO_SECRET_KEY", "prod-minio-secret-key-123")
     get_settings.cache_clear()
     try:
         app = create_app()

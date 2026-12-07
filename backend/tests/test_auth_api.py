@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import threading
 import time
 import uuid
 from collections.abc import AsyncIterator
@@ -736,8 +737,12 @@ async def test_login_flood_during_redis_outage_returns_uniform_503(
             )
             await seed.commit()
 
+        first_entered = threading.Event()
+        release_verify = threading.Event()
+
         def slow_verify(_h: str, _p: str) -> bool:
-            time.sleep(0.15)
+            first_entered.set()
+            release_verify.wait(timeout=5.0)
             return True
 
         monkeypatch.setattr(hasher, "_verify_sync", slow_verify)
@@ -748,25 +753,34 @@ async def test_login_flood_during_redis_outage_returns_uniform_503(
             base_url=_TEST_ORIGIN,
             headers={"Origin": _TEST_ORIGIN, "User-Agent": _DEFAULT_UA},
         ) as client:
-            # First request holds the 1 Argon2id slot; 4 concurrent callers hit 503 uniformly.
-            resps = await asyncio.gather(
-                client.post(
-                    "/api/v1/auth/login",
-                    json={"email": "ok@example.com", "password": "StrongUserPass!123"},
-                ),
+            # First request holds the 1 Argon2id slot deterministically; concurrent callers
+            # across active, locked, and disabled account states all hit 503 uniformly.
+            holder_task = asyncio.create_task(
                 client.post(
                     "/api/v1/auth/login",
                     json={"email": "unknown@example.com", "password": "wrong"},
-                ),
-                client.post(
-                    "/api/v1/auth/login",
-                    json={"email": "lockf@example.com", "password": "StrongUserPass!123"},
-                ),
-                client.post(
-                    "/api/v1/auth/login",
-                    json={"email": "disf@example.com", "password": "StrongUserPass!123"},
-                ),
+                )
             )
+            assert await asyncio.to_thread(first_entered.wait, 5.0)
+            try:
+                flood_resps = await asyncio.gather(
+                    client.post(
+                        "/api/v1/auth/login",
+                        json={"email": "ok@example.com", "password": "StrongUserPass!123"},
+                    ),
+                    client.post(
+                        "/api/v1/auth/login",
+                        json={"email": "lockf@example.com", "password": "StrongUserPass!123"},
+                    ),
+                    client.post(
+                        "/api/v1/auth/login",
+                        json={"email": "disf@example.com", "password": "StrongUserPass!123"},
+                    ),
+                )
+            finally:
+                release_verify.set()
+            holder_resp = await holder_task
+            resps = [holder_resp, *flood_resps]
             statuses = [r.status_code for r in resps]
             assert statuses.count(503) >= 3
             for r in resps:
@@ -1241,6 +1255,10 @@ async def test_production_cors_hardens_allowed_headers(monkeypatch: pytest.Monke
     monkeypatch.setenv("ICPE_JWT_ACTIVE_KID", "prod-k1")
     monkeypatch.setenv("ICPE_JWT_PRIVATE_KEY_PEM", priv_pem)
     monkeypatch.setenv("ICPE_JWT_VERIFICATION_KEYS", json.dumps({"prod-k1": pub_pem}))
+    monkeypatch.setenv("MINIO_ENDPOINT", "minio.internal:9000")
+    monkeypatch.setenv("MINIO_USE_SSL", "true")
+    monkeypatch.setenv("MINIO_ACCESS_KEY", "prod-minio-access-key")
+    monkeypatch.setenv("MINIO_SECRET_KEY", "prod-minio-secret-key-123")
     get_settings.cache_clear()
     try:
         prod_app = create_app()

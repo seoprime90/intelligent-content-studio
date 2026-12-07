@@ -31,6 +31,21 @@ services:
       retries: 10
     mem_limit: 128m
 
+  minio:
+    image: cgr.dev/chainguard/minio@sha256:83122beb6ea4e23e8c7d7f8732bb3a8eacbf5c3e929c6f2baa5b4dcdf17dd237
+    container_name: icpe-dev-minio
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ACCESS_KEY:-icpe_minio_dev}
+      MINIO_ROOT_PASSWORD: ${MINIO_SECRET_KEY:-icpe_minio_dev_secret}
+    ports:
+      - "127.0.0.1:${MINIO_PORT:-9000}:9000"
+      - "127.0.0.1:${MINIO_CONSOLE_PORT:-9001}:9001"
+    volumes:
+      - icpe_minio_data:/data
+    mem_limit: 512m
+
 volumes:
   icpe_pg_data:
   icpe_redis_data:
+  icpe_minio_data:

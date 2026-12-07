@@ -257,13 +257,13 @@ async def test_alembic_0009_cycle_and_constraints(test_db_url: str) -> None:
                     .scalars()
                     .all()
                 )
-                assert rows == [
+                assert {
                     "wordpress_post_mappings",
                     "wordpress_site_capabilities",
                     "wordpress_sync_dispatch",
                     "wordpress_sync_events",
                     "wordpress_sync_jobs",
-                ]
+                }.issubset(set(rows))
 
             # Downgrade to 0008 and verify all 5 tables are removed
             await asyncio.to_thread(

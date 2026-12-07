@@ -20,6 +20,7 @@ from icpe.ai import (
 from icpe.config import Settings, get_settings
 from icpe.db import get_auth_db
 from icpe.integrations.nine_router import NineRouterAdapter
+from icpe.integrations.object_storage import MinioObjectStorage, ObjectStorageBackend
 from icpe.repositories import (
     ArticleRepository,
     AuthRepository,
@@ -33,6 +34,7 @@ from icpe.repositories import (
     WordPressCapabilityRepository,
     WordPressSyncRepository,
 )
+from icpe.repositories.media import MediaRepository
 from icpe.security import (
     AuthRateLimiter,
     BoundedArgon2idHasher,
@@ -41,6 +43,7 @@ from icpe.security import (
     get_jwt_keyring,
     get_tenant_db,
 )
+from icpe.services.media_service import MediaService
 from icpe.services.wp_discovery_service import WordPressDiscoveryService
 from icpe.services.wp_preflight_service import WpPreflightService
 from icpe.services.wp_publish_service import WpPublishService
@@ -373,3 +376,33 @@ def get_tenant_governance_service(
 ) -> TenantGovernanceService:
     """Use only the auth database session for tenant governance operations."""
     return TenantGovernanceService(repo=repo, hasher=hasher, rate_limiter=rate_limiter)
+
+
+def get_object_storage(
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> ObjectStorageBackend:
+    return MinioObjectStorage(
+        endpoint=settings.minio_endpoint,
+        access_key=settings.minio_access_key,
+        secret_key=settings.minio_secret_key,
+        use_ssl=settings.minio_use_ssl,
+        region=settings.minio_region,
+    )
+
+
+def get_media_repo() -> MediaRepository:
+    return MediaRepository()
+
+
+def get_media_service(
+    storage: Annotated[ObjectStorageBackend, Depends(get_object_storage)],
+    media_repo: Annotated[MediaRepository, Depends(get_media_repo)],
+    site_repo: Annotated[SiteRepository, Depends(get_site_repo)],
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> MediaService:
+    return MediaService(
+        storage=storage,
+        media_repo=media_repo,
+        site_repo=site_repo,
+        settings=settings,
+    )

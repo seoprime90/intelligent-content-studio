@@ -28,6 +28,9 @@ _KNOWN_PLACEHOLDER_SECRETS = frozenset(
         "secret",
         "changeme",
         "icpe_dev_password",
+        "icpe_minio_dev",
+        "icpe_minio_dev_secret",
+        "minioadmin",
     }
 )
 _UNSAFE_TEST_DB_MARKERS = ("dev", "prod", "staging", "stage")
@@ -193,6 +196,22 @@ class Settings(BaseSettings):
     integration_timeout_seconds: float = 20.0
     wp_egress_proxy_url: str = Field(default="", repr=False)
 
+    # MinIO Object Storage & CP-05 Media Library Defaults
+    minio_endpoint: str = "127.0.0.1:9000"
+    minio_access_key: str = Field(default="icpe_minio_dev", repr=False)
+    minio_secret_key: str = Field(default="icpe_minio_dev_secret", repr=False)
+    minio_bucket: str = "icpe-media"
+    minio_use_ssl: bool = False
+    minio_region: str = "us-east-1"
+
+    media_max_upload_bytes: int = 10 * 1024 * 1024
+    media_max_image_pixels: int = 25_000_000
+    media_presigned_url_ttl_seconds: int = 300
+    media_soft_delete_retention_days: int = 7
+    media_processing_max_concurrency: int = 4
+    media_tenant_quota_bytes: int = 1_073_741_824  # 1 GiB approved V1 default
+    media_tenant_quota_count: int = 500  # 500 active assets approved V1 default
+
     @model_validator(mode="after")
     def validate_production_security(self) -> Self:
         if not (0 <= self.icpe_jwt_leeway_seconds <= 15):
@@ -221,11 +240,45 @@ class Settings(BaseSettings):
             or self.icpe_password_hash_queue_timeout_seconds <= 0
         ):
             raise ValueError("Invalid Argon2id or concurrency configuration.")
+        if not (1 <= self.media_presigned_url_ttl_seconds <= 300):
+            raise ValueError("MEDIA_PRESIGNED_URL_TTL_SECONDS must be between 1 and 300 seconds.")
+        if not (1 <= self.media_max_upload_bytes <= 10 * 1024 * 1024):
+            raise ValueError("MEDIA_MAX_UPLOAD_BYTES must be between 1 and 10485760 bytes.")
+        if not (1 <= self.media_max_image_pixels <= 25_000_000):
+            raise ValueError("MEDIA_MAX_IMAGE_PIXELS must be between 1 and 25000000 pixels.")
+        if self.media_soft_delete_retention_days < 1 or self.media_processing_max_concurrency < 1:
+            raise ValueError("Invalid media retention or processing concurrency configuration.")
+        if self.media_tenant_quota_bytes < 1 or self.media_tenant_quota_count < 1:
+            raise ValueError(
+                "MEDIA_TENANT_QUOTA_BYTES and MEDIA_TENANT_QUOTA_COUNT must be strictly positive."
+            )
+        endpoint = self.minio_endpoint.strip()
+        if (
+            not endpoint
+            or "://" in endpoint
+            or "/" in endpoint
+            or any(c.isspace() for c in endpoint)
+        ):
+            raise ValueError("MINIO_ENDPOINT must be a bare host[:port] without scheme or path.")
+        if not self.minio_bucket.strip():
+            raise ValueError("MINIO_BUCKET must be non-empty.")
 
         if self.icpe_env != "production":
             return self
 
         errors: list[str] = []
+
+        if not self.minio_use_ssl:
+            errors.append("MINIO_USE_SSL must be true when ICPE_ENV=production.")
+        if endpoint.split(":", 1)[0].lower() in {"localhost", "127.0.0.1", "::1"}:
+            errors.append("MINIO_ENDPOINT must not target loopback when ICPE_ENV=production.")
+        if self.minio_access_key.strip() in _KNOWN_PLACEHOLDER_SECRETS:
+            errors.append("MINIO_ACCESS_KEY must be a non-placeholder credential in production.")
+        minio_secret = self.minio_secret_key.strip()
+        if minio_secret in _KNOWN_PLACEHOLDER_SECRETS or len(minio_secret) < 12:
+            errors.append(
+                "MINIO_SECRET_KEY must be a non-placeholder credential (>=12 chars) in production."
+            )
 
         if self.icpe_auth_mode != "bearer_jwt":
             errors.append("ICPE_AUTH_MODE must be 'bearer_jwt' when ICPE_ENV=production.")
