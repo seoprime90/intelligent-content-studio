@@ -339,6 +339,10 @@ class WordPressMediaSyncWorker:
                 )
                 media_object_id = media_obj.id
 
+                if obj_state == "stale":
+                    await db.rollback()
+                    return False
+
                 if obj_state == "synced":
                     now = datetime.now(UTC)
                     ok = await self._wp_media_repo.transition_job(
@@ -580,6 +584,23 @@ class WordPressMediaSyncWorker:
             # 6. Persist verified object + mapping + complete job atomically under fencing token.
             now = datetime.now(UTC)
             async with open_tenant_session(tenant_id, session_factory=self._session_factory) as db:
+                finalized = await self._wp_media_repo.finalize_media_object(
+                    db,
+                    tenant_id=tenant_id,
+                    object_id=media_object_id,
+                    sync_status="synced",
+                    wp_media_id=verified.wp_media_id,
+                    wp_source_url=verified.source_url,
+                    wp_mime_type=verified.mime_type or upload_mime,
+                    last_error=None,
+                    last_synced_at=now,
+                    expected_job_id=job_id,
+                    expected_fencing_token=fencing_token,
+                )
+                if finalized is None:
+                    await db.rollback()
+                    return False
+
                 ok = await self._wp_media_repo.transition_job(
                     db,
                     tenant_id=tenant_id,
@@ -590,58 +611,47 @@ class WordPressMediaSyncWorker:
                     wp_media_id=verified.wp_media_id,
                     completed_at=now,
                 )
-                if ok:
-                    finalized = await self._wp_media_repo.finalize_media_object(
-                        db,
-                        tenant_id=tenant_id,
-                        object_id=media_object_id,
-                        sync_status="synced",
-                        wp_media_id=verified.wp_media_id,
-                        wp_source_url=verified.source_url,
-                        wp_mime_type=verified.mime_type or upload_mime,
-                        last_error=None,
-                        last_synced_at=now,
-                        expected_job_id=job_id,
-                        expected_fencing_token=fencing_token,
-                    )
-                    if finalized is not None:
-                        await self._wp_media_repo.upsert_mapping(
-                            db,
-                            tenant_id=tenant_id,
-                            site_id=site_id,
-                            media_asset_id=media_asset_id,
-                            wp_media_object_id=media_object_id,
-                            sha256_uploaded=sha256_uploaded,
-                            sync_status="synced",
-                            wp_media_id=verified.wp_media_id,
-                            wp_source_url=verified.source_url,
-                            wp_mime_type=verified.mime_type or upload_mime,
-                            last_error=None,
-                            last_synced_at=now,
-                        )
-                        await self._wp_media_repo.propagate_synced_object_to_mappings(
-                            db,
-                            tenant_id=tenant_id,
-                            object_id=media_object_id,
-                            wp_media_id=verified.wp_media_id,
-                            wp_source_url=verified.source_url,
-                            wp_mime_type=verified.mime_type or upload_mime,
-                            last_synced_at=now,
-                        )
-                        await self._wp_media_repo.record_audit_event(
-                            db,
-                            tenant_id=tenant_id,
-                            media_asset_id=media_asset_id,
-                            actor=approved_by,
-                            action="wp_upload",
-                            details={
-                                "site_id": site_id,
-                                "wp_media_id": verified.wp_media_id,
-                                "wp_media_object_id": media_object_id,
-                                "sha256_uploaded": sha256_uploaded,
-                                "deduplicated": False,
-                            },
-                        )
+                if not ok:
+                    await db.rollback()
+                    return False
+
+                await self._wp_media_repo.upsert_mapping(
+                    db,
+                    tenant_id=tenant_id,
+                    site_id=site_id,
+                    media_asset_id=media_asset_id,
+                    wp_media_object_id=media_object_id,
+                    sha256_uploaded=sha256_uploaded,
+                    sync_status="synced",
+                    wp_media_id=verified.wp_media_id,
+                    wp_source_url=verified.source_url,
+                    wp_mime_type=verified.mime_type or upload_mime,
+                    last_error=None,
+                    last_synced_at=now,
+                )
+                await self._wp_media_repo.propagate_synced_object_to_mappings(
+                    db,
+                    tenant_id=tenant_id,
+                    object_id=media_object_id,
+                    wp_media_id=verified.wp_media_id,
+                    wp_source_url=verified.source_url,
+                    wp_mime_type=verified.mime_type or upload_mime,
+                    last_synced_at=now,
+                )
+                await self._wp_media_repo.record_audit_event(
+                    db,
+                    tenant_id=tenant_id,
+                    media_asset_id=media_asset_id,
+                    actor=approved_by,
+                    action="wp_upload",
+                    details={
+                        "site_id": site_id,
+                        "wp_media_id": verified.wp_media_id,
+                        "wp_media_object_id": media_object_id,
+                        "sha256_uploaded": sha256_uploaded,
+                        "deduplicated": False,
+                    },
+                )
                 await db.commit()
             return True
         finally:

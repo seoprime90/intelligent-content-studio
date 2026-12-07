@@ -149,6 +149,7 @@ class WordPressMediaRepository:
         - `"synced"`: already verified on WordPress (`wp_media_id` and `wp_source_url` present)
         - `"requires_attention"`: ambiguous prior outcome awaiting manual resolution
         - `"in_flight"`: another active job currently holds the upload slot
+        - `"stale"`: a newer attempt of this job already owns a higher fencing token
         - `"claimed"`: this job now owns `sync_status="uploading"` and may execute HTTP upload
         """
         now = datetime.now(UTC)
@@ -201,6 +202,13 @@ class WordPressMediaRepository:
         if obj.sync_status == "uploading":
             if obj.claiming_job_id == job_id and obj.claiming_fencing_token == fencing_token:
                 return obj, "claimed"
+            if (
+                obj.claiming_job_id == job_id
+                and obj.claiming_fencing_token is not None
+                and obj.claiming_fencing_token > fencing_token
+            ):
+                # A newer reclaimed attempt already holds a higher fencing token.
+                return obj, "stale"
             if obj.claiming_job_id == job_id and (
                 obj.claiming_fencing_token is None or obj.claiming_fencing_token < fencing_token
             ):
@@ -240,6 +248,7 @@ class WordPressMediaRepository:
         expected_job_id: str | None = None,
         expected_fencing_token: int | None = None,
     ) -> WordPressMediaObject | None:
+        now = datetime.now(UTC)
         filters = [
             WordPressMediaObject.tenant_id == tenant_id,
             WordPressMediaObject.id == object_id,
@@ -247,23 +256,31 @@ class WordPressMediaRepository:
         if expected_job_id is not None:
             filters.append(WordPressMediaObject.claiming_job_id == expected_job_id)
             filters.append(WordPressMediaObject.claiming_fencing_token == expected_fencing_token)
-        stmt = select(WordPressMediaObject).where(*filters)
-        obj = (await db.execute(stmt)).scalar_one_or_none()
-        if obj is None:
-            return None
-        obj.sync_status = sync_status
+
+        values: dict[str, Any] = {
+            "sync_status": sync_status,
+            "last_error": last_error,
+            "updated_at": now,
+        }
         if wp_media_id is not None or sync_status in ("pending", "failed"):
-            obj.wp_media_id = wp_media_id
+            values["wp_media_id"] = wp_media_id
         if wp_source_url is not None or sync_status in ("pending", "failed"):
-            obj.wp_source_url = wp_source_url
+            values["wp_source_url"] = wp_source_url
         if wp_mime_type is not None or sync_status in ("pending", "failed"):
-            obj.wp_mime_type = wp_mime_type
-        obj.last_error = last_error
+            values["wp_mime_type"] = wp_mime_type
         if last_synced_at is not None:
-            obj.last_synced_at = last_synced_at
+            values["last_synced_at"] = last_synced_at
         if clear_claim:
-            obj.claiming_job_id = None
-            obj.claiming_fencing_token = None
+            values["claiming_job_id"] = None
+            values["claiming_fencing_token"] = None
+
+        stmt = (
+            update(WordPressMediaObject)
+            .where(*filters)
+            .values(**values)
+            .returning(WordPressMediaObject)
+        )
+        obj = (await db.execute(stmt)).scalar_one_or_none()
         await db.flush()
         return obj
 

@@ -1345,7 +1345,7 @@ async def test_wp_media_lease_expiry_reclaim_fences_stale_attempt_and_blocks_dup
 
         # Stale worker1 finishes HTTP and tries to commit with fencing_token=1 -> rejected.
         release_upload.set()
-        assert await t1 is True
+        assert await t1 is False
         assert post_count == 1
 
     async with open_tenant_session(tenant_id, session_factory=session_factory) as tdb:
@@ -1459,3 +1459,210 @@ async def test_wp_media_object_fk_prevents_direct_delete_and_allows_site_cascade
         )
         assert objs == []
         assert maps == []
+
+
+@pytest.mark.asyncio
+async def test_wp_media_stale_attempt_pauses_before_acquire_cannot_overwrite_newer_owner(
+    api_client: AsyncClient,
+    db_session: AsyncSession,
+    db_engine: AsyncEngine,
+) -> None:
+    tenant_id = f"t_r1a_{uuid.uuid4().hex[:8]}"
+    raw_bytes = b"r1a-stale-before-acquire-bytes"
+    seeded = await _seed_media_site_and_asset(db_session, tenant_id=tenant_id, raw_bytes=raw_bytes)
+    await db_session.commit()
+
+    entered_w1_minio = asyncio.Event()
+    release_w1_minio = asyncio.Event()
+
+    class _PauseFirstReadStorage(_InMemoryStorage):
+        def __init__(self, objects: dict[tuple[str, str], bytes]) -> None:
+            super().__init__(objects)
+            self.calls = 0
+
+        async def get_bytes(self, *, bucket: str, object_key: str) -> bytes:
+            self.calls += 1
+            if self.calls == 1:
+                entered_w1_minio.set()
+                await release_w1_minio.wait()
+            return await super().get_bytes(bucket=bucket, object_key=object_key)
+
+    storage = _PauseFirstReadStorage({(seeded["bucket"], seeded["web_key"]): raw_bytes})
+    headers = {"X-Tenant-Id": tenant_id, "X-Dev-User": "editor@test.local"}
+    resp = await api_client.post(
+        f"/api/v1/sites/{seeded['site_id']}/media/{seeded['asset_id']}/wordpress-upload",
+        headers=headers,
+    )
+    assert resp.status_code == 202
+    job_id = resp.json()["id"]
+
+    entered_w2_upload = asyncio.Event()
+    release_w2_upload = asyncio.Event()
+    post_count = 0
+
+    class _PauseW2Adapter(WordPressMediaAdapter):
+        async def upload_media(self, **kwargs):
+            nonlocal post_count
+            post_count += 1
+            entered_w2_upload.set()
+            await release_w2_upload.wait()
+            return await super().upload_media(**kwargs)
+
+    session_factory = async_sessionmaker(db_engine, class_=AsyncSession, expire_on_commit=False)
+    with respx.mock(assert_all_called=True) as mock:
+        mock.post("https://wp-media.example/wp-json/wp/v2/media").mock(
+            return_value=httpx.Response(
+                201,
+                json={
+                    "id": 950,
+                    "source_url": "https://wp-media.example/wp-content/uploads/r1a.webp",
+                    "mime_type": "image/webp",
+                    "media_type": "image",
+                },
+            )
+        )
+        mock.get(
+            "https://wp-media.example/wp-json/wp/v2/media/950",
+            params={"context": "edit"},
+        ).mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "id": 950,
+                    "source_url": "https://wp-media.example/wp-content/uploads/r1a.webp",
+                    "mime_type": "image/webp",
+                    "media_type": "image",
+                },
+            )
+        )
+        worker1 = WordPressMediaSyncWorker(
+            storage=storage,
+            session_factory=session_factory,
+            worker_id="stale-w1",
+            wakeup_bus=_NoopWakeupBus(),
+            adapter_factory=lambda **kw: _PauseW2Adapter(**kw),
+        )
+        worker2 = WordPressMediaSyncWorker(
+            storage=storage,
+            session_factory=session_factory,
+            worker_id="newer-w2",
+            wakeup_bus=_NoopWakeupBus(),
+            adapter_factory=lambda **kw: _PauseW2Adapter(**kw),
+        )
+
+        # 1. Worker1 claims job (token=1) and pauses before acquire_or_get_media_object.
+        t1 = asyncio.create_task(worker1.process_job(tenant_id=tenant_id, job_id=job_id))
+        await entered_w1_minio.wait()
+
+        # 2. Lease expires.
+        expired_at = datetime.now(UTC) - timedelta(seconds=10)
+        async with open_tenant_session(tenant_id, session_factory=session_factory) as tdb:
+            job = await WordPressMediaRepository().get_job(tdb, tenant_id=tenant_id, job_id=job_id)
+            job.lease_expires_at = expired_at
+            disp = (
+                await tdb.execute(
+                    select(WordPressMediaSyncDispatch).where(
+                        WordPressMediaSyncDispatch.job_id == job_id
+                    )
+                )
+            ).scalar_one()
+            disp.lease_expires_at = expired_at
+            await tdb.commit()
+
+        # 3. Worker2 reclaims job (token=2), claims canonical object, and pauses in HTTP POST.
+        t2 = asyncio.create_task(worker2.process_job(tenant_id=tenant_id, job_id=job_id))
+        await entered_w2_upload.wait()
+
+        # 4. Worker1 resumes with token=1: must see `stale`, return False, and NOT POST.
+        release_w1_minio.set()
+        assert await t1 is False
+        assert post_count == 1
+
+        async with open_tenant_session(tenant_id, session_factory=session_factory) as tdb:
+            mid_obj = (
+                await tdb.execute(
+                    select(WordPressMediaObject).where(WordPressMediaObject.tenant_id == tenant_id)
+                )
+            ).scalar_one()
+            assert mid_obj.sync_status == "uploading"
+            assert mid_obj.claiming_job_id == job_id
+            assert int(mid_obj.claiming_fencing_token or 0) == 2
+
+        # 5. Worker2 finishes cleanly.
+        release_w2_upload.set()
+        assert await t2 is True
+        assert post_count == 1
+
+    async with open_tenant_session(tenant_id, session_factory=session_factory) as tdb:
+        done_job = await WordPressMediaRepository().get_job(tdb, tenant_id=tenant_id, job_id=job_id)
+        assert done_job.status == "completed"
+        assert done_job.wp_media_id == "950"
+
+
+@pytest.mark.asyncio
+async def test_wp_media_atomic_finalize_media_object_rejects_stale_fencing_token(
+    db_session: AsyncSession,
+    db_engine: AsyncEngine,
+) -> None:
+    tenant_id = f"t_r1b_{uuid.uuid4().hex[:8]}"
+    seeded = await _seed_media_site_and_asset(db_session, tenant_id=tenant_id)
+    await db_session.commit()
+
+    session_factory = async_sessionmaker(db_engine, class_=AsyncSession, expire_on_commit=False)
+    async with open_tenant_session(tenant_id, session_factory=session_factory) as tdb:
+        repo = WordPressMediaRepository()
+        obj, state = await repo.acquire_or_get_media_object(
+            tdb,
+            tenant_id=tenant_id,
+            site_id=seeded["site_id"],
+            sha256_uploaded=seeded["sha256"],
+            job_id="wmj_r1b",
+            fencing_token=2,
+        )
+        assert state == "claimed"
+        assert int(obj.claiming_fencing_token or 0) == 2
+        await tdb.commit()
+
+    # Stale attempt (token=1) must update 0 rows via atomic UPDATE ... RETURNING.
+    async with open_tenant_session(tenant_id, session_factory=session_factory) as tdb:
+        stale_res = await WordPressMediaRepository().finalize_media_object(
+            tdb,
+            tenant_id=tenant_id,
+            object_id=obj.id,
+            sync_status="synced",
+            wp_media_id="999",
+            wp_source_url="https://wp-media.example/wp-content/uploads/stale.webp",
+            expected_job_id="wmj_r1b",
+            expected_fencing_token=1,
+        )
+        assert stale_res is None
+        await tdb.commit()
+
+    async with open_tenant_session(tenant_id, session_factory=session_factory) as tdb:
+        current = (
+            await tdb.execute(select(WordPressMediaObject).where(WordPressMediaObject.id == obj.id))
+        ).scalar_one()
+        assert current.sync_status == "uploading"
+        assert current.wp_media_id is None
+        assert int(current.claiming_fencing_token or 0) == 2
+
+    # Valid owner (token=2) succeeds atomically.
+    async with open_tenant_session(tenant_id, session_factory=session_factory) as tdb:
+        ok_res = await WordPressMediaRepository().finalize_media_object(
+            tdb,
+            tenant_id=tenant_id,
+            object_id=obj.id,
+            sync_status="synced",
+            wp_media_id="955",
+            wp_source_url="https://wp-media.example/wp-content/uploads/valid.webp",
+            wp_mime_type="image/webp",
+            last_synced_at=datetime.now(UTC),
+            expected_job_id="wmj_r1b",
+            expected_fencing_token=2,
+        )
+        assert ok_res is not None
+        assert ok_res.sync_status == "synced"
+        assert ok_res.wp_media_id == "955"
+        assert ok_res.claiming_job_id is None
+        assert ok_res.claiming_fencing_token is None
+        await tdb.commit()
