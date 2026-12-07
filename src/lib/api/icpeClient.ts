@@ -854,6 +854,91 @@ export const icpeClient = {
     return rows.map(mapSyncJob);
   },
 
+  /* ---------- CP-04 WordPress Discovery, Preflight, Drafts & Rank Math Sync ---------- */
+  async testWordPressConnection(siteId: string): Promise<WordPressConnectionTestResponseDto> {
+    return request<WordPressConnectionTestResponseDto>(`/sites/${siteId}/wordpress/test`, {
+      method: "POST",
+    });
+  },
+
+  async discoverWordPressCapabilities(siteId: string): Promise<WordPressCapabilityDto> {
+    return request<WordPressCapabilityDto>(`/sites/${siteId}/wordpress/discover`, {
+      method: "POST",
+    });
+  },
+
+  async getWordPressCapabilities(siteId: string): Promise<WordPressCapabilityDto> {
+    return request<WordPressCapabilityDto>(`/sites/${siteId}/wordpress/capabilities`);
+  },
+
+  async runWordPressPreflight(projectId: string): Promise<WordPressPreflightReportDto> {
+    return request<WordPressPreflightReportDto>(`/projects/${projectId}/wordpress/preflight`, {
+      method: "POST",
+    });
+  },
+
+  async createWordPressDraft(
+    projectId: string,
+    confirmDraftOnly: boolean,
+  ): Promise<WordPressSyncJobDto> {
+    return request<WordPressSyncJobDto>(`/projects/${projectId}/wordpress/drafts`, {
+      method: "POST",
+      body: JSON.stringify({ confirm_draft_only: confirmDraftOnly }),
+    });
+  },
+
+  async updateWordPressDraft(
+    projectId: string,
+    expectedWpPostId: string,
+    confirmDraftOnly: boolean,
+  ): Promise<WordPressSyncJobDto> {
+    return request<WordPressSyncJobDto>(`/projects/${projectId}/wordpress/drafts/update`, {
+      method: "POST",
+      body: JSON.stringify({
+        expected_wp_post_id: expectedWpPostId,
+        confirm_draft_only: confirmDraftOnly,
+      }),
+    });
+  },
+
+  async syncWordPressSeo(projectId: string): Promise<WordPressSyncJobDto> {
+    return request<WordPressSyncJobDto>(`/projects/${projectId}/wordpress/seo-sync`, {
+      method: "POST",
+    });
+  },
+
+  async getWordPressMapping(projectId: string): Promise<WordPressPostMappingDto> {
+    return request<WordPressPostMappingDto>(`/projects/${projectId}/wordpress/mapping`);
+  },
+
+  async listSiteWordPressJobs(siteId: string): Promise<WordPressSyncJobDto[]> {
+    return request<WordPressSyncJobDto[]>(`/sites/${siteId}/wordpress/jobs`);
+  },
+
+  async getWordPressJob(jobId: string): Promise<WordPressSyncJobDto> {
+    return request<WordPressSyncJobDto>(`/wordpress/jobs/${jobId}`);
+  },
+
+  async retryWordPressJob(jobId: string): Promise<WordPressSyncJobDto> {
+    return request<WordPressSyncJobDto>(`/wordpress/jobs/${jobId}/retry`, {
+      method: "POST",
+    });
+  },
+
+  async resolveWordPressJob(
+    jobId: string,
+    body: {
+      action: "attach_existing" | "confirm_no_remote_draft";
+      wp_post_id?: string;
+      note?: string;
+    },
+  ): Promise<WordPressSyncJobDto> {
+    return request<WordPressSyncJobDto>(`/wordpress/jobs/${jobId}/resolve`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    });
+  },
+
   async listInventory(siteId: string): Promise<ContentItem[]> {
     const res = await request<{ items: RawContentPage[] }>(
       `/sites/${siteId}/inventory?page=1&page_size=200`,
@@ -2000,4 +2085,118 @@ export interface ArticleSeoEnrichmentDto {
   decision_note: string | null;
   created_at: string;
   updated_at: string;
+}
+
+export interface WordPressConnectionTestResponseDto {
+  ok: boolean;
+  provider: string;
+  message: string;
+  details: Record<string, unknown>;
+}
+
+export interface WordPressCapabilityDto {
+  id: string;
+  tenant_id: string;
+  site_id: string;
+  wp_version: string | null;
+  rest_api_available: boolean;
+  gutenberg_supported: boolean;
+  post_types: Array<Record<string, unknown>>;
+  categories: Array<Record<string, unknown>>;
+  tags: Array<Record<string, unknown>>;
+  media_upload_supported: boolean;
+  rankmath_detected: boolean;
+  rankmath_advertised_mode: "rest_meta" | "rankmath_api" | "none";
+  rankmath_write_verified: boolean;
+  icpe_correlation_meta_advertised: boolean;
+  icpe_correlation_meta_verified: boolean;
+  discovered_at: string | null;
+  updated_at: string;
+}
+
+export interface WordPressPreflightIssueDto {
+  code: string;
+  message: string;
+  field: string | null;
+}
+
+export interface WordPressPreflightReportDto {
+  ok: boolean;
+  project_id: string;
+  site_id: string;
+  tenant_id: string;
+  article_id: string | null;
+  article_version: number | null;
+  seo_enrichment_id: string | null;
+  seo_version: number | null;
+  language: string;
+  block_count: number;
+  word_count: number;
+  serialized_html_preview: string;
+  blocking_errors: WordPressPreflightIssueDto[];
+  warnings: WordPressPreflightIssueDto[];
+}
+
+export interface WordPressPostMappingDto {
+  id: string;
+  tenant_id: string;
+  site_id: string;
+  project_id: string;
+  article_id: string;
+  article_version: number;
+  seo_enrichment_id: string;
+  seo_version: number;
+  wp_post_id: string;
+  wp_post_type: string;
+  requested_status: "draft";
+  remote_status: string | null;
+  remote_modified_gmt: string | null;
+  wp_edit_url: string | null;
+  wp_preview_url: string | null;
+  sync_status: string;
+  seo_sync_error: string | null;
+  last_synced_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface WordPressSyncEventDto {
+  id: string;
+  tenant_id: string;
+  job_id: string;
+  step: string;
+  status: string;
+  details_json: Record<string, unknown>;
+  created_at: string;
+}
+
+export interface WordPressSyncJobDto {
+  id: string;
+  tenant_id: string;
+  site_id: string;
+  project_id: string;
+  article_id: string;
+  article_version: number;
+  seo_enrichment_id: string;
+  seo_version: number;
+  idempotency_key: string;
+  job_type: string;
+  requested_status: "draft";
+  status: string;
+  worker_id: string | null;
+  fencing_token: number;
+  lease_expires_at: string | null;
+  attempt_count: number;
+  max_attempts: number;
+  next_retry_at: string | null;
+  approved_by: string | null;
+  approved_at: string | null;
+  wp_post_id: string | null;
+  error_code: string | null;
+  error_message: string | null;
+  started_at: string | null;
+  completed_at: string | null;
+  created_at: string;
+  updated_at: string;
+  events: WordPressSyncEventDto[];
 }
