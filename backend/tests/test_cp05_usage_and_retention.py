@@ -1,0 +1,546 @@
+"""PostgreSQL integration tests for CP05-PR2: Media Usage Tracking & Retention Sweeper."""
+
+from __future__ import annotations
+
+import asyncio
+import io
+import uuid
+from datetime import UTC, datetime, timedelta
+
+import pytest
+from fastapi import HTTPException
+from PIL import Image
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
+
+from icpe.db.media_models import MediaAsset, MediaAssetUsage, MediaAuditEvent
+from icpe.db.models import ContentBrief, ContentProject, Site, Tenant
+from icpe.db.session import open_tenant_session
+from icpe.integrations.object_storage import InMemoryObjectStorage, ObjectStorageError
+from icpe.repositories.articles import ArticleRepository
+from icpe.repositories.base import ValidationConflictError
+from icpe.repositories.media import MediaRepository
+from icpe.schemas.articles import (
+    ArticleUpdateRequest,
+    HeadingBlock,
+    ImageBlock,
+    ParagraphBlock,
+)
+from icpe.services.article_service import ArticleService
+from icpe.services.gutenberg import serialize_gutenberg_blocks
+from icpe.services.media_service import (
+    MediaProcessingWorker,
+    MediaRetentionSweeper,
+    MediaService,
+)
+
+
+def _make_png(
+    width: int = 32, height: int = 32, color: tuple[int, int, int] = (40, 90, 140)
+) -> bytes:
+    buf = io.BytesIO()
+    Image.new("RGB", (width, height), color).save(buf, format="PNG")
+    return buf.getvalue()
+
+
+async def _seed_project_and_brief(
+    factory: async_sessionmaker[AsyncSession],
+    *,
+    tenant_id: str,
+    suffix: str,
+) -> tuple[str, str, str]:
+    site_id = f"site_{suffix}"
+    proj_id = f"proj_{suffix}"
+    brief_id = f"brief_{suffix}"
+    async with factory() as s:
+        s.add(Tenant(id=tenant_id, name=f"Tenant {suffix}", status="active"))
+        await s.flush()
+        s.add(
+            Site(
+                id=site_id,
+                tenant_id=tenant_id,
+                domain=f"{suffix}.example.com",
+                name=f"Site {suffix}",
+                cms_type="wordpress",
+                base_url=f"https://{suffix}.example.com",
+            )
+        )
+        await s.flush()
+        s.add(
+            ContentProject(
+                id=proj_id,
+                tenant_id=tenant_id,
+                site_id=site_id,
+                title=f"Topic {suffix}",
+                slug=f"topic-{suffix}",
+                language="fa",
+                status="brief_approved",
+            )
+        )
+        await s.flush()
+        s.add(
+            ContentBrief(
+                id=brief_id,
+                tenant_id=tenant_id,
+                project_id=proj_id,
+                site_id=site_id,
+                version=1,
+                status="approved",
+                eligible_for_production=True,
+                brief_json={"title": f"Brief {suffix}", "outline": []},
+            )
+        )
+        await s.commit()
+    return site_id, proj_id, brief_id
+
+
+@pytest.mark.asyncio
+async def test_article_usage_tracking_idempotency_immutability_and_tenant_isolation(
+    db_session: AsyncSession, db_engine: AsyncEngine
+) -> None:
+    factory = async_sessionmaker(bind=db_engine, expire_on_commit=False, autoflush=False)
+    store = InMemoryObjectStorage()
+    media_svc = MediaService(storage=store)
+    media_repo = MediaRepository()
+    art_repo = ArticleRepository()
+
+    t1 = f"ten-u1-{uuid.uuid4().hex[:6]}"
+    t2 = f"ten-u2-{uuid.uuid4().hex[:6]}"
+    site1, proj1, brief1 = await _seed_project_and_brief(factory, tenant_id=t1, suffix=t1[-6:])
+    _site2, _proj2, _brief2 = await _seed_project_and_brief(factory, tenant_id=t2, suffix=t2[-6:])
+
+    async with open_tenant_session(t1, session_factory=factory) as s:
+        a1 = await media_svc.upload_asset(
+            s, tenant_id=t1, actor="ed-1", filename="hero.png", data=_make_png(32, 32, (10, 20, 30))
+        )
+    async with open_tenant_session(t2, session_factory=factory) as s:
+        other_asset = await media_svc.upload_asset(
+            s,
+            tenant_id=t2,
+            actor="ed-2",
+            filename="other.png",
+            data=_make_png(34, 34, (40, 50, 60)),
+        )
+
+    # Create v1 article with external image + media_asset_id image
+    blocks_v1 = [
+        HeadingBlock(level=2, content="عنوان"),
+        ImageBlock(src="https://cdn.example.com/external.jpg", alt="ext"),
+        ImageBlock(media_asset_id=a1.id, alt="internal"),
+    ]
+    blocks_v1_dicts = [b.model_dump() for b in blocks_v1]
+    html_v1 = serialize_gutenberg_blocks(blocks_v1)
+    assert f'data-media-asset-id="{a1.id}"' in html_v1
+
+    async with open_tenant_session(t1, session_factory=factory) as s:
+        art_v1 = await art_repo.create_article(
+            s,
+            tenant_id=t1,
+            project_id=proj1,
+            site_id=site1,
+            brief_id=brief1,
+            version=1,
+            title="مقاله ۱",
+            slug="article-1",
+            excerpt=None,
+            language="fa",
+            blocks_json=blocks_v1_dicts,
+            serialized_html=html_v1,
+            word_count=10,
+            ai_provider_name=None,
+            ai_model_key=None,
+            ai_correlation_id=None,
+            input_tokens=None,
+            output_tokens=None,
+            measured_cost_usd=None,
+            estimated_cost_usd=None,
+            cost_basis="unknown",
+        )
+        inserted = await media_repo.sync_article_usages(
+            s,
+            tenant_id=t1,
+            project_id=proj1,
+            article_id=art_v1.id,
+            article_version=art_v1.version,
+            blocks_json=blocks_v1_dicts,
+        )
+        assert inserted == 1
+        # Idempotent retry does not duplicate usage rows
+        inserted_again = await media_repo.sync_article_usages(
+            s,
+            tenant_id=t1,
+            project_id=proj1,
+            article_id=art_v1.id,
+            article_version=art_v1.version,
+            blocks_json=blocks_v1_dicts,
+        )
+        assert inserted_again == 0
+        await s.commit()
+
+    # Cross-tenant media_asset_id must be rejected
+    async with open_tenant_session(t1, session_factory=factory) as s:
+        with pytest.raises(ValidationConflictError):
+            await media_repo.sync_article_usages(
+                s,
+                tenant_id=t1,
+                project_id=proj1,
+                article_id=art_v1.id,
+                article_version=99,
+                blocks_json=[ImageBlock(media_asset_id=other_asset.id).model_dump()],
+            )
+        await s.rollback()
+
+    # Create v2 via ArticleService.update_article removing a1 -> v1 usage row is preserved!
+    from types import SimpleNamespace
+    from typing import cast
+
+    from icpe.ai.router import TaskRouter
+    from icpe.repositories.projects import ContentProjectRepository
+
+    art_svc = ArticleService(
+        project_repo=ContentProjectRepository(),
+        article_repo=art_repo,
+        task_router=cast(TaskRouter, SimpleNamespace()),
+    )
+    async with open_tenant_session(t1, session_factory=factory) as s:
+        art_v2 = await art_svc.update_article(
+            s,
+            tenant_id=t1,
+            project_id=proj1,
+            article_id=art_v1.id,
+            body=ArticleUpdateRequest(
+                title="مقاله ۲",
+                blocks=[
+                    ParagraphBlock(content="متن جدید"),
+                    ImageBlock(src="https://cdn.example.com/only-external.jpg", alt="ext2"),
+                ],
+            ),
+            actor="ed-1",
+        )
+        await s.commit()
+        assert art_v2.version == 2
+
+    async with open_tenant_session(t1, session_factory=factory) as s:
+        usages = (
+            (
+                await s.execute(
+                    select(MediaAssetUsage).where(
+                        MediaAssetUsage.tenant_id == t1,
+                        MediaAssetUsage.media_asset_id == a1.id,
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        assert len(usages) == 1
+        assert usages[0].article_id == art_v1.id
+        assert usages[0].article_version == 1
+        assert usages[0].block_index == 2
+
+
+@pytest.mark.asyncio
+async def test_protected_deletion_409_vs_historical_usage_soft_delete(
+    db_session: AsyncSession, db_engine: AsyncEngine
+) -> None:
+    factory = async_sessionmaker(bind=db_engine, expire_on_commit=False, autoflush=False)
+    store = InMemoryObjectStorage()
+    media_svc = MediaService(storage=store)
+    media_repo = MediaRepository()
+    art_repo = ArticleRepository()
+
+    t1 = f"ten-prot-{uuid.uuid4().hex[:6]}"
+    site1, proj1, brief1 = await _seed_project_and_brief(factory, tenant_id=t1, suffix=t1[-6:])
+
+    async with open_tenant_session(t1, session_factory=factory) as s:
+        asset = await media_svc.upload_asset(
+            s, tenant_id=t1, actor="ed-1", filename="prot.png", data=_make_png(30, 30)
+        )
+
+    blocks = [ImageBlock(media_asset_id=asset.id, alt="p").model_dump()]
+    async with open_tenant_session(t1, session_factory=factory) as s:
+        art_v1 = await art_repo.create_article(
+            s,
+            tenant_id=t1,
+            project_id=proj1,
+            site_id=site1,
+            brief_id=brief1,
+            version=1,
+            title="V1",
+            slug="v1",
+            excerpt=None,
+            language="fa",
+            blocks_json=blocks,
+            serialized_html="<p>v1</p>",
+            word_count=1,
+            ai_provider_name=None,
+            ai_model_key=None,
+            ai_correlation_id=None,
+            input_tokens=None,
+            output_tokens=None,
+            measured_cost_usd=None,
+            estimated_cost_usd=None,
+            cost_basis="unknown",
+        )
+        await media_repo.sync_article_usages(
+            s,
+            tenant_id=t1,
+            project_id=proj1,
+            article_id=art_v1.id,
+            article_version=1,
+            blocks_json=blocks,
+        )
+        await s.commit()
+
+    # Latest draft revision blocks deletion with 409 Conflict
+    async with open_tenant_session(t1, session_factory=factory) as s:
+        with pytest.raises(HTTPException) as exc_info:
+            await media_svc.delete_asset(s, tenant_id=t1, asset_id=asset.id, actor="ed-1")
+        assert exc_info.value.status_code == 409
+
+    # Even if v2 exists, if v1 is approved it STILL blocks deletion with 409
+    async with open_tenant_session(t1, session_factory=factory) as s:
+        art_v1_row = await art_repo.get_article(
+            s, tenant_id=t1, project_id=proj1, article_id=art_v1.id
+        )
+        art_v1_row.status = "approved"
+        art_v1_row.ready_for_handoff = True
+        await art_repo.create_article(
+            s,
+            tenant_id=t1,
+            project_id=proj1,
+            site_id=site1,
+            brief_id=brief1,
+            version=2,
+            title="V2",
+            slug="v2",
+            excerpt=None,
+            language="fa",
+            blocks_json=[ParagraphBlock(content="no img").model_dump()],
+            serialized_html="<p>no img</p>",
+            word_count=2,
+            ai_provider_name=None,
+            ai_model_key=None,
+            ai_correlation_id=None,
+            input_tokens=None,
+            output_tokens=None,
+            measured_cost_usd=None,
+            estimated_cost_usd=None,
+            cost_basis="unknown",
+        )
+        await s.commit()
+
+    async with open_tenant_session(t1, session_factory=factory) as s:
+        with pytest.raises(HTTPException) as exc_info2:
+            await media_svc.delete_asset(s, tenant_id=t1, asset_id=asset.id, actor="ed-1")
+        assert exc_info2.value.status_code == 409
+
+    # Once v1 is a superseded historical draft (not approved/pending/latest), soft-delete succeeds
+    # and historical media_asset_usages row is preserved.
+    async with open_tenant_session(t1, session_factory=factory) as s:
+        art_v1_row = await art_repo.get_article(
+            s, tenant_id=t1, project_id=proj1, article_id=art_v1.id
+        )
+        art_v1_row.status = "draft"
+        art_v1_row.ready_for_handoff = False
+        await s.commit()
+
+    async with open_tenant_session(t1, session_factory=factory) as s:
+        await media_svc.delete_asset(s, tenant_id=t1, asset_id=asset.id, actor="ed-1")
+
+    async with open_tenant_session(t1, session_factory=factory) as s:
+        hist_usages = (
+            (
+                await s.execute(
+                    select(MediaAssetUsage).where(
+                        MediaAssetUsage.tenant_id == t1,
+                        MediaAssetUsage.media_asset_id == asset.id,
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        assert len(hist_usages) == 1
+        assert hist_usages[0].article_version == 1
+
+
+@pytest.mark.asyncio
+async def test_retention_sweeper_failed_24h_deleted_7d_orphan_partial_failure_and_concurrency(
+    db_session: AsyncSession, db_engine: AsyncEngine
+) -> None:
+    class FlakyDeleteStorage(InMemoryObjectStorage):
+        def __init__(self) -> None:
+            super().__init__()
+            self.fail_key_once: str | None = None
+
+        async def delete_object(self, *, bucket: str, object_key: str) -> None:
+            if self.fail_key_once and object_key == self.fail_key_once:
+                self.fail_key_once = None
+                raise ObjectStorageError("transient MinIO delete failure")
+            await super().delete_object(bucket=bucket, object_key=object_key)
+
+    factory = async_sessionmaker(bind=db_engine, expire_on_commit=False, autoflush=False)
+    store = FlakyDeleteStorage()
+    media_svc = MediaService(storage=store)
+    media_repo = MediaRepository()
+    now = datetime.now(UTC)
+
+    t1 = f"ten-sw1-{uuid.uuid4().hex[:6]}"
+    t2 = f"ten-sw2-{uuid.uuid4().hex[:6]}"
+    async with factory() as s:
+        s.add_all(
+            [
+                Tenant(id=t1, name="Sweep1", status="active"),
+                Tenant(id=t2, name="Sweep2", status="active"),
+            ]
+        )
+        await s.commit()
+
+    # 1. Ready + soft-deleted asset (both > 7d and < 7d)
+    async with open_tenant_session(t1, session_factory=factory) as s:
+        del_old = await media_svc.upload_asset(
+            s, tenant_id=t1, actor="ed-1", filename="old_del.png", data=_make_png(32, 32, (1, 2, 3))
+        )
+        del_recent = await media_svc.upload_asset(
+            s,
+            tenant_id=t1,
+            actor="ed-1",
+            filename="recent_del.png",
+            data=_make_png(33, 33, (4, 5, 6)),
+        )
+        failed_old = await media_svc.upload_asset(
+            s,
+            tenant_id=t1,
+            actor="ed-1",
+            filename="failed_old.png",
+            data=_make_png(34, 34, (7, 8, 9)),
+        )
+        failed_recent = await media_svc.upload_asset(
+            s,
+            tenant_id=t1,
+            actor="ed-1",
+            filename="failed_recent.png",
+            data=_make_png(35, 35, (10, 11, 12)),
+        )
+
+    # Process del_old so it has both original + web.webp + thumb.webp
+    worker = MediaProcessingWorker(session_factory=factory, storage=store)
+    assert await worker.poll_once() >= 1
+
+    # Soft-delete del_old and del_recent; age del_old past 7d, failed_old past 24h
+    async with open_tenant_session(t1, session_factory=factory) as s:
+        await media_svc.delete_asset(s, tenant_id=t1, asset_id=del_old.id, actor="ed-1")
+        await media_svc.delete_asset(s, tenant_id=t1, asset_id=del_recent.id, actor="ed-1")
+
+    async with open_tenant_session(t1, session_factory=factory) as s:
+        r_old = (
+            await s.execute(select(MediaAsset).where(MediaAsset.id == del_old.id))
+        ).scalar_one()
+        r_old.deleted_at = now - timedelta(days=8)
+        r_f_old = (
+            await s.execute(select(MediaAsset).where(MediaAsset.id == failed_old.id))
+        ).scalar_one()
+        r_f_old.status = "failed"
+        r_f_old.updated_at = now - timedelta(hours=25)
+        r_f_rec = (
+            await s.execute(select(MediaAsset).where(MediaAsset.id == failed_recent.id))
+        ).scalar_one()
+        r_f_rec.status = "failed"
+        r_f_rec.updated_at = now - timedelta(hours=2)
+
+        # Orphaned uploading asset (>24h, no active job)
+        orphan, _ = await media_repo.create_asset_idempotent(
+            s,
+            asset_id="med_orphan_1",
+            tenant_id=t1,
+            site_id=None,
+            sha256_original="f" * 64,
+            original_filename="orphan.png",
+            mime_type="image/png",
+            byte_size=123,
+            width=10,
+            height=10,
+            storage_bucket="icpe-media",
+            original_object_key=f"tenants/{t1}/assets/med_orphan_1/original.png",
+            title="orphan",
+            alt_text="",
+            caption="",
+            category="general",
+            tags=[],
+        )
+        orphan.status = "uploading"
+        orphan.updated_at = now - timedelta(hours=26)
+        await store.put_bytes(
+            bucket="icpe-media",
+            object_key=orphan.original_object_key,
+            data=b"orphan",
+            content_type="image/png",
+        )
+        await s.commit()
+
+    # Tenant 2 asset with >7d soft-delete must NOT be touched if we sweep only t1 asset or
+    # stays isolated per tenant
+    async with open_tenant_session(t2, session_factory=factory) as s:
+        t2_asset = await media_svc.upload_asset(
+            s, tenant_id=t2, actor="ed-2", filename="t2.png", data=_make_png(36, 36, (20, 30, 40))
+        )
+        await media_svc.delete_asset(s, tenant_id=t2, asset_id=t2_asset.id, actor="ed-2")
+
+    # Simulate partial MinIO delete failure on del_old's thumb.webp first
+    store.fail_key_once = f"tenants/{t1}/assets/{del_old.id}/thumb.webp"
+    sweeper = MediaRetentionSweeper(session_factory=factory, storage=store, worker_id="sw-1")
+    # del_old fails partial delete (stays deleting), failed_old and orphan succeed (2 purged)
+    purged_first = await sweeper.sweep_once(now=now)
+    assert purged_first == 2
+
+    async with open_tenant_session(t1, session_factory=factory) as s:
+        # del_old stays in status="deleting" with incomplete cleanup message
+        r_old = (
+            await s.execute(select(MediaAsset).where(MediaAsset.id == del_old.id))
+        ).scalar_one()
+        assert r_old.status == "deleting"
+        assert "cleanup incomplete" in (r_old.error_message or "")
+        # del_recent (<7d) and failed_recent (<24h) remain untouched
+        assert (
+            await s.execute(select(MediaAsset).where(MediaAsset.id == del_recent.id))
+        ).scalar_one_or_none() is not None
+        assert (
+            await s.execute(select(MediaAsset).where(MediaAsset.id == failed_recent.id))
+        ).scalar_one_or_none() is not None
+        # failed_old and orphan were permanently purged, with audit events preserved
+        assert (
+            await s.execute(select(MediaAsset).where(MediaAsset.id == failed_old.id))
+        ).scalar_one_or_none() is None
+        assert (
+            await s.execute(select(MediaAsset).where(MediaAsset.id == orphan.id))
+        ).scalar_one_or_none() is None
+        audits = (
+            (
+                await s.execute(
+                    select(MediaAuditEvent).where(
+                        MediaAuditEvent.tenant_id == t1,
+                        MediaAuditEvent.media_asset_id.in_([failed_old.id, orphan.id]),
+                        MediaAuditEvent.action == "delete",
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        assert len(audits) == 2
+
+    # Retry del_old after lease expiry (now + 130s) via two concurrent sweepers -> only 1 purges
+    future_now = now + timedelta(seconds=130)
+    sweeper2 = MediaRetentionSweeper(session_factory=factory, storage=store, worker_id="sw-2")
+    results = await asyncio.gather(
+        sweeper.sweep_asset(tenant_id=t1, asset_id=del_old.id, now=future_now),
+        sweeper2.sweep_asset(tenant_id=t1, asset_id=del_old.id, now=future_now),
+    )
+    assert results.count(True) == 1
+    assert ("icpe-media", f"tenants/{t1}/assets/{del_old.id}/original.png") not in store._objects
+    assert ("icpe-media", f"tenants/{t1}/assets/{del_old.id}/web.webp") not in store._objects
+    assert ("icpe-media", f"tenants/{t1}/assets/{del_old.id}/thumb.webp") not in store._objects
+
+    # Tenant 2's recent soft-deleted asset and MinIO object remain completely untouched
+    assert ("icpe-media", f"tenants/{t2}/assets/{t2_asset.id}/original.png") in store._objects

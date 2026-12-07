@@ -18,6 +18,7 @@ from icpe.db.models import Article
 from icpe.events import DomainEventType, event_bus
 from icpe.repositories.articles import ArticleRepository
 from icpe.repositories.base import ValidationConflictError
+from icpe.repositories.media import MediaRepository
 from icpe.repositories.projects import ContentProjectRepository
 from icpe.schemas.articles import (
     ArticleDecision,
@@ -48,10 +49,12 @@ class ArticleService:
         project_repo: ContentProjectRepository,
         article_repo: ArticleRepository,
         task_router: TaskRouter,
+        media_repo: MediaRepository | None = None,
     ) -> None:
         self._projects = project_repo
         self._articles = article_repo
         self._router = task_router
+        self._media_repo = media_repo or MediaRepository()
 
     async def generate_article(
         self,
@@ -204,6 +207,14 @@ class ArticleService:
             cost_basis=usage_rec.cost_basis if usage_rec else "unknown",
         )
         await db.flush()
+        await self._media_repo.sync_article_usages(
+            db,
+            tenant_id=tenant_id,
+            project_id=project.id,
+            article_id=article.id,
+            article_version=article.version,
+            blocks_json=blocks_dicts,
+        )
 
         await event_bus.publish(
             db,
@@ -273,6 +284,14 @@ class ArticleService:
             cost_basis="unknown",
         )
         await db.flush()
+        await self._media_repo.sync_article_usages(
+            db,
+            tenant_id=tenant_id,
+            project_id=project.id,
+            article_id=new_article.id,
+            article_version=new_article.version,
+            blocks_json=blocks_dicts,
+        )
 
         await event_bus.publish(
             db,

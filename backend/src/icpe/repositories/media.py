@@ -6,9 +6,10 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from fastapi import HTTPException, status
-from sqlalchemy import func, or_, select, text, update
+from sqlalchemy import delete, exists, func, or_, select, text, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
 
 from icpe.db.media_models import (
     MediaAsset,
@@ -16,8 +17,24 @@ from icpe.db.media_models import (
     MediaAuditEvent,
     MediaProcessingDispatch,
     MediaProcessingJob,
+    WordPressMediaSyncJob,
 )
-from icpe.db.models import new_id
+from icpe.db.models import Article, ContentProject, new_id
+from icpe.repositories.base import ValidationConflictError
+
+
+def extract_media_asset_usages(blocks_json: list[Any]) -> list[tuple[int, str]]:
+    """Extract `(block_index, media_asset_id)` references from `core/image` blocks."""
+    refs: list[tuple[int, str]] = []
+    for idx, block in enumerate(blocks_json):
+        if not isinstance(block, dict):
+            continue
+        if str(block.get("type") or "").strip() != "core/image":
+            continue
+        raw_id = block.get("media_asset_id")
+        if isinstance(raw_id, str) and raw_id.strip():
+            refs.append((idx, raw_id.strip()))
+    return refs
 
 
 class MediaRepository:
@@ -470,6 +487,354 @@ class MediaRepository:
             MediaAssetUsage.media_asset_id == asset_id,
         )
         return int((await db.execute(stmt)).scalar_one() or 0)
+
+    async def count_protected_usages(
+        self, db: AsyncSession, *, tenant_id: str, asset_id: str
+    ) -> int:
+        """Count usages on active (latest draft, pending_approval) or approved article revisions."""
+        art_alias = aliased(Article, name="a_latest")
+        latest_version_sq = (
+            select(func.max(art_alias.version))
+            .where(
+                art_alias.tenant_id == tenant_id,
+                art_alias.project_id == Article.project_id,
+            )
+            .correlate(Article)
+            .scalar_subquery()
+        )
+        stmt = (
+            select(func.count(MediaAssetUsage.id))
+            .select_from(MediaAssetUsage)
+            .join(
+                Article,
+                (Article.id == MediaAssetUsage.article_id)
+                & (Article.project_id == MediaAssetUsage.project_id)
+                & (Article.tenant_id == MediaAssetUsage.tenant_id),
+            )
+            .join(
+                ContentProject,
+                (ContentProject.id == Article.project_id)
+                & (ContentProject.tenant_id == Article.tenant_id),
+            )
+            .where(
+                MediaAssetUsage.tenant_id == tenant_id,
+                MediaAssetUsage.media_asset_id == asset_id,
+                or_(
+                    Article.status == "approved",
+                    Article.ready_for_handoff.is_(True),
+                    ContentProject.approved_article_id == Article.id,
+                    Article.status == "pending_approval",
+                    (Article.status == "draft") & (Article.version == latest_version_sq),
+                ),
+            )
+        )
+        return int((await db.execute(stmt)).scalar_one() or 0)
+
+    async def sync_article_usages(
+        self,
+        db: AsyncSession,
+        *,
+        tenant_id: str,
+        project_id: str,
+        article_id: str,
+        article_version: int,
+        blocks_json: list[Any],
+    ) -> int:
+        """Idempotently record `media_asset_usages` for an immutable article revision."""
+        refs = extract_media_asset_usages(blocks_json)
+        if not refs:
+            return 0
+
+        distinct_ids = sorted({mid for _, mid in refs})
+        found_rows = (
+            (
+                await db.execute(
+                    select(MediaAsset.id).where(
+                        MediaAsset.tenant_id == tenant_id,
+                        MediaAsset.id.in_(distinct_ids),
+                        MediaAsset.deleted_at.is_(None),
+                        MediaAsset.status != "deleting",
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        found_set = set(found_rows)
+        missing = [mid for mid in distinct_ids if mid not in found_set]
+        if missing:
+            raise ValidationConflictError(
+                f"Referenced media asset(s) not found or unavailable for tenant: "
+                f"{', '.join(missing)}"
+            )
+
+        now = datetime.now(UTC)
+        dialect = db.bind.dialect.name if db.bind is not None else ""
+        if dialect == "postgresql":
+            rows = [
+                {
+                    "id": new_id("mau"),
+                    "tenant_id": tenant_id,
+                    "media_asset_id": media_asset_id,
+                    "project_id": project_id,
+                    "article_id": article_id,
+                    "article_version": article_version,
+                    "block_index": block_index,
+                    "created_at": now,
+                    "updated_at": now,
+                }
+                for block_index, media_asset_id in refs
+            ]
+            stmt = (
+                pg_insert(MediaAssetUsage)
+                .values(rows)
+                .on_conflict_do_nothing(constraint="uq_media_asset_usages_ref")
+            )
+            res = await db.execute(stmt)
+            return int(getattr(res, "rowcount", 0) or 0)
+
+        inserted = 0
+        for block_index, media_asset_id in refs:
+            existing = (
+                await db.execute(
+                    select(MediaAssetUsage.id).where(
+                        MediaAssetUsage.tenant_id == tenant_id,
+                        MediaAssetUsage.media_asset_id == media_asset_id,
+                        MediaAssetUsage.article_id == article_id,
+                        MediaAssetUsage.article_version == article_version,
+                        MediaAssetUsage.block_index == block_index,
+                    )
+                )
+            ).scalar_one_or_none()
+            if existing is None:
+                db.add(
+                    MediaAssetUsage(
+                        id=new_id("mau"),
+                        tenant_id=tenant_id,
+                        media_asset_id=media_asset_id,
+                        project_id=project_id,
+                        article_id=article_id,
+                        article_version=article_version,
+                        block_index=block_index,
+                    )
+                )
+                inserted += 1
+        await db.flush()
+        return inserted
+
+    async def find_tenant_sweep_candidates(
+        self,
+        db: AsyncSession,
+        *,
+        tenant_id: str,
+        failed_cutoff: datetime,
+        deleted_cutoff: datetime,
+        stale_deleting_cutoff: datetime,
+        orphan_cutoff: datetime,
+        limit: int = 25,
+    ) -> list[str]:
+        active_proc_exists = exists(
+            select(MediaProcessingJob.id).where(
+                MediaProcessingJob.tenant_id == MediaAsset.tenant_id,
+                MediaProcessingJob.media_asset_id == MediaAsset.id,
+                MediaProcessingJob.status.in_(("queued", "running")),
+            )
+        )
+        stmt = (
+            select(MediaAsset.id)
+            .where(
+                MediaAsset.tenant_id == tenant_id,
+                or_(
+                    (
+                        (MediaAsset.status == "failed")
+                        & MediaAsset.deleted_at.is_(None)
+                        & (MediaAsset.updated_at <= failed_cutoff)
+                    ),
+                    (
+                        MediaAsset.deleted_at.is_not(None)
+                        & (MediaAsset.status != "deleting")
+                        & (MediaAsset.deleted_at <= deleted_cutoff)
+                    ),
+                    (
+                        (MediaAsset.status == "deleting")
+                        & (MediaAsset.updated_at <= stale_deleting_cutoff)
+                    ),
+                    (
+                        MediaAsset.status.in_(("uploading", "processing"))
+                        & MediaAsset.deleted_at.is_(None)
+                        & (MediaAsset.updated_at <= orphan_cutoff)
+                        & (~active_proc_exists)
+                    ),
+                ),
+            )
+            .order_by(MediaAsset.updated_at.asc())
+            .limit(limit)
+        )
+        return list((await db.execute(stmt)).scalars().all())
+
+    async def claim_asset_for_sweep(
+        self,
+        db: AsyncSession,
+        *,
+        tenant_id: str,
+        asset_id: str,
+        lease_tag: str,
+        failed_cutoff: datetime,
+        deleted_cutoff: datetime,
+        stale_deleting_cutoff: datetime,
+        orphan_cutoff: datetime,
+        now: datetime | None = None,
+    ) -> tuple[MediaAsset, list[str], str] | None:
+        ts = now or datetime.now(UTC)
+        stmt = (
+            select(MediaAsset)
+            .where(
+                MediaAsset.id == asset_id,
+                MediaAsset.tenant_id == tenant_id,
+            )
+            .with_for_update(skip_locked=True)
+        )
+        asset = (await db.execute(stmt)).scalar_one_or_none()
+        if asset is None:
+            return None
+
+        active_proc = (
+            await db.execute(
+                select(MediaProcessingJob.id).where(
+                    MediaProcessingJob.tenant_id == tenant_id,
+                    MediaProcessingJob.media_asset_id == asset.id,
+                    MediaProcessingJob.status.in_(("queued", "running")),
+                    or_(
+                        MediaProcessingJob.lease_expires_at.is_(None),
+                        MediaProcessingJob.lease_expires_at >= ts,
+                    ),
+                )
+            )
+        ).first()
+        if active_proc is not None:
+            return None
+
+        active_wp = (
+            await db.execute(
+                select(WordPressMediaSyncJob.id).where(
+                    WordPressMediaSyncJob.tenant_id == tenant_id,
+                    WordPressMediaSyncJob.media_asset_id == asset.id,
+                    WordPressMediaSyncJob.status.in_(("pending", "queued", "running")),
+                )
+            )
+        ).first()
+        if active_wp is not None:
+            return None
+
+        eligible = (
+            (
+                asset.status == "failed"
+                and asset.deleted_at is None
+                and asset.updated_at <= failed_cutoff
+            )
+            or (
+                asset.deleted_at is not None
+                and asset.status != "deleting"
+                and asset.deleted_at <= deleted_cutoff
+            )
+            or (asset.status == "deleting" and asset.updated_at <= stale_deleting_cutoff)
+            or (
+                asset.status in ("uploading", "processing")
+                and asset.deleted_at is None
+                and asset.updated_at <= orphan_cutoff
+            )
+        )
+        if not eligible:
+            return None
+
+        if await self.count_protected_usages(db, tenant_id=tenant_id, asset_id=asset.id) > 0:
+            return None
+
+        keys: list[str] = [asset.original_object_key]
+        for variant in (asset.variants_json or {}).values():
+            if isinstance(variant, dict) and isinstance(variant.get("key"), str):
+                k = variant["key"].strip()
+                if k and k not in keys:
+                    keys.append(k)
+
+        prev_status = asset.status
+        asset.status = "deleting"
+        asset.error_code = lease_tag
+        asset.error_message = None
+        asset.updated_at = ts
+        await db.flush()
+        return asset, keys, prev_status
+
+    async def record_sweep_partial_failure(
+        self,
+        db: AsyncSession,
+        *,
+        tenant_id: str,
+        asset_id: str,
+        lease_tag: str,
+        failed_keys: list[str],
+        now: datetime | None = None,
+    ) -> bool:
+        ts = now or datetime.now(UTC)
+        res = await db.execute(
+            update(MediaAsset)
+            .where(
+                MediaAsset.id == asset_id,
+                MediaAsset.tenant_id == tenant_id,
+                MediaAsset.status == "deleting",
+                MediaAsset.error_code == lease_tag,
+            )
+            .values(
+                error_message=f"MinIO cleanup incomplete for: {', '.join(failed_keys)}",
+                updated_at=ts,
+            )
+        )
+        return int(getattr(res, "rowcount", 0) or 0) > 0
+
+    async def finalize_asset_purge(
+        self,
+        db: AsyncSession,
+        *,
+        tenant_id: str,
+        asset_id: str,
+        lease_tag: str,
+        actor: str,
+        details_json: dict[str, Any],
+    ) -> bool:
+        asset = (
+            await db.execute(
+                select(MediaAsset)
+                .where(
+                    MediaAsset.id == asset_id,
+                    MediaAsset.tenant_id == tenant_id,
+                    MediaAsset.status == "deleting",
+                    MediaAsset.error_code == lease_tag,
+                )
+                .with_for_update()
+            )
+        ).scalar_one_or_none()
+        if asset is None:
+            return False
+        if await self.count_protected_usages(db, tenant_id=tenant_id, asset_id=asset_id) > 0:
+            return False
+
+        await self.append_audit_event(
+            db,
+            tenant_id=tenant_id,
+            media_asset_id=asset_id,
+            actor=actor,
+            action="delete",
+            details_json=details_json,
+        )
+        res = await db.execute(
+            delete(MediaAsset).where(
+                MediaAsset.id == asset_id,
+                MediaAsset.tenant_id == tenant_id,
+                MediaAsset.status == "deleting",
+                MediaAsset.error_code == lease_tag,
+            )
+        )
+        return int(getattr(res, "rowcount", 0) or 0) > 0
 
     async def soft_delete_asset(
         self, db: AsyncSession, *, tenant_id: str, asset: MediaAsset

@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from icpe.schemas.projects import CostBasis
 
@@ -49,9 +49,16 @@ class SeparatorBlock(BaseModel):
 
 class ImageBlock(BaseModel):
     type: Literal["core/image"] = "core/image"
-    src: str = Field(min_length=1, max_length=2000)
+    src: str = Field(default="", max_length=2000)
+    media_asset_id: str | None = Field(default=None, max_length=64)
     alt: str = Field(default="", max_length=500)
     caption: str = Field(default="", max_length=1000)
+
+    @model_validator(mode="after")
+    def _require_src_or_media_asset(self) -> ImageBlock:
+        if not self.src.strip() and not (self.media_asset_id and self.media_asset_id.strip()):
+            raise ValueError("ImageBlock requires either 'src' or 'media_asset_id'.")
+        return self
 
 
 class TableBlock(BaseModel):

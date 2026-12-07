@@ -4,15 +4,18 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import uuid
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 from fastapi import HTTPException, status
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from icpe.config import Settings, get_settings
 from icpe.db.media_models import MediaAsset
-from icpe.db.models import new_id
+from icpe.db.models import Tenant, new_id
 from icpe.db.session import open_tenant_session
 from icpe.integrations.object_storage import (
     ObjectStorageBackend,
@@ -60,7 +63,7 @@ class MediaService:
         include_urls: bool = True,
         deduplicated: bool = False,
     ) -> MediaAssetRead:
-        usage_count = await self._repo.count_active_usages(
+        usage_count = await self._repo.count_protected_usages(
             db, tenant_id=tenant_id, asset_id=asset.id
         )
         preview_url: str | None = None
@@ -332,13 +335,13 @@ class MediaService:
         asset = await self._repo.get_asset(
             db, tenant_id=tenant_id, asset_id=asset_id, for_update=True
         )
-        usages = await self._repo.count_active_usages(db, tenant_id=tenant_id, asset_id=asset.id)
+        usages = await self._repo.count_protected_usages(db, tenant_id=tenant_id, asset_id=asset.id)
         if usages > 0:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
                 detail=(
-                    f"Media asset is referenced by {usages} article revision(s) "
-                    "and cannot be deleted."
+                    f"Media asset is referenced by {usages} active or approved article "
+                    "revision(s) and cannot be deleted."
                 ),
             )
         await self._repo.soft_delete_asset(db, tenant_id=tenant_id, asset=asset)
@@ -616,3 +619,128 @@ class MediaProcessingWorker:
                 await self._cleanup_keys(bucket=bucket, keys=attempted_keys, tenant_id=tenant_id)
                 raise
         return True
+
+
+class MediaRetentionSweeper:
+    """Tenant-scoped, lease-fenced retention and orphan cleanup sweeper for `media_assets`."""
+
+    def __init__(
+        self,
+        *,
+        session_factory: async_sessionmaker[AsyncSession],
+        storage: ObjectStorageBackend,
+        worker_id: str = "media-sweeper-1",
+        settings: Settings | None = None,
+        lease_seconds: int = 120,
+    ) -> None:
+        self._session_factory = session_factory
+        self._storage = storage
+        self._worker_id = worker_id
+        self._settings = settings or get_settings()
+        self._lease_seconds = lease_seconds
+        self._repo = MediaRepository()
+
+    def _cutoffs(self, ts: datetime) -> tuple[datetime, datetime, datetime, datetime]:
+        failed_cutoff = ts - timedelta(hours=24)
+        deleted_cutoff = ts - timedelta(days=self._settings.media_soft_delete_retention_days)
+        stale_deleting_cutoff = ts - timedelta(seconds=self._lease_seconds)
+        orphan_cutoff = ts - timedelta(hours=24)
+        return failed_cutoff, deleted_cutoff, stale_deleting_cutoff, orphan_cutoff
+
+    async def sweep_once(self, *, now: datetime | None = None, limit_per_tenant: int = 25) -> int:
+        ts = now or datetime.now(UTC)
+        failed_cutoff, deleted_cutoff, stale_deleting_cutoff, orphan_cutoff = self._cutoffs(ts)
+        async with self._session_factory() as db:
+            tenant_ids = list(
+                (await db.execute(select(Tenant.id).where(Tenant.status == "active")))
+                .scalars()
+                .all()
+            )
+
+        purged = 0
+        for tenant_id in tenant_ids:
+            async with open_tenant_session(tenant_id, session_factory=self._session_factory) as db:
+                candidate_ids = await self._repo.find_tenant_sweep_candidates(
+                    db,
+                    tenant_id=tenant_id,
+                    failed_cutoff=failed_cutoff,
+                    deleted_cutoff=deleted_cutoff,
+                    stale_deleting_cutoff=stale_deleting_cutoff,
+                    orphan_cutoff=orphan_cutoff,
+                    limit=limit_per_tenant,
+                )
+            for asset_id in candidate_ids:
+                if await self.sweep_asset(tenant_id=tenant_id, asset_id=asset_id, now=ts):
+                    purged += 1
+        return purged
+
+    async def sweep_asset(
+        self, *, tenant_id: str, asset_id: str, now: datetime | None = None
+    ) -> bool:
+        ts = now or datetime.now(UTC)
+        failed_cutoff, deleted_cutoff, stale_deleting_cutoff, orphan_cutoff = self._cutoffs(ts)
+        lease_tag = f"sweep:{self._worker_id}:{uuid.uuid4().hex[:8]}"
+
+        async with open_tenant_session(tenant_id, session_factory=self._session_factory) as db:
+            claimed = await self._repo.claim_asset_for_sweep(
+                db,
+                tenant_id=tenant_id,
+                asset_id=asset_id,
+                lease_tag=lease_tag,
+                failed_cutoff=failed_cutoff,
+                deleted_cutoff=deleted_cutoff,
+                stale_deleting_cutoff=stale_deleting_cutoff,
+                orphan_cutoff=orphan_cutoff,
+                now=ts,
+            )
+            if claimed is None:
+                return False
+            asset, keys_to_delete, prev_status = claimed
+            bucket = asset.storage_bucket
+            await db.commit()
+
+        # Perform MinIO deletions outside any database transaction or row lock.
+        failed_keys: list[str] = []
+        for key in keys_to_delete:
+            try:
+                await self._storage.delete_object(bucket=bucket, object_key=key)
+            except Exception:
+                failed_keys.append(key)
+                logger.warning(
+                    "Sweeper failed to delete MinIO object tenant=%s asset=%s key=%s",
+                    tenant_id,
+                    asset_id,
+                    key,
+                    exc_info=True,
+                )
+
+        if failed_keys:
+            async with open_tenant_session(tenant_id, session_factory=self._session_factory) as db:
+                await self._repo.record_sweep_partial_failure(
+                    db,
+                    tenant_id=tenant_id,
+                    asset_id=asset_id,
+                    lease_tag=lease_tag,
+                    failed_keys=failed_keys,
+                    now=ts,
+                )
+                await db.commit()
+            return False
+
+        async with open_tenant_session(tenant_id, session_factory=self._session_factory) as db:
+            purged = await self._repo.finalize_asset_purge(
+                db,
+                tenant_id=tenant_id,
+                asset_id=asset_id,
+                lease_tag=lease_tag,
+                actor=self._worker_id,
+                details_json={
+                    "previous_status": prev_status,
+                    "purged_keys": keys_to_delete,
+                },
+            )
+            if purged:
+                await db.commit()
+            else:
+                await db.rollback()
+            return purged
