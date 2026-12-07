@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { Pencil, Plug, Plus } from "lucide-react";
+import { Pencil, Plug, Plus, ShieldCheck } from "lucide-react";
 import { PageHeader } from "@/components/common/PageHeader";
 import { DemoBadge } from "@/components/common/DemoBadge";
 import { SectionCard } from "@/components/common/SectionCard";
@@ -25,6 +25,7 @@ import type { Site } from "@/types/domain";
 import { SiteHydrationGate, useSites } from "./SiteContext";
 import { SiteSelector } from "./SiteSelector";
 import { ConnectionIndicators } from "./ConnectionIndicators";
+import { WordPressCapabilitiesDialog } from "@/features/wordpress/WordPressCapabilitiesDialog";
 
 export function SitesPage() {
   return (
@@ -39,6 +40,7 @@ function SitesPageContent() {
     useSites();
   const [editing, setEditing] = useState<Site | "new" | null>(null);
   const [configuring, setConfiguring] = useState<Site | null>(null);
+  const [inspectingCaps, setInspectingCaps] = useState<Site | null>(null);
 
   return (
     <>
@@ -125,9 +127,14 @@ function SitesPageContent() {
                       انتخاب
                     </Button>
                     {mode === "live" && (
-                      <Button size="sm" variant="outline" onClick={() => setConfiguring(s)}>
-                        <Plug className="size-4" /> تنظیم اتصال
-                      </Button>
+                      <>
+                        <Button size="sm" variant="outline" onClick={() => setConfiguring(s)}>
+                          <Plug className="size-4" /> تنظیم اتصال
+                        </Button>
+                        <Button size="sm" variant="outline" onClick={() => setInspectingCaps(s)}>
+                          <ShieldCheck className="size-4" /> قابلیت‌های WP
+                        </Button>
+                      </>
                     )}
                     <Button
                       size="sm"
@@ -164,6 +171,13 @@ function SitesPageContent() {
             await refreshSites();
             setConfiguring(null);
           }}
+        />
+      )}
+
+      {inspectingCaps && (
+        <WordPressCapabilitiesDialog
+          site={inspectingCaps}
+          onClose={() => setInspectingCaps(null)}
         />
       )}
     </>

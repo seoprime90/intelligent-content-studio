@@ -33,6 +33,7 @@ import type { StatusTone } from "@/config/lifecycle";
 import { useAuth } from "@/features/auth/useAuth";
 import { SiteHydrationGate, useSites } from "@/features/keywords/SiteContext";
 import { SiteSelector } from "@/features/keywords/SiteSelector";
+import { WordPressPublishPanel } from "@/features/wordpress/WordPressPublishPanel";
 import {
   IcpeApiError,
   icpeClient,
@@ -1349,6 +1350,12 @@ function SeoWorkspace({
           </div>
         )}
       </SectionCard>
+
+      {project && <WordPressPublishPanel projectId={project.id} siteId={project.site_id} />}
+
+      {project && (
+        <WordPressPublishPanel projectId={project.id} siteId={project.site_id} />
+      )}
     </div>
   );
 }

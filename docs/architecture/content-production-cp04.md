@@ -1,8 +1,14 @@
 # CP-04: WordPress Integration & Draft Publisher — Technical Architecture Blueprint v1.1
 
-- **Status:** Proposed (Finalized Design for Product Owner Review)
+- **Status:** In Progress — CP04-PR1 through CP04-PR4 Merged; CP04-PR5 Pending (CP-04 is not complete until CP04-PR5 is merged)
 - **Date:** 2026-12-06
 - **Prerequisites:** CP-02 (`dbd298d`), CP-03 (`fe0da7b`, `d3c8682`, `31bf6aa`)
+- **PR Status Summary:**
+  - `CP04-PR1`: **Merged** (PR #31, `8042131fd5147e9a852976856e19e754b04a354e`)
+  - `CP04-PR2`: **Merged** (PR #32, `a0bffb49bdba789b273e45c633b079e8fd492699`)
+  - `CP04-PR3`: **Merged** (PR #33, `551c7f26b5113567c11fc79ab73714aa7c3f4a02`)
+  - `CP04-PR4`: **Merged** (PR #34, `6667acc82f84feada01f1647881dcbef1b3b92ce`)
+  - `CP04-PR5`: **Pending** (`feat/cp-04-frontend-and-e2e`)
 
 ---
 
@@ -12,7 +18,7 @@ CP-04 runs inside the existing FastAPI + PostgreSQL + Redis Modular Monolith wit
 
 - `backend/src/icpe/security/network.py` — Outbound SSRF, DNS-pinning, IP-blocklist, TLS/SNI, redirect, and proxy-bypass guards.
 - `backend/src/icpe/integrations/wordpress.py` (or `wordpress_draft_adapter.py`) — Read-only discovery (`WordPressRestAdapter`) + draft-only write adapter (`WordPressDraftAdapter`).
-- `backend/src/icpe/integrations/rankmath.py` — Dedicated `RankMathAdapter` (capability detection, meta/schema write, read-back verification).
+- `backend/src/icpe/integrations/rankmath.py` — Dedicated `RankMathAdapter` (V1 5-field metadata write, strict fallback gating, mandatory `context=edit` read-back verification).
 - `backend/src/icpe/services/gutenberg.py` — Extended deterministic Gutenberg block serializer & sanitizer (`heading`, `paragraph`, `list`, `quote`, `code`, `separator`, `image`, `table`, `faq`, safe fallback).
 - `backend/src/icpe/services/wp_preflight_service.py` — Deterministic preflight validation.
 - `backend/src/icpe/services/wp_publish_service.py` — Human-approval gate, idempotency key creation, job enqueueing, retry, and manual recovery.
@@ -110,9 +116,10 @@ The 4 tenant-scoped domain tables (`wordpress_site_capabilities`, `wordpress_pos
   - **Ambiguous Outcome & GET-to-POST Race Condition:** Standard WordPress REST does **not** provide atomic conditional writes (`ETag`/`If-Match`). V1's pre-check + post-check reduces risk but **cannot** guarantee atomic protection against concurrent external edits occurring between `GET` and `POST`. If `update_draft` times out, returns an ambiguous outcome, or fails post-update read-back verification, transition immediately to `requires_attention` (`error_code="unknown_update_outcome"` / `"remote_state_mismatch"`) and **never blindly retry**.
   - **Future Enhancement (Not V1):** An optional WordPress-side conditional-update capability (e.g., `If-Match` / `modified_gmt` precondition header) may be added later, but is not a V1 dependency.
 
-### 5.3 Rank Math Capability Detection, Schema Transfer & Partial Sync
-- **Advertised vs. Verified Capability:** Read-only `discover` only records `rankmath_advertised_mode` and sets `rankmath_write_verified = False`. Only an authenticated write + read-back verification (`GET /wp-json/wp/v2/posts/{id}?context=edit`) proves `rankmath_write_verified = True`.
-- **Schema Ownership & No Duplicate JSON-LD (V1):** Rank Math is the primary JSON-LD `@graph` emitter on WordPress. ICPE must **never** inject `<script type="application/ld+json">` into Gutenberg post content (`serialized_html`), preventing duplicate schema output. ICPE transfers Rank Math meta fields (`rank_math_title`, `rank_math_description`, `rank_math_focus_keyword`, `rank_math_canonical_url`, `rank_math_robots`) and supported `rank_math_schema_*` meta if writable; otherwise `schema_json` remains ICPE's canonical handoff record.
+### 5.3 Rank Math Capability Detection, Schema Ownership & Partial Sync
+- **Advertised vs. Verified Capability:** Read-only `discover` only records `rankmath_advertised_mode` and sets `rankmath_write_verified = False`. Only an authenticated write + read-back verification (`GET /wp-json/wp/v2/posts/{id}?context=edit`) proves `rankmath_write_verified = True`. Every Rank Math write requires authenticated `context=edit` read-back verification.
+- **V1 Metadata Scope & Canonical Schema Ownership:** Rank Math is the primary JSON-LD `@graph` emitter on WordPress. ICPE must **never** inject `<script type="application/ld+json">` into Gutenberg post content (`serialized_html`), preventing duplicate schema output. V1 transfers **only** the five core Rank Math fields (`rank_math_title`, `rank_math_description`, `rank_math_focus_keyword`, `rank_math_canonical_url`, `rank_math_robots`). `schema_json_ld` and `rank_math_schema_*` are excluded from V1; `schema_json` remains ICPE's canonical reference.
+- **Strict Fallback Policy:** Fallback from `rest_meta` to `POST /wp-json/rankmath/v1/updateMeta` is permitted **only** when BOTH conditions are satisfied: (1) WordPress explicitly returns `400 rest_invalid_param` identifying `meta` as the incompatible parameter, AND (2) Rank Math API availability is independently and explicitly advertised or verified. `rankmath_detected` alone never authorizes fallback, and generic `400`, `401`/`403`, and `5xx`/timeouts never trigger fallback. With the current `0009` `wordpress_site_capabilities` schema (`rankmath_advertised_mode`), `rest_meta` sites fail closed (`rankmath_api_available=False`) when independent Rank Math API availability is not recorded.
 - **Partial Sync:** If draft creation (`wp_post_id` with `remote_status="draft"`) succeeds and Rank Math write or read-back verification fails (or `rankmath_advertised_mode == "none"`), record `job.status = "partial_failure"` and `mapping.sync_status = "partial_seo_failed"` with remediation guidance. Retrying runs `job_type = "retry_seo_sync"` against the existing `wp_post_id` without creating another draft.
 
 ### 5.4 Worker Crash & Shutdown Recovery
@@ -138,18 +145,18 @@ The 4 tenant-scoped domain tables (`wordpress_site_capabilities`, `wordpress_pos
 
 ## 7. Prioritized PR Implementation Plan
 
-| PR | Task ID & Branch | Owner | Dependencies | Scope & Acceptance Criteria | Risk | Test Plan |
+| PR | Task ID & Branch | Status & Ref | Dependencies | Scope & Acceptance Criteria | Risk | Test Plan |
 | --- | --- | --- | --- | --- | --- | --- |
-| **1** | `CP04-PR1` (`feat/cp-04-wp-ssrf-and-discovery`) | Eng Lead | Merged CP-03 | `network.py` SSRF/DNS-pinning guard, `0009` migration (5 tables: 4 tenant-scoped with `FORCE RLS` + composite FKs, plus global `wordpress_sync_dispatch` with composite FK `(job_id, tenant_id)` and no `icpe_mcp_readonly` grant), read-only WP & Rank Math discovery + APIs, ADR-006. | High | SSRF/private-IP/ULA/redirect & real-TCP-IP integration tests, Alembic 5-table cycle, composite FK rejection on `wordpress_sync_dispatch`, live non-owner RLS & `icpe_mcp_readonly` exclusion tests, `respx` discovery tests. |
-| **2** | `CP04-PR2` (`feat/cp-04-preflight-gutenberg`) | Eng Lead | `CP04-PR1` | Extend `gutenberg.py` (`core/image` URL-validated, `core/table`, `faq`, safe fallback, tag balance validation) + `WpPreflightService` + `POST .../preflight`. | Low–Med | XSS escaping, balanced-tag checks, stale-version & unapproved-link preflight tests. |
-| **3** | `CP04-PR3` (`feat/cp-04-worker-and-drafts`) | Eng Lead | `CP04-PR1`, `CP04-PR2` | `wordpress_sync_dispatch` + `wp_sync_worker` + Redis wakeup, `WpPublishService`, `POST .../drafts` & `/drafts/update`, `context=edit` pre-update draft/drift check + `update_draft` without `status` + **post-update read-back verification**, `requires_attention` + `/resolve`, ADR-008. | High | Crash-lease & `fencing_token` tests, first-write timeout -> `requires_attention`, `update_draft` omitting `status` + blocked if `remote_status != 'draft'` or `remote_modified_gmt` drifted + post-update read-back verification (`remote_status == 'draft'` & article version/content), ambiguous update -> `requires_attention`. |
-| **4** | `CP04-PR4` (`feat/cp-04-rankmath-sync`) | Eng Lead | `CP04-PR3` | `RankMathAdapter` (tiered meta write + read-back verification), `partial_seo_failed` state, `retry_seo_sync` without duplicate draft, ADR-007. | Medium | `respx` tests for writable REST meta, `updateMeta`, read-back mismatch, and draft-preserving retry. |
-| **5** | `CP04-PR5` (`feat/cp-04-frontend-and-e2e`) | Eng Lead | `CP04-PR4` | Frontend preflight, draft-only approval, live job timeline, `requires_attention` recovery & `partial_seo_failed` UI on `/seo` + site capabilities UI. | Low–Med | Vitest UI tests, `tsc`, `eslint`, `vite build`, full backend E2E verification. |
+| **1** | `CP04-PR1` (`feat/cp-04-wp-ssrf-and-discovery`) | **Merged** — PR #31 (`8042131`) | Merged CP-03 | `network.py` SSRF/DNS-pinning guard, `0009` migration (5 tables: 4 tenant-scoped with `FORCE RLS` + composite FKs, plus global `wordpress_sync_dispatch` with composite FK `(job_id, tenant_id)` and no `icpe_mcp_readonly` grant), read-only WP & Rank Math discovery + APIs, ADR-006. | High | SSRF/private-IP/ULA/redirect & real-TCP-IP integration tests, Alembic 5-table cycle, composite FK rejection on `wordpress_sync_dispatch`, live non-owner RLS & `icpe_mcp_readonly` exclusion tests, `respx` discovery tests. |
+| **2** | `CP04-PR2` (`feat/cp-04-preflight-gutenberg`) | **Merged** — PR #32 (`a0bffb4`) | `CP04-PR1` | Extend `gutenberg.py` (`core/image` URL-validated, `core/table`, `faq`, safe fallback, tag balance validation) + `WpPreflightService` + `POST .../preflight`. | Low–Med | XSS escaping, balanced-tag checks, stale-version & unapproved-link preflight tests. |
+| **3** | `CP04-PR3` (`feat/cp-04-worker-and-drafts`) | **Merged** — PR #33 (`551c7f2`) | `CP04-PR1`, `CP04-PR2` | `wordpress_sync_dispatch` + `wp_sync_worker` + Redis wakeup, `WpPublishService`, `POST .../drafts` & `/drafts/update`, `context=edit` pre-update draft/drift check + `update_draft` without `status` + **post-update read-back verification**, `requires_attention` + `/resolve`, ADR-008. | High | Crash-lease & `fencing_token` tests, first-write timeout -> `requires_attention`, `update_draft` omitting `status` + blocked if `remote_status != 'draft'` or `remote_modified_gmt` drifted + post-update read-back verification (`remote_status == 'draft'` & article version/content), ambiguous update -> `requires_attention`. |
+| **4** | `CP04-PR4` (`feat/cp-04-rankmath-sync`) | **Merged** — PR #34 (`6667acc`) | `CP04-PR3` | `RankMathAdapter` (5-field V1 write, strict fallback gating, mandatory `context=edit` read-back verification), `partial_seo_failed` state, `retry_seo_sync` without duplicate draft, ADR-007. | Medium | `respx` & Worker propagation tests for `rest_meta`, `rankmath_api`, strict fallback denial, read-back mismatch, and draft-preserving retry. |
+| **5** | `CP04-PR5` (`feat/cp-04-frontend-and-e2e`) | **Pending** | `CP04-PR4` | Frontend preflight, draft-only approval, live job timeline, `requires_attention` recovery & `partial_seo_failed` UI + site capabilities UI. | Low–Med | Vitest UI tests, `tsc`, `eslint`, `vite build`, full backend verification. |
 
 ---
 
-## 8. Remaining Blockers & Unresolved Decisions
+## 8. Remaining Scope & Notes
 
-- **No technical blockers** to begin `CP04-PR1` once Product Owner authorizes it.
+- **CP-04 Completion Gate:** CP04-PR1 through CP04-PR4 are merged into `main`, and **CP-04 remains incomplete until `CP04-PR5` is merged**.
 - **Confirmed Product Scope:** Binary media upload to WordPress Media Library is deferred to CP-05 (V1 supports validated `core/image` URLs only).
 - **Target WordPress Readiness:** Sites without writable Rank Math REST meta will still receive Gutenberg drafts cleanly and enter `partial_seo_failed` with instructions to enable the optional `register_post_meta` snippet.
