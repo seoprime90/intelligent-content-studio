@@ -1,6 +1,6 @@
 # CP-04: WordPress Integration & Draft Publisher — Technical Architecture Blueprint v1.1
 
-- **Status:** In Progress — CP04-PR1 through CP04-PR4 Merged; CP04-PR5 Pending (CP-04 is not complete until CP04-PR5 is merged)
+- **Status:** Completed — CP04-PR1 through CP04-PR5 Merged into `main`
 - **Date:** 2026-12-06
 - **Prerequisites:** CP-02 (`dbd298d`), CP-03 (`fe0da7b`, `d3c8682`, `31bf6aa`)
 - **PR Status Summary:**
@@ -8,7 +8,7 @@
   - `CP04-PR2`: **Merged** (PR #32, `a0bffb49bdba789b273e45c633b079e8fd492699`)
   - `CP04-PR3`: **Merged** (PR #33, `551c7f26b5113567c11fc79ab73714aa7c3f4a02`)
   - `CP04-PR4`: **Merged** (PR #34, `6667acc82f84feada01f1647881dcbef1b3b92ce`)
-  - `CP04-PR5`: **Pending** (`feat/cp-04-frontend-and-e2e`)
+  - `CP04-PR5`: **Merged** (PR #35, `1ded743bb1b5732159e9e3069996fb44864a60c8`)
 
 ---
 
@@ -151,12 +151,12 @@ The 4 tenant-scoped domain tables (`wordpress_site_capabilities`, `wordpress_pos
 | **2** | `CP04-PR2` (`feat/cp-04-preflight-gutenberg`) | **Merged** — PR #32 (`a0bffb4`) | `CP04-PR1` | Extend `gutenberg.py` (`core/image` URL-validated, `core/table`, `faq`, safe fallback, tag balance validation) + `WpPreflightService` + `POST .../preflight`. | Low–Med | XSS escaping, balanced-tag checks, stale-version & unapproved-link preflight tests. |
 | **3** | `CP04-PR3` (`feat/cp-04-worker-and-drafts`) | **Merged** — PR #33 (`551c7f2`) | `CP04-PR1`, `CP04-PR2` | `wordpress_sync_dispatch` + `wp_sync_worker` + Redis wakeup, `WpPublishService`, `POST .../drafts` & `/drafts/update`, `context=edit` pre-update draft/drift check + `update_draft` without `status` + **post-update read-back verification**, `requires_attention` + `/resolve`, ADR-008. | High | Crash-lease & `fencing_token` tests, first-write timeout -> `requires_attention`, `update_draft` omitting `status` + blocked if `remote_status != 'draft'` or `remote_modified_gmt` drifted + post-update read-back verification (`remote_status == 'draft'` & article version/content), ambiguous update -> `requires_attention`. |
 | **4** | `CP04-PR4` (`feat/cp-04-rankmath-sync`) | **Merged** — PR #34 (`6667acc`) | `CP04-PR3` | `RankMathAdapter` (5-field V1 write, strict fallback gating, mandatory `context=edit` read-back verification), `partial_seo_failed` state, `retry_seo_sync` without duplicate draft, ADR-007. | Medium | `respx` & Worker propagation tests for `rest_meta`, `rankmath_api`, strict fallback denial, read-back mismatch, and draft-preserving retry. |
-| **5** | `CP04-PR5` (`feat/cp-04-frontend-and-e2e`) | **Pending** | `CP04-PR4` | Frontend preflight, draft-only approval, live job timeline, `requires_attention` recovery & `partial_seo_failed` UI + site capabilities UI. | Low–Med | Vitest UI tests, `tsc`, `eslint`, `vite build`, full backend verification. |
+| **5** | `CP04-PR5` (`feat/cp-04-frontend-and-e2e`) | **Merged** — PR #35 (`1ded743`) | `CP04-PR4` | Frontend preflight, draft-only approval, live job timeline, `requires_attention` recovery & `partial_seo_failed` UI + site capabilities UI. | Low–Med | Vitest UI tests, `tsc`, `eslint`, `vite build`, full backend verification. |
 
 ---
 
 ## 8. Remaining Scope & Notes
 
-- **CP-04 Completion Gate:** CP04-PR1 through CP04-PR4 are merged into `main`, and **CP-04 remains incomplete until `CP04-PR5` is merged**.
+- **CP-04 Completion Gate:** **Completed.** All five PRs (`CP04-PR1` through `CP04-PR5`, PRs #31–#35) are merged into `main`.
 - **Confirmed Product Scope:** Binary media upload to WordPress Media Library is deferred to CP-05 (V1 supports validated `core/image` URLs only).
 - **Target WordPress Readiness:** Sites without writable Rank Math REST meta will still receive Gutenberg drafts cleanly and enter `partial_seo_failed` with instructions to enable the optional `register_post_meta` snippet.
