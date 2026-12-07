@@ -24,3 +24,15 @@ ICPE is advancing through the **Internal Authentication & Tenant Isolation Found
 ## Known Open Items & Pre-Deploy Prerequisites
 - **ADR-005 Text Sync (`§5.1`, `§6.2`, `§8`):** Proposed non-breaking sync diff for `AUTH-02` closure decisions (`1–128` login length, uniform `401`, Redis outage policy, mandatory Origin check) remains unapplied pending separate explicit PO approval.
 - **Production Environment Prerequisites:** Non-owner `icpe_auth_login` (`WITH INHERIT TRUE, SET FALSE, ADMIN FALSE`) and `icpe_app_runtime` DB roles, owner-seeded `ai_capabilities` catalog rows on freshly migrated databases (`icpe_app_runtime` holds `SELECT`-only on `ai_capabilities`), Secret-Manager `ICPE_AUTH_DATABASE_URL` and runtime `DATABASE_URL`, `--forwarded-allow-ips=<CIDR>`, edge per-IP rate limits, `ICPE_CORS_ORIGINS`, and Redis TLS/eviction configuration.
+
+---
+
+## Content Production Roadmap (CP-01 through CP-05)
+
+| Phase | Status | References |
+| --- | --- | --- |
+| **`CP-01`** | **Completed** (PR #25, `d6cfecef1335d776e42821b05a3474baa931a353`) | Content Projects & AI-generated Briefs |
+| **`CP-02`** | **Completed** (PR #27, `dbd298d59abaafe2536c0ae87f4d05396d35d377`) | [content-production-cp02.md](../architecture/content-production-cp02.md) |
+| **`CP-03`** | **Completed** (PRs #28–#30, `fe0da7b`, `d3c8682`, `31bf6aa`) | SEO Enrichment, Hybrid Linking & `/seo` Workspace |
+| **`CP-04`** | **Completed** (PRs #31–#35, `1ded743bb1b5732159e9e3069996fb44864a60c8`) | [content-production-cp04.md](../architecture/content-production-cp04.md), [ADR-006](../adr/ADR-006-wordpress-ssrf-network-isolation.md), [ADR-007](../adr/ADR-007-rankmath-write-and-partial-sync.md), [ADR-008](../adr/ADR-008-async-worker-and-idempotent-drafts.md) |
+| **`CP-05`** | **Architecture approved; implementation not started** | [content-production-cp05.md](../architecture/content-production-cp05.md), [ADR-009](../adr/ADR-009-canonical-media-ownership-and-minio-storage.md), [ADR-010](../adr/ADR-010-media-processing-and-wordpress-media-sync-workers.md) |
