@@ -32,7 +32,7 @@ services:
     mem_limit: 128m
 
   minio:
-    image: minio/minio:RELEASE.2025-02-18T16-25-55Z
+    image: cgr.dev/chainguard/minio@sha256:83122beb6ea4e23e8c7d7f8732bb3a8eacbf5c3e929c6f2baa5b4dcdf17dd237
     container_name: icpe-dev-minio
     command: server /data --console-address ":9001"
     environment:
@@ -43,11 +43,6 @@ services:
       - "127.0.0.1:${MINIO_CONSOLE_PORT:-9001}:9001"
     volumes:
       - icpe_minio_data:/data
-    healthcheck:
-      test: ["CMD-SHELL", "curl -sf http://127.0.0.1:9000/minio/health/live || exit 1"]
-      interval: 5s
-      timeout: 3s
-      retries: 10
     mem_limit: 512m
 
 volumes:
