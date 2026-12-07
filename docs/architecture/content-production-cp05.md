@@ -1,6 +1,6 @@
 # CP-05: Media Library & Asset Management — Technical Architecture Blueprint v1.0
 
-- **Status:** In Progress (`CP05-PR1` implemented on `feat/cp-05-media-storage-and-library` / PR #38; `CP05-PR2`–`PR4` pending)
+- **Status:** In Progress (`CP05-PR1` **Merged** — PR #38, `a3a58d984cdb8ba8a50874e511667cc960642644`; `CP05-PR2`–`PR4` pending)
 - **Date:** 2026-12-06
 - **Prerequisites:** CP-02 (`dbd298d`), CP-04 (PRs #31–#35, `1ded743bb1b5732159e9e3069996fb44864a60c8`)
 - **Governing ADRs:**
@@ -142,7 +142,7 @@ All tenant-scoped tables inherit `TenantScopedMixin` + `TimestampMixin`, enforce
 
 | PR | Task ID | Scope | Dependencies | Risk | Test Plan | Status |
 | --- | --- | --- | --- | --- | --- | --- |
-| **1** | `CP05-PR1` | MinIO client/config, `0010` + `0011` migrations (`FORCE RLS`, composite FKs, `derived_byte_size`), `media_assets` upload/list/update/delete APIs, presigned URLs (`<= 300s`), async image-processing worker (EXIF strip, WebP/thumb), actual original+derived quota & magic-byte guards | CP-04 | Med | Alembic cycle, RLS cross-tenant tests, magic-byte/size/SVG/GIF rejection, image bomb (`>25 MP`), EXIF GPS strip, concurrent upload/worker quota & retry tests | **In Review (PR #38)** |
+| **1** | `CP05-PR1` | MinIO client/config, `0010` + `0011` migrations (`FORCE RLS`, composite FKs, `derived_byte_size`), `media_assets` upload/list/update/delete APIs, presigned URLs (`<= 300s`), async image-processing worker (EXIF strip, WebP/thumb), actual original+derived quota & magic-byte guards | CP-04 | Med | Alembic cycle, RLS cross-tenant tests, magic-byte/size/SVG/GIF rejection, image bomb (`>25 MP`), EXIF GPS strip, concurrent upload/worker quota & retry tests | **Merged** (PR #38, `a3a58d98`) |
 | **2** | `CP05-PR2` | `media_asset_usages` article-revision tracking & orphan/7-day retention sweeper | `CP05-PR1` | Med | Usage reference `409` delete protection, sweeper retention & MinIO cleanup tests | Pending |
 | **3** | `CP05-PR3` | WordPress `/wp/v2/media` adapter (`SSRFNetworkBackend`), SHA-256 dedup, read-back, `requires_attention`, `gutenberg.py` + `WpPreflightService` `media_asset_id` resolution | `CP05-PR2`, CP-04 | High | `respx` WP media upload/read-back/timeout tests, SSRF tests, preflight integration | Pending |
 | **4** | `CP05-PR4` | `/media` library UI, Persian alt/caption editor, article/SEO image picker, WP media status & recovery UI | `CP05-PR3` | Low–Med | Vitest component tests, ESLint, `tsc`, `vite build` | Pending |

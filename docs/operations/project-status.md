@@ -1,6 +1,6 @@
 # ICPE Project Status & Internal Auth Roadmap
 
-- **Base `main` SHA:** `1dd93d28c09011ffcf3d4fe0f115555899507bdc` (PR #11 `AUTH-05` merged)
+- **Base `main` SHA:** `a3a58d984cdb8ba8a50874e511667cc960642644` (PR #38 `CP05-PR1` merged)
 - **Governing Architecture:** [ADR-005-internal-auth-architecture.md](../adr/ADR-005-internal-auth-architecture.md) (v3, Product Owner Approved)
 - **Git Governance:** Temporary operational controls active under [git-workflow.md](../development/git-workflow.md) ([`RISK-GIT-001`](risk-register.md#risk-git-001))
 
@@ -17,8 +17,8 @@ ICPE is advancing through the **Internal Authentication & Tenant Isolation Found
 | **`AUTH-03`** | **Done / Merged** (PR #9, `290f5df968c5702efea293141553bcefa14c8d27`) | Removed legacy HS256 auth, added Redis AuthzCache and authoritative tenant context. | None |
 | **`AUTH-04`** | **Done / Merged** (PR #10, `25389abe4aa982d09776bde54ef4a070aeaa3499`) | Centralized role checks, tenant memberships/invitations, owner locking, invite rate limits. | None |
 | **`AUTH-05`** | **Done / Merged** (PR #11, `1dd93d28c09011ffcf3d4fe0f115555899507bdc`) | Domain `get_tenant_db()`, distinct auth/runtime DSNs, worker session lifecycle, PG17 RLS/runtime regression coverage. | None |
-| **`AUTH-06`** | **In Progress** on `feature/auth-06-operator-cli` (Pending PR Review & Merge) | Operator CLI tests and operating procedures for tenant owner bootstrap and password reset. | `AUTH-01`, `AUTH-02`; PR review & merge |
-| **`AUTH-07`** | **Pending** | TanStack Start `AuthProvider`, `/login` UI, in-memory tokens, `navigator.locks` + `BroadcastChannel` refresh in `src/lib/api/icpeClient.ts`, `401` gating in `SiteContext.tsx`. | `AUTH-02`, `AUTH-04` |
+| **`AUTH-06`** | **Done / Merged** (PR #12, `e860bbc3d01215a8860d78bb66ac6697ad2d129f`) | Operator CLI tests and operating procedures for tenant owner bootstrap and password reset. | `AUTH-01`, `AUTH-02` |
+| **`AUTH-07`** | **Partially Done / Merged** (`BE-01` PR #13 `db84fbfa`; `T1`–`T6` PRs #14–#19 `a964d58b`, `b1423de2`, `87bedd8c`, `55e92fbb`, `80350220`, `dbe071a4`; `AUTH-07-T7` deferred) | `must_change_password` enforcement, auth-aware API client & Vite `/api` proxy, Web Locks + BroadcastChannel refresh, `AuthProvider`, `/login` & invite routes, app-shell guards, and domain auth/demo gating. | `AUTH-02`, `AUTH-04` |
 | **`AUTH-08`** | **Pending** | Target container cgroup Argon2id benchmark, proxy `--forwarded-allow-ips` E2E validation, and launch security regression gates. | `AUTH-01`–`AUTH-07` |
 
 ## Known Open Items & Pre-Deploy Prerequisites
@@ -35,4 +35,4 @@ ICPE is advancing through the **Internal Authentication & Tenant Isolation Found
 | **`CP-02`** | **Completed** (PR #27, `dbd298d59abaafe2536c0ae87f4d05396d35d377`) | [content-production-cp02.md](../architecture/content-production-cp02.md) |
 | **`CP-03`** | **Completed** (PRs #28–#30, `fe0da7b`, `d3c8682`, `31bf6aa`) | SEO Enrichment, Hybrid Linking & `/seo` Workspace |
 | **`CP-04`** | **Completed** (PRs #31–#35, `1ded743bb1b5732159e9e3069996fb44864a60c8`) | [content-production-cp04.md](../architecture/content-production-cp04.md), [ADR-006](../adr/ADR-006-wordpress-ssrf-network-isolation.md), [ADR-007](../adr/ADR-007-rankmath-write-and-partial-sync.md), [ADR-008](../adr/ADR-008-async-worker-and-idempotent-drafts.md) |
-| **`CP-05`** | **In Progress (`CP05-PR1` PR #38 in review: MinIO storage, `0010`+`0011` migrations, image-processing worker, original+derived `1 GiB` / `500` active asset quotas; `CP05-PR2`–`PR4` pending)** | [content-production-cp05.md](../architecture/content-production-cp05.md), [ADR-009](../adr/ADR-009-canonical-media-ownership-and-minio-storage.md), [ADR-010](../adr/ADR-010-media-processing-and-wordpress-media-sync-workers.md) |
+| **`CP-05`** | **In Progress** (`CP05-PR1` **Merged** — PR #38, `a3a58d984cdb8ba8a50874e511667cc960642644`: MinIO storage foundation, migrations `0010` & `0011`, Media APIs, image-processing worker, `1 GiB` / `500` active asset quotas; `CP05-PR2`–`PR4` pending) | [content-production-cp05.md](../architecture/content-production-cp05.md), [ADR-009](../adr/ADR-009-canonical-media-ownership-and-minio-storage.md), [ADR-010](../adr/ADR-010-media-processing-and-wordpress-media-sync-workers.md) |
