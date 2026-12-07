@@ -1081,3 +1081,169 @@ async def test_expired_processing_worker_vs_sweeper_race_and_legitimate_retry(
         assert j2_row.status == "completed"
         assert int(j2_row.fencing_token) == 2
         assert a2_row.status == "ready"
+
+
+@pytest.mark.asyncio
+async def test_simultaneous_expired_job_reclamation_vs_sweeper_no_deadlock(
+    db_session: AsyncSession, db_engine: AsyncEngine
+) -> None:
+    from icpe.db.media_models import MediaProcessingJob
+
+    factory = async_sessionmaker(bind=db_engine, expire_on_commit=False, autoflush=False)
+    store = InMemoryObjectStorage()
+    media_svc = MediaService(storage=store)
+    media_repo = MediaRepository()
+    now = datetime.now(UTC)
+
+    t1 = f"ten-dlk-{uuid.uuid4().hex[:6]}"
+    async with factory() as s:
+        s.add(Tenant(id=t1, name="Deadlock Guard", status="active"))
+        await s.commit()
+
+    async def _seed_expired_asset(idx: int) -> tuple[str, str]:
+        async with open_tenant_session(t1, session_factory=factory) as s:
+            a = await media_svc.upload_asset(
+                s,
+                tenant_id=t1,
+                actor="ed-1",
+                filename=f"dlk_{idx}.png",
+                data=_make_png(30 + idx, 30, (idx * 20, 40, 80)),
+            )
+            j_row = (
+                await s.execute(
+                    select(MediaProcessingJob).where(MediaProcessingJob.media_asset_id == a.id)
+                )
+            ).scalar_one()
+            a_row = (await s.execute(select(MediaAsset).where(MediaAsset.id == a.id))).scalar_one()
+            j_row.status = "running"
+            j_row.fencing_token = 1
+            j_row.lease_expires_at = now - timedelta(seconds=10)
+            a_row.updated_at = now - timedelta(hours=25)
+            await s.commit()
+            return a.id, j_row.id
+
+    # Ordering A: Worker reclaims expired job first -> Sweeper skips / sees active lease
+    a1_id, j1_id = await _seed_expired_asset(1)
+    worker_locked = asyncio.Event()
+    allow_worker_commit = asyncio.Event()
+
+    async def _worker_reclaim_tx() -> MediaProcessingJob | None:
+        async with open_tenant_session(t1, session_factory=factory) as s:
+            job = await media_repo.claim_processing_job(
+                s, tenant_id=t1, job_id=j1_id, worker_id="w-reclaim", now=now
+            )
+            worker_locked.set()
+            await asyncio.wait_for(allow_worker_commit.wait(), timeout=5.0)
+            await s.commit()
+            return job
+
+    w_task = asyncio.create_task(_worker_reclaim_tx())
+    await asyncio.wait_for(worker_locked.wait(), timeout=5.0)
+
+    async with open_tenant_session(t1, session_factory=factory) as s:
+        assert (
+            await media_repo.claim_asset_for_sweep(
+                s,
+                tenant_id=t1,
+                asset_id=a1_id,
+                lease_tag="sweep:ord-a",
+                failed_cutoff=now - timedelta(hours=24),
+                deleted_cutoff=now - timedelta(days=7),
+                stale_deleting_cutoff=now - timedelta(seconds=120),
+                orphan_cutoff=now - timedelta(hours=24),
+                now=now,
+            )
+            is None
+        )
+        await s.rollback()
+
+    allow_worker_commit.set()
+    reclaimed_job = await w_task
+    assert reclaimed_job is not None
+    assert int(reclaimed_job.fencing_token) == 2
+
+    # Sweeper still cannot claim after worker commit because job now has an active lease
+    async with open_tenant_session(t1, session_factory=factory) as s:
+        assert (
+            await media_repo.claim_asset_for_sweep(
+                s,
+                tenant_id=t1,
+                asset_id=a1_id,
+                lease_tag="sweep:ord-a2",
+                failed_cutoff=now - timedelta(hours=24),
+                deleted_cutoff=now - timedelta(days=7),
+                stale_deleting_cutoff=now - timedelta(seconds=120),
+                orphan_cutoff=now - timedelta(hours=24),
+                now=now,
+            )
+            is None
+        )
+
+    # Ordering B: Sweeper claims asset first -> Worker waits on MediaAsset FOR UPDATE, then aborts
+    a2_id, j2_id = await _seed_expired_asset(2)
+    sweeper_locked = asyncio.Event()
+    allow_sweeper_commit = asyncio.Event()
+
+    async def _sweeper_claim_tx() -> None:
+        async with open_tenant_session(t1, session_factory=factory) as s:
+            claimed = await media_repo.claim_asset_for_sweep(
+                s,
+                tenant_id=t1,
+                asset_id=a2_id,
+                lease_tag="sweep:ord-b",
+                failed_cutoff=now - timedelta(hours=24),
+                deleted_cutoff=now - timedelta(days=7),
+                stale_deleting_cutoff=now - timedelta(seconds=120),
+                orphan_cutoff=now - timedelta(hours=24),
+                now=now,
+            )
+            assert claimed is not None
+            sweeper_locked.set()
+            await asyncio.wait_for(allow_sweeper_commit.wait(), timeout=5.0)
+            await s.commit()
+
+    sw_task = asyncio.create_task(_sweeper_claim_tx())
+    await asyncio.wait_for(sweeper_locked.wait(), timeout=5.0)
+
+    async def _worker_attempt_reclaim() -> MediaProcessingJob | None:
+        async with open_tenant_session(t1, session_factory=factory) as s:
+            res = await media_repo.claim_processing_job(
+                s, tenant_id=t1, job_id=j2_id, worker_id="w-late", now=now
+            )
+            await s.rollback()
+            return res
+
+    w2_task = asyncio.create_task(_worker_attempt_reclaim())
+    await asyncio.sleep(0.05)
+    assert not w2_task.done()  # Blocked cleanly on MediaAsset FOR UPDATE (no deadlock)
+    allow_sweeper_commit.set()
+    await sw_task
+    assert await w2_task is None
+
+    async with open_tenant_session(t1, session_factory=factory) as s:
+        a2_row = (await s.execute(select(MediaAsset).where(MediaAsset.id == a2_id))).scalar_one()
+        j2_row = (
+            await s.execute(select(MediaProcessingJob).where(MediaProcessingJob.id == j2_id))
+        ).scalar_one()
+        assert a2_row.status == "deleting"
+        assert j2_row.status == "failed"
+        assert j2_row.error_code == "sweeper_claimed"
+
+    # Simultaneous gather stress check across expired assets: zero deadlocks
+    a3_id, j3_id = await _seed_expired_asset(3)
+    worker = MediaProcessingWorker(session_factory=factory, storage=store, worker_id="w-gather")
+    sweeper = MediaRetentionSweeper(session_factory=factory, storage=store, worker_id="sw-gather")
+    w_res, sw_res = await asyncio.gather(
+        worker.process_job(tenant_id=t1, job_id=j3_id),
+        sweeper.sweep_asset(tenant_id=t1, asset_id=a3_id, now=now),
+    )
+    assert (w_res or sw_res) is True
+    async with open_tenant_session(t1, session_factory=factory) as s:
+        a3_row = (
+            await s.execute(select(MediaAsset).where(MediaAsset.id == a3_id))
+        ).scalar_one_or_none()
+        if sw_res:
+            assert a3_row is None
+        else:
+            assert a3_row is not None
+            assert a3_row.status == "ready"

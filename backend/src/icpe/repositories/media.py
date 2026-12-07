@@ -232,6 +232,34 @@ class MediaRepository:
     ) -> MediaProcessingJob | None:
         ts = now or datetime.now(UTC)
         lease_until = ts + timedelta(seconds=lease_seconds)
+
+        # Canonical lock order: MediaAsset -> MediaProcessingJob -> MediaProcessingDispatch.
+        # Look up media_asset_id unlocked first, then lock MediaAsset BEFORE MediaProcessingJob
+        # so worker reclamation cannot deadlock with MediaRetentionSweeper.
+        asset_id = (
+            await db.execute(
+                select(MediaProcessingJob.media_asset_id).where(
+                    MediaProcessingJob.id == job_id,
+                    MediaProcessingJob.tenant_id == tenant_id,
+                )
+            )
+        ).scalar_one_or_none()
+        if asset_id is None:
+            return None
+
+        asset = (
+            await db.execute(
+                select(MediaAsset)
+                .where(
+                    MediaAsset.id == asset_id,
+                    MediaAsset.tenant_id == tenant_id,
+                )
+                .with_for_update()
+            )
+        ).scalar_one_or_none()
+        if asset is None or asset.status == "deleting":
+            return None
+
         stmt = (
             select(MediaProcessingJob)
             .where(
@@ -282,14 +310,7 @@ class MediaRepository:
         job_id: str,
         media_asset_id: str,
     ) -> tuple[MediaProcessingJob | None, MediaAsset | None]:
-        job_stmt = (
-            select(MediaProcessingJob)
-            .where(
-                MediaProcessingJob.id == job_id,
-                MediaProcessingJob.tenant_id == tenant_id,
-            )
-            .with_for_update()
-        )
+        # Canonical lock order: MediaAsset -> MediaProcessingJob.
         asset_stmt = (
             select(MediaAsset)
             .where(
@@ -298,8 +319,16 @@ class MediaRepository:
             )
             .with_for_update()
         )
-        job = (await db.execute(job_stmt)).scalar_one_or_none()
+        job_stmt = (
+            select(MediaProcessingJob)
+            .where(
+                MediaProcessingJob.id == job_id,
+                MediaProcessingJob.tenant_id == tenant_id,
+            )
+            .with_for_update()
+        )
         asset = (await db.execute(asset_stmt)).scalar_one_or_none()
+        job = (await db.execute(job_stmt)).scalar_one_or_none()
         return job, asset
 
     async def complete_processing_job(
