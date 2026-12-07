@@ -1,0 +1,146 @@
+# CP-05: Media Library & Asset Management — Technical Architecture Blueprint v1.0
+
+- **Status:** Approved — Implementation Not Started (Product Owner Approved; pending documentation PR merge before `CP05-PR1`)
+- **Date:** 2026-12-06
+- **Prerequisites:** CP-02 (`dbd298d`), CP-04 (PRs #31–#35, `1ded743bb1b5732159e9e3069996fb44864a60c8`)
+- **Governing ADRs:**
+  - [ADR-006: WordPress SSRF & Outbound Network Isolation Policy](../adr/ADR-006-wordpress-ssrf-network-isolation.md)
+  - [ADR-008: Asynchronous Worker, Job Recovery & Idempotent Draft Creation](../adr/ADR-008-async-worker-and-idempotent-drafts.md)
+  - [ADR-009: Canonical Media Asset Ownership, MinIO Storage & Deduplication Boundaries](../adr/ADR-009-canonical-media-ownership-and-minio-storage.md) *(Accepted)*
+  - [ADR-010: Media Processing & WordPress Media-Sync Worker Topology](../adr/ADR-010-media-processing-and-wordpress-media-sync-workers.md) *(Accepted)*
+
+---
+
+## 1. Approved Product Scope & V1/V2 Boundaries
+
+### 1.1 Approved V1 Scope
+- **A. Internal Media Library (`/media`):** Direct multipart file upload, asset lifecycle (`uploading` → `processing` → `ready` | `failed` | `archived` | `deleting`), categorization/tagging, search/filtering, Persian `alt_text`, `caption`, `title`, and usage tracking with safe deletion (`409 Conflict` when referenced by active/approved articles).
+- **B. Storage (MinIO):** Private S3-compatible bucket (`icpe-media`), tenant-prefixed object keys, original + derived WebP variants (`thumb`, `web`), short-lived presigned `GET` URLs, per-tenant byte/count quotas, and 7-day soft-delete retention.
+- **C. Image Processing:** Magic-byte + full Pillow decode verification, dimension/megapixel limits, EXIF orientation normalization (`exif_transpose`) + GPS/camera PII stripping, thumbnail & WebP optimization, and retryable failure handling.
+- **D. WordPress Media Integration:** Idempotent asynchronous upload to `POST /wp-json/wp/v2/media` via CP-04 `SSRFNetworkBackend`, tenant+site+SHA-256 deduplication (`wordpress_media_mappings`), `context=edit` read-back verification (`wp_media_id`, `source_url`), and `requires_attention` recovery for ambiguous outcomes.
+- **E. Article Integration:** Reference internal `media_asset_id` in `Article.blocks_json` (`core/image`), resolve to verified WordPress `source_url` + `wp-image-{wp_media_id}` during Gutenberg serialization, and enforce CP-04 preflight blocking if an attached asset is not `ready` or not yet synced to the target WordPress site.
+
+### 1.2 Approved V1 Defaults (Configurable Without Weakening Security Defaults)
+| Parameter | Approved V1 Default |
+| --- | --- |
+| Allowed Formats | `JPEG`, `PNG`, `WebP` (magic-byte + Pillow verified) |
+| Excluded Formats | `SVG`, `GIF` |
+| Max Upload Size | `10 MB` |
+| Max Decoded Image Size | `25 megapixels` (`Image.MAX_IMAGE_PIXELS`) |
+| Soft-Delete Retention | `7 days` |
+| MinIO Bucket Policy | Private (no anonymous/public access) |
+| Presigned Preview URL TTL | Max `300 seconds` |
+
+### 1.3 Deferred to V2
+- Remote URL image importing / sideloading (V1 accepts direct user uploads only).
+- Video, audio, and PDF asset management; AI image generation; bulk WordPress Media Library backfill/import.
+
+---
+
+## 2. Dependency Map (CP-02 & CP-04)
+
+```
+CP-02 (Article & Blocks)
+  ├─ Article.blocks_json (core/image) ──► optional `media_asset_id` alongside `alt`/`caption`
+  └─ Article revision immutability   ──► `media_asset_usages` pins `(article_id, article_version)`
+
+CP-04 (WordPress Publisher)
+  ├─ security/network.py             ──► reused verbatim for `/wp-json/wp/v2/media` & read-back
+  ├─ wordpress_site_capabilities     ──► gates upload on `media_upload_supported == True`
+  ├─ services/gutenberg.py           ──► resolves `media_asset_id` -> WP `source_url` + `wp-image-{id}`
+  ├─ services/wp_preflight_service   ──► blocks if asset not `ready` or WP upload missing/unverified
+  └─ workers/wp_sync_worker.py       ──► reuses SKIP LOCKED + fencing_token + 120s lease + Redis wakeup
+```
+
+---
+
+## 3. Component Architecture & Data Flow
+
+```mermaid
+flowchart LR
+  UI["/media & Article/SEO UI"] -->|"1. Multipart Upload / Metadata"| API["FastAPI /api/v1/media"]
+  API -->|"2. Magic-Byte + Size Check + Stream"| MinIO["MinIO (Private Bucket)"]
+  API -->|"3. Insert media_assets + dispatch"| PG["PostgreSQL (FORCE RLS)"]
+  API -->|"4. Wakeup hint"| Redis["Redis"]
+  ProcW["Worker: Image Processing"] -->|"5. Claim SKIP LOCKED + fencing"| PG
+  ProcW -->|"6. Decode, EXIF Strip, WebP/Thumb"| MinIO
+  WpW["Worker: WP Media Sync"] -->|"7. POST /wp/v2/media (SSRF-guarded)"| WP["WordPress REST API"]
+  WpW -->|"8. GET /wp/v2/media/{id}?context=edit"| WP
+  WpW -->|"9. Persist wordpress_media_mappings"| PG
+```
+
+---
+
+## 4. Proposed ERD & Tenant-Aware Data Model (`0010_cp05_media_library`)
+
+All tenant-scoped tables inherit `TenantScopedMixin` + `TimestampMixin`, enforce composite foreign keys `(..., tenant_id)`, and enable `ENABLE` + `FORCE ROW LEVEL SECURITY` (`FOR ALL`) under `icpe_app_runtime` (`NOBYPASSRLS`).
+
+1. **`media_assets`**
+   - `id` (`med_...`), `tenant_id`, `site_id` (nullable composite FK to `sites (id, tenant_id)`).
+   - `sha256_original` (`String(64)`), `original_filename`, `mime_type`, `byte_size`, `width`, `height`.
+   - `storage_bucket`, `original_object_key`, `variants_json` (`thumb`, `web`).
+   - `title`, `alt_text` (Persian), `caption` (Persian), `category`, `tags_json`.
+   - `status` (`uploading | processing | ready | failed | archived | deleting`), `error_code`, `error_message`, `deleted_at`.
+   - `UniqueConstraint("id", "tenant_id")`.
+2. **`media_asset_usages`**
+   - `id`, `tenant_id`, `media_asset_id`, `project_id`, `article_id`, `article_version` (`int`), `block_index` (`int`).
+   - Composite FKs to `media_assets (id, tenant_id)` and `articles (id, project_id, tenant_id)`.
+   - `UniqueConstraint("tenant_id", "media_asset_id", "article_id", "article_version", "block_index")`.
+3. **`wordpress_media_mappings`**
+   - `id` (`wmm_...`), `tenant_id`, `site_id`, `media_asset_id`, `sha256_uploaded` (`String(64)`).
+   - `wp_media_id` (`String(64)`, nullable until verified), `wp_source_url` (`Text`, nullable), `wp_mime_type`.
+   - `sync_status` (`pending | uploading | synced | requires_attention | failed`), `last_error`, `last_synced_at`.
+   - Composite FKs to `sites (id, tenant_id)` and `media_assets (id, tenant_id)`.
+   - `UniqueConstraint("tenant_id", "site_id", "media_asset_id")` and `UniqueConstraint("tenant_id", "site_id", "sha256_uploaded")`.
+4. **`media_jobs` & `media_job_dispatch`**
+   - Logically separated image-processing queue following `0009` (`FOR UPDATE SKIP LOCKED`, `fencing_token`, `lease_expires_at`, non-sensitive dispatch index with composite FK `(job_id, tenant_id)` and no `icpe_mcp_readonly` grant).
+5. **`media_audit_events`**
+   - Append-only audit log (`SELECT, INSERT` only for `icpe_app_runtime`) recording `upload`, `process`, `metadata_update`, `wp_upload`, `archive`, `delete`.
+
+---
+
+## 5. MinIO Object-Storage Architecture
+
+- **Bucket:** Single private bucket (`icpe-media` by default; no anonymous/public policy; TLS in production).
+- **Object Key Layout:**
+  - Original: `tenants/{tenant_id}/assets/{media_asset_id}/original.{ext}`
+  - Derived variants: `tenants/{tenant_id}/assets/{media_asset_id}/thumb.webp`, `tenants/{tenant_id}/assets/{media_asset_id}/web.webp`
+- **Access & Quotas:** Backend validates magic bytes, size (`<= 10 MB`), and tenant quota before persisting; presigned `GET` URLs (`TTL <= 300s`) are minted only after `FORCE RLS` ownership verification.
+
+---
+
+## 6. API Contract Proposal (`/api/v1`)
+
+- `POST /media/upload` (`EDITOR_ROLES`, `201/202`) — Multipart upload, magic-byte/size/quota validation, MinIO write, enqueue processing job.
+- `GET /media` (`ALL_ROLES`) — Paginated search/filter (`site_id`, `category`, `status`, `q`).
+- `GET /media/{asset_id}` (`ALL_ROLES`) — Metadata, usages, WordPress mappings, short-lived presigned preview URLs.
+- `PATCH /media/{asset_id}` (`EDITOR_ROLES`) — Update `title`, `alt_text`, `caption`, `category`, `tags`.
+- `DELETE /media/{asset_id}` (`EDITOR_ROLES`) — `409 Conflict` if referenced in `media_asset_usages`; otherwise soft-delete (`7-day` retention).
+- `POST /sites/{site_id}/media/{asset_id}/wordpress-upload` (`EDITOR_ROLES`, `202`) — Enqueue idempotent upload to `/wp-json/wp/v2/media`.
+- `POST /wordpress/media-mappings/{mapping_id}/resolve` (`EDITOR_ROLES`) — Resolve `requires_attention` (`attach_existing` / `confirm_no_remote_media`).
+
+---
+
+## 7. Security, Idempotency & Cleanup
+
+- **Security:** Reject `SVG`/`GIF`; validate magic bytes + Pillow `verify()` + `Image.MAX_IMAGE_PIXELS` (`25 MP`); run `exif_transpose()` then strip all EXIF/GPS/XMP metadata; enforce `FORCE RLS` and composite FKs; reuse `SSRFNetworkBackend` for WordPress media calls; redact all credentials/signed URLs from audit logs.
+- **Idempotency & Recovery:** Deduplicate WordPress uploads by `(tenant_id, site_id, sha256_uploaded)`; require `GET /wp-json/wp/v2/media/{id}?context=edit` read-back verification; transition ambiguous first-write timeouts to `requires_attention`.
+- **Cleanup:** Periodic sweeper removes MinIO objects for `failed` uploads (>24h) and soft-deleted assets past the `7-day` retention window only when `media_asset_usages` count is `0`.
+
+---
+
+## 8. PR Implementation Plan
+
+| PR | Task ID | Scope | Dependencies | Risk | Test Plan |
+| --- | --- | --- | --- | --- | --- |
+| **1** | `CP05-PR1` | MinIO client/config, `0010` migration (`FORCE RLS` + composite FKs), `media_assets` upload/list/update/delete APIs, quota & magic-byte guards | CP-04 | Med | Alembic cycle, RLS cross-tenant tests, magic-byte/size/SVG/GIF rejection tests |
+| **2** | `CP05-PR2` | Async image-processing worker (EXIF strip, WebP/thumb), presigned URLs (`<= 300s`), `media_asset_usages` tracking & orphan sweeper | `CP05-PR1` | Med | Image bomb (`>25 MP`), corrupted file, EXIF GPS strip, fencing/retry tests |
+| **3** | `CP05-PR3` | WordPress `/wp/v2/media` adapter (`SSRFNetworkBackend`), SHA-256 dedup, read-back, `requires_attention`, `gutenberg.py` + `WpPreflightService` `media_asset_id` resolution | `CP05-PR2`, CP-04 | High | `respx` WP media upload/read-back/timeout tests, SSRF tests, preflight integration |
+| **4** | `CP05-PR4` | `/media` library UI, Persian alt/caption editor, article/SEO image picker, WP media status & recovery UI | `CP05-PR3` | Low–Med | Vitest component tests, ESLint, `tsc`, `vite build` |
+
+---
+
+## 9. Engineering Validation Items (During `CP05-PR1`–`PR3`)
+1. Confirm MinIO SDK choice (`minio` vs `aioboto3`/sync `boto3` via `asyncio.to_thread`) and local/CI `docker-compose` MinIO service wiring.
+2. Confirm exact `ImageBlock` schema migration/backwards-compatibility so existing CP-02/CP-04 `core/image` blocks with external `src` continue passing preflight alongside new `media_asset_id`-backed blocks.
+3. Confirm per-tenant default storage quota (`bytes` and `asset_count`) configuration keys in `config.py`.
