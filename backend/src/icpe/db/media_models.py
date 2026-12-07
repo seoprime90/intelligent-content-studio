@@ -132,6 +132,7 @@ class WordPressMediaObject(Base, TimestampMixin, TenantScopedMixin):
     wp_mime_type: Mapped[str | None] = mapped_column(String(64), nullable=True)
     sync_status: Mapped[str] = mapped_column(String(32), default="pending", nullable=False)
     claiming_job_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    claiming_fencing_token: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
     last_synced_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
@@ -169,7 +170,7 @@ class WordPressMediaMapping(Base, TimestampMixin, TenantScopedMixin):
             ["wp_media_object_id", "tenant_id"],
             ["wordpress_media_objects.id", "wordpress_media_objects.tenant_id"],
             name="fk_wp_media_mappings_object_tenant",
-            ondelete="SET NULL",
+            ondelete="NO ACTION",
         ),
     )
 

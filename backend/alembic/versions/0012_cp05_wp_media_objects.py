@@ -28,6 +28,7 @@ def upgrade() -> None:
         sa.Column("wp_mime_type", sa.String(length=64), nullable=True),
         sa.Column("sync_status", sa.String(length=32), nullable=False, server_default="pending"),
         sa.Column("claiming_job_id", sa.String(length=64), nullable=True),
+        sa.Column("claiming_fencing_token", sa.BigInteger(), nullable=True),
         sa.Column("last_error", sa.Text(), nullable=True),
         sa.Column("last_synced_at", sa.DateTime(timezone=True), nullable=True),
         sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
@@ -72,7 +73,7 @@ def upgrade() -> None:
         "wordpress_media_objects",
         ["wp_media_object_id", "tenant_id"],
         ["id", "tenant_id"],
-        ondelete="SET NULL",
+        ondelete="NO ACTION",
     )
     op.create_index(
         "ix_wordpress_media_mappings_wp_media_object_id",

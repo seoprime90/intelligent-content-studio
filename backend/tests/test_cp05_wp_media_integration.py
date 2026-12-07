@@ -11,7 +11,8 @@ import httpx
 import pytest
 import respx
 from httpx import AsyncClient
-from sqlalchemy import select
+from sqlalchemy import delete, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from icpe.db.media_models import (
@@ -19,6 +20,8 @@ from icpe.db.media_models import (
     MediaAuditEvent,
     WordPressMediaMapping,
     WordPressMediaObject,
+    WordPressMediaSyncDispatch,
+    WordPressMediaSyncJob,
 )
 from icpe.db.models import (
     Article,
@@ -1241,3 +1244,218 @@ async def test_wp_media_concurrent_jobs_and_cross_tenant_site_isolation(
             .all()
         )
         assert len(maps_a) == 3
+
+
+@pytest.mark.asyncio
+async def test_wp_media_lease_expiry_reclaim_fences_stale_attempt_and_blocks_duplicate_post(
+    api_client: AsyncClient,
+    db_session: AsyncSession,
+    db_engine: AsyncEngine,
+) -> None:
+    tenant_id = f"t_reclaim_{uuid.uuid4().hex[:8]}"
+    raw_bytes = b"lease-reclaim-fencing-webp-bytes"
+    seeded = await _seed_media_site_and_asset(db_session, tenant_id=tenant_id, raw_bytes=raw_bytes)
+    await db_session.commit()
+
+    storage = _InMemoryStorage({(seeded["bucket"], seeded["web_key"]): raw_bytes})
+    headers = {"X-Tenant-Id": tenant_id, "X-Dev-User": "editor@test.local"}
+    resp = await api_client.post(
+        f"/api/v1/sites/{seeded['site_id']}/media/{seeded['asset_id']}/wordpress-upload",
+        headers=headers,
+    )
+    assert resp.status_code == 202
+    job_id = resp.json()["id"]
+
+    entered_upload = asyncio.Event()
+    release_upload = asyncio.Event()
+    post_count = 0
+
+    class _SlowAdapter(WordPressMediaAdapter):
+        async def upload_media(self, **kwargs):
+            nonlocal post_count
+            post_count += 1
+            entered_upload.set()
+            await release_upload.wait()
+            return await super().upload_media(**kwargs)
+
+    session_factory = async_sessionmaker(db_engine, class_=AsyncSession, expire_on_commit=False)
+    with respx.mock(assert_all_called=True) as mock:
+        mock.post("https://wp-media.example/wp-json/wp/v2/media").mock(
+            return_value=httpx.Response(
+                201,
+                json={
+                    "id": 940,
+                    "source_url": "https://wp-media.example/wp-content/uploads/slow.webp",
+                    "mime_type": "image/webp",
+                    "media_type": "image",
+                },
+            )
+        )
+        mock.get(
+            "https://wp-media.example/wp-json/wp/v2/media/940",
+            params={"context": "edit"},
+        ).mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "id": 940,
+                    "source_url": "https://wp-media.example/wp-content/uploads/slow.webp",
+                    "mime_type": "image/webp",
+                    "media_type": "image",
+                },
+            )
+        )
+        worker1 = WordPressMediaSyncWorker(
+            storage=storage,
+            session_factory=session_factory,
+            worker_id="stale-worker-1",
+            wakeup_bus=_NoopWakeupBus(),
+            adapter_factory=lambda **kw: _SlowAdapter(**kw),
+        )
+        worker2 = WordPressMediaSyncWorker(
+            storage=storage,
+            session_factory=session_factory,
+            worker_id="reclaim-worker-2",
+            wakeup_bus=_NoopWakeupBus(),
+            adapter_factory=lambda **kw: WordPressMediaAdapter(**kw),
+        )
+
+        t1 = asyncio.create_task(worker1.process_job(tenant_id=tenant_id, job_id=job_id))
+        await entered_upload.wait()
+
+        # Simulate lease expiry on both job and dispatch while worker1 is still in HTTP I/O.
+        expired_at = datetime.now(UTC) - timedelta(seconds=10)
+        async with open_tenant_session(tenant_id, session_factory=session_factory) as tdb:
+            job = await WordPressMediaRepository().get_job(tdb, tenant_id=tenant_id, job_id=job_id)
+            job.lease_expires_at = expired_at
+            disp = (
+                await tdb.execute(
+                    select(WordPressMediaSyncDispatch).where(
+                        WordPressMediaSyncDispatch.job_id == job_id
+                    )
+                )
+            ).scalar_one()
+            disp.lease_expires_at = expired_at
+            await tdb.commit()
+
+        # Worker2 reclaims the expired job (fencing_token=2) and MUST fail closed into
+        # requires_attention without issuing a duplicate POST /wp/v2/media.
+        assert await worker2.reclaim_expired_leases() == 1
+        assert post_count == 1
+
+        # Stale worker1 finishes HTTP and tries to commit with fencing_token=1 -> rejected.
+        release_upload.set()
+        assert await t1 is True
+        assert post_count == 1
+
+    async with open_tenant_session(tenant_id, session_factory=session_factory) as tdb:
+        final_job = (
+            await tdb.execute(
+                select(WordPressMediaSyncJob).where(WordPressMediaSyncJob.id == job_id)
+            )
+        ).scalar_one()
+        assert final_job.status == "requires_attention"
+        assert int(final_job.fencing_token) == 2
+
+        final_obj = (
+            await tdb.execute(
+                select(WordPressMediaObject).where(WordPressMediaObject.tenant_id == tenant_id)
+            )
+        ).scalar_one()
+        assert final_obj.sync_status == "requires_attention"
+        assert final_obj.wp_media_id is None
+        assert final_obj.claiming_job_id is None
+        assert final_obj.claiming_fencing_token is None
+
+        final_map = (
+            await tdb.execute(
+                select(WordPressMediaMapping).where(WordPressMediaMapping.tenant_id == tenant_id)
+            )
+        ).scalar_one()
+        assert final_map.sync_status == "requires_attention"
+        assert final_map.wp_media_id is None
+
+
+@pytest.mark.asyncio
+async def test_wp_media_object_fk_prevents_direct_delete_and_allows_site_cascade(
+    db_session: AsyncSession,
+    db_engine: AsyncEngine,
+) -> None:
+    tenant_id = f"t_fk_{uuid.uuid4().hex[:8]}"
+    seeded = await _seed_media_site_and_asset(db_session, tenant_id=tenant_id)
+    await db_session.commit()
+
+    session_factory = async_sessionmaker(db_engine, class_=AsyncSession, expire_on_commit=False)
+    async with open_tenant_session(tenant_id, session_factory=session_factory) as tdb:
+        repo = WordPressMediaRepository()
+        obj, state = await repo.acquire_or_get_media_object(
+            tdb,
+            tenant_id=tenant_id,
+            site_id=seeded["site_id"],
+            sha256_uploaded=seeded["sha256"],
+            job_id="wmj_fk_test",
+            fencing_token=1,
+        )
+        assert state == "claimed"
+        await repo.finalize_media_object(
+            tdb,
+            tenant_id=tenant_id,
+            object_id=obj.id,
+            sync_status="synced",
+            wp_media_id="701",
+            wp_source_url="https://wp-media.example/wp-content/uploads/fk.webp",
+            wp_mime_type="image/webp",
+            last_synced_at=datetime.now(UTC),
+            expected_job_id="wmj_fk_test",
+            expected_fencing_token=1,
+        )
+        await repo.upsert_mapping(
+            tdb,
+            tenant_id=tenant_id,
+            site_id=seeded["site_id"],
+            media_asset_id=seeded["asset_id"],
+            wp_media_object_id=obj.id,
+            sha256_uploaded=seeded["sha256"],
+            sync_status="synced",
+            wp_media_id="701",
+            wp_source_url="https://wp-media.example/wp-content/uploads/fk.webp",
+        )
+        await tdb.commit()
+
+    # Direct delete of referenced canonical object MUST be blocked by the composite FK.
+    async with open_tenant_session(tenant_id, session_factory=session_factory) as tdb:
+        with pytest.raises(IntegrityError):
+            await tdb.execute(
+                delete(WordPressMediaObject).where(WordPressMediaObject.tenant_id == tenant_id)
+            )
+            await tdb.flush()
+        await tdb.rollback()
+
+    # Deleting the parent Site cascades cleanly across both tables.
+    async with open_tenant_session(tenant_id, session_factory=session_factory) as tdb:
+        await tdb.execute(delete(Site).where(Site.id == seeded["site_id"]))
+        await tdb.commit()
+
+    async with open_tenant_session(tenant_id, session_factory=session_factory) as tdb:
+        objs = (
+            (
+                await tdb.execute(
+                    select(WordPressMediaObject).where(WordPressMediaObject.tenant_id == tenant_id)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        maps = (
+            (
+                await tdb.execute(
+                    select(WordPressMediaMapping).where(
+                        WordPressMediaMapping.tenant_id == tenant_id
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        assert objs == []
+        assert maps == []

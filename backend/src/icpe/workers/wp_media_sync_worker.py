@@ -142,6 +142,8 @@ class WordPressMediaSyncWorker:
                         sync_status=mapping_status,
                         wp_media_id=wp_media_id,
                         last_error=error_message,
+                        expected_job_id=job_id,
+                        expected_fencing_token=fencing_token,
                     )
                 await self._wp_media_repo.upsert_mapping(
                     db,
@@ -333,6 +335,7 @@ class WordPressMediaSyncWorker:
                     site_id=site_id,
                     sha256_uploaded=sha256_uploaded,
                     job_id=job_id,
+                    fencing_token=fencing_token,
                 )
                 media_object_id = media_obj.id
 
@@ -588,7 +591,7 @@ class WordPressMediaSyncWorker:
                     completed_at=now,
                 )
                 if ok:
-                    await self._wp_media_repo.finalize_media_object(
+                    finalized = await self._wp_media_repo.finalize_media_object(
                         db,
                         tenant_id=tenant_id,
                         object_id=media_object_id,
@@ -598,44 +601,47 @@ class WordPressMediaSyncWorker:
                         wp_mime_type=verified.mime_type or upload_mime,
                         last_error=None,
                         last_synced_at=now,
+                        expected_job_id=job_id,
+                        expected_fencing_token=fencing_token,
                     )
-                    await self._wp_media_repo.upsert_mapping(
-                        db,
-                        tenant_id=tenant_id,
-                        site_id=site_id,
-                        media_asset_id=media_asset_id,
-                        wp_media_object_id=media_object_id,
-                        sha256_uploaded=sha256_uploaded,
-                        sync_status="synced",
-                        wp_media_id=verified.wp_media_id,
-                        wp_source_url=verified.source_url,
-                        wp_mime_type=verified.mime_type or upload_mime,
-                        last_error=None,
-                        last_synced_at=now,
-                    )
-                    await self._wp_media_repo.propagate_synced_object_to_mappings(
-                        db,
-                        tenant_id=tenant_id,
-                        object_id=media_object_id,
-                        wp_media_id=verified.wp_media_id,
-                        wp_source_url=verified.source_url,
-                        wp_mime_type=verified.mime_type or upload_mime,
-                        last_synced_at=now,
-                    )
-                    await self._wp_media_repo.record_audit_event(
-                        db,
-                        tenant_id=tenant_id,
-                        media_asset_id=media_asset_id,
-                        actor=approved_by,
-                        action="wp_upload",
-                        details={
-                            "site_id": site_id,
-                            "wp_media_id": verified.wp_media_id,
-                            "wp_media_object_id": media_object_id,
-                            "sha256_uploaded": sha256_uploaded,
-                            "deduplicated": False,
-                        },
-                    )
+                    if finalized is not None:
+                        await self._wp_media_repo.upsert_mapping(
+                            db,
+                            tenant_id=tenant_id,
+                            site_id=site_id,
+                            media_asset_id=media_asset_id,
+                            wp_media_object_id=media_object_id,
+                            sha256_uploaded=sha256_uploaded,
+                            sync_status="synced",
+                            wp_media_id=verified.wp_media_id,
+                            wp_source_url=verified.source_url,
+                            wp_mime_type=verified.mime_type or upload_mime,
+                            last_error=None,
+                            last_synced_at=now,
+                        )
+                        await self._wp_media_repo.propagate_synced_object_to_mappings(
+                            db,
+                            tenant_id=tenant_id,
+                            object_id=media_object_id,
+                            wp_media_id=verified.wp_media_id,
+                            wp_source_url=verified.source_url,
+                            wp_mime_type=verified.mime_type or upload_mime,
+                            last_synced_at=now,
+                        )
+                        await self._wp_media_repo.record_audit_event(
+                            db,
+                            tenant_id=tenant_id,
+                            media_asset_id=media_asset_id,
+                            actor=approved_by,
+                            action="wp_upload",
+                            details={
+                                "site_id": site_id,
+                                "wp_media_id": verified.wp_media_id,
+                                "wp_media_object_id": media_object_id,
+                                "sha256_uploaded": sha256_uploaded,
+                                "deduplicated": False,
+                            },
+                        )
                 await db.commit()
             return True
         finally:

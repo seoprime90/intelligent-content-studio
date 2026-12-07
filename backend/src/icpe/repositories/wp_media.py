@@ -141,6 +141,7 @@ class WordPressMediaRepository:
         site_id: str,
         sha256_uploaded: str,
         job_id: str,
+        fencing_token: int,
     ) -> tuple[WordPressMediaObject, str]:
         """Atomically get or claim canonical `(tenant_id, site_id, sha256_uploaded)` upload slot.
 
@@ -197,11 +198,28 @@ class WordPressMediaRepository:
             return obj, "synced"
         if obj.sync_status == "requires_attention":
             return obj, "requires_attention"
-        if obj.sync_status == "uploading" and obj.claiming_job_id and obj.claiming_job_id != job_id:
-            return obj, "in_flight"
+        if obj.sync_status == "uploading":
+            if obj.claiming_job_id == job_id and obj.claiming_fencing_token == fencing_token:
+                return obj, "claimed"
+            if obj.claiming_job_id == job_id and (
+                obj.claiming_fencing_token is None or obj.claiming_fencing_token < fencing_token
+            ):
+                # Same job reclaimed after lease expiry while an earlier attempt was uploading:
+                # fail closed into `requires_attention` to prevent duplicate remote uploads.
+                obj.sync_status = "requires_attention"
+                obj.claiming_job_id = None
+                obj.claiming_fencing_token = None
+                obj.last_error = (
+                    "Previous upload attempt lease expired with unknown remote outcome."
+                )
+                await db.flush()
+                return obj, "requires_attention"
+            if obj.claiming_job_id and obj.claiming_job_id != job_id:
+                return obj, "in_flight"
 
         obj.sync_status = "uploading"
         obj.claiming_job_id = job_id
+        obj.claiming_fencing_token = fencing_token
         obj.last_error = None
         await db.flush()
         return obj, "claimed"
@@ -219,11 +237,17 @@ class WordPressMediaRepository:
         last_error: str | None = None,
         last_synced_at: datetime | None = None,
         clear_claim: bool = True,
+        expected_job_id: str | None = None,
+        expected_fencing_token: int | None = None,
     ) -> WordPressMediaObject | None:
-        stmt = select(WordPressMediaObject).where(
+        filters = [
             WordPressMediaObject.tenant_id == tenant_id,
             WordPressMediaObject.id == object_id,
-        )
+        ]
+        if expected_job_id is not None:
+            filters.append(WordPressMediaObject.claiming_job_id == expected_job_id)
+            filters.append(WordPressMediaObject.claiming_fencing_token == expected_fencing_token)
+        stmt = select(WordPressMediaObject).where(*filters)
         obj = (await db.execute(stmt)).scalar_one_or_none()
         if obj is None:
             return None
@@ -239,6 +263,7 @@ class WordPressMediaRepository:
             obj.last_synced_at = last_synced_at
         if clear_claim:
             obj.claiming_job_id = None
+            obj.claiming_fencing_token = None
         await db.flush()
         return obj
 
