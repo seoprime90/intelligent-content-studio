@@ -66,7 +66,7 @@ def test_routes_use_separate_auth_health_and_tenant_pools() -> None:
         ).startswith("/api/v1/"):
             routes.append((route.path, route))
     assert routes
-    assert len(routes) == 123
+    assert len(routes) == 125
     for path, route in routes:
         nodes = _dependency_nodes(route.dependant)
         calls = [node.call for node in nodes]
@@ -75,7 +75,9 @@ def test_routes_use_separate_auth_health_and_tenant_pools() -> None:
             assert get_auth_db not in calls
             if path != "/api/v1/health/live":
                 assert get_db in calls
-        elif path.startswith(("/api/v1/auth", "/api/v1/tenants")):
+        elif path.startswith("/api/v1/auth") or (
+            path.startswith("/api/v1/tenants") and not path.startswith("/api/v1/tenants/settings")
+        ):
             assert get_auth_db in calls
             assert get_db not in calls
             assert get_tenant_db not in calls
