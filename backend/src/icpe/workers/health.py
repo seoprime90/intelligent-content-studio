@@ -32,9 +32,7 @@ async def check_postgres_ready(
         return False, "unavailable"
 
 
-async def check_storage_ready(
-    storage: ObjectStorageBackend, *, bucket: str
-) -> tuple[bool, str]:
+async def check_storage_ready(storage: ObjectStorageBackend, *, bucket: str) -> tuple[bool, str]:
     """Verify MinIO/object-storage connectivity and target bucket visibility."""
     try:
         exists = await storage.check_health(bucket=bucket)

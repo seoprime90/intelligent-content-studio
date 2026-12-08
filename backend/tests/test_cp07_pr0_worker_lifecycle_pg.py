@@ -73,17 +73,11 @@ async def test_each_worker_starts_reports_ready_and_drains_cleanly_on_pg17(
         port = runner.health_server.bound_port
         assert port is not None
 
-        assert await asyncio.to_thread(
-            run_healthcheck, url=f"http://127.0.0.1:{port}/livez"
-        ) == 0
-        assert await asyncio.to_thread(
-            run_healthcheck, url=f"http://127.0.0.1:{port}/readyz"
-        ) == 0
+        assert await asyncio.to_thread(run_healthcheck, url=f"http://127.0.0.1:{port}/livez") == 0
+        assert await asyncio.to_thread(run_healthcheck, url=f"http://127.0.0.1:{port}/readyz") == 0
 
         runner.request_shutdown()
-        assert await asyncio.to_thread(
-            run_healthcheck, url=f"http://127.0.0.1:{port}/readyz"
-        ) == 1
+        assert await asyncio.to_thread(run_healthcheck, url=f"http://127.0.0.1:{port}/readyz") == 1
         await asyncio.wait_for(task, timeout=5.0)
     finally:
         if not task.done():
@@ -199,9 +193,7 @@ async def test_media_processing_worker_reclaims_expired_lease_via_runner(
         job = (
             await db.execute(select(MediaProcessingJob).where(MediaProcessingJob.id == job_id))
         ).scalar_one()
-        asset = (
-            await db.execute(select(MediaAsset).where(MediaAsset.id == asset_id))
-        ).scalar_one()
+        asset = (await db.execute(select(MediaAsset).where(MediaAsset.id == asset_id))).scalar_one()
         dispatch = (
             await db.execute(
                 select(MediaProcessingDispatch).where(MediaProcessingDispatch.job_id == job_id)

@@ -164,9 +164,7 @@ class WorkerRunner:
                         await self._worker.run_forever(poll_interval_seconds=self._poll_s)
 
                 poll_s = (
-                    self._poll_interval_seconds
-                    if self._poll_interval_seconds is not None
-                    else 10.0
+                    self._poll_interval_seconds if self._poll_interval_seconds is not None else 10.0
                 )
                 built.append((name, _MediaProcessAdapter(media_proc, poll_s), media_proc.stop))
             elif name == "media-retention":
@@ -237,9 +235,7 @@ class WorkerRunner:
             asyncio.create_task(worker.run_forever(), name=f"icpe-worker-{name}")
             for name, worker, _ in workers
         ]
-        shutdown_task = asyncio.create_task(
-            self._stop_event.wait(), name="icpe-worker-shutdown"
-        )
+        shutdown_task = asyncio.create_task(self._stop_event.wait(), name="icpe-worker-shutdown")
         all_tasks: list[asyncio.Task[object]] = [*worker_tasks, shutdown_task]
         try:
             done, _ = await asyncio.wait(all_tasks, return_when=asyncio.FIRST_COMPLETED)

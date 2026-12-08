@@ -104,17 +104,13 @@ async def test_health_server_livez_readyz_and_stopping_transitions() -> None:
         code, body = await asyncio.to_thread(_get, "/readyz")
         assert code == 200
         assert body["status"] == "ready"
-        assert await asyncio.to_thread(
-            run_healthcheck, url=f"http://127.0.0.1:{port}/readyz"
-        ) == 0
+        assert await asyncio.to_thread(run_healthcheck, url=f"http://127.0.0.1:{port}/readyz") == 0
 
         ready_flag = False
         code, body = await asyncio.to_thread(_get, "/readyz")
         assert code == 503
         assert body["status"] == "not_ready"
-        assert await asyncio.to_thread(
-            run_healthcheck, url=f"http://127.0.0.1:{port}/readyz"
-        ) == 1
+        assert await asyncio.to_thread(run_healthcheck, url=f"http://127.0.0.1:{port}/readyz") == 1
 
         ready_flag = True
         server.mark_stopping()
