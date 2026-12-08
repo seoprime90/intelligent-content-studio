@@ -28,6 +28,14 @@ import type {
   TopicCluster,
   WpStatus,
 } from "@/types/domain";
+import type {
+  AiCostsReportDto,
+  OverviewReportDto,
+  ProductionReportDto,
+  ReportExportFormat,
+  ReportExportType,
+  SearchReportDto,
+} from "@/types/reports";
 
 export const API_BASE_URL =
   (typeof import.meta !== "undefined" &&
@@ -270,6 +278,97 @@ async function request<T>(path: string, init?: RequestOptions): Promise<T> {
     return undefined as T;
   }
   return JSON.parse(text) as T;
+}
+
+export interface ReportExportDownload {
+  blob: Blob;
+  filename: string;
+  contentType: string;
+}
+
+function buildQuery(params?: Record<string, string | number | boolean | null | undefined>): string {
+  if (!params) return "";
+  const qs = new URLSearchParams();
+  for (const [key, value] of Object.entries(params)) {
+    if (value !== undefined && value !== null && value !== "") {
+      qs.set(key, String(value));
+    }
+  }
+  const encoded = qs.toString();
+  return encoded ? `?${encoded}` : "";
+}
+
+function extractDownloadFilename(disposition: string | null, fallback: string): string {
+  if (!disposition) return fallback;
+  const utf8Match = /filename\*=UTF-8''([^;]+)/i.exec(disposition);
+  if (utf8Match?.[1]) {
+    try {
+      return decodeURIComponent(utf8Match[1].trim().replace(/^"|"$/g, ""));
+    } catch {
+      return utf8Match[1].trim().replace(/^"|"$/g, "");
+    }
+  }
+  const plainMatch = /filename="?([^";]+)"?/i.exec(disposition);
+  if (plainMatch?.[1]) {
+    return plainMatch[1].trim();
+  }
+  return fallback;
+}
+
+async function requestBlob(
+  path: string,
+  fallbackFilename: string,
+  init?: RequestOptions,
+): Promise<ReportExportDownload> {
+  const { retryOn401 = true, skipAuth = false, ...fetchInit } = init ?? {};
+  const method = (fetchInit.method ?? "GET").toUpperCase();
+  const headers = new Headers(fetchInit.headers);
+
+  if (!skipAuth && inMemoryAccessToken && !headers.has("Authorization")) {
+    headers.set("Authorization", `Bearer ${inMemoryAccessToken}`);
+  }
+  if (STATE_CHANGING_METHODS.has(method) && !headers.has(CSRF_HEADER_NAME)) {
+    const csrf = readCsrfToken();
+    if (csrf) {
+      headers.set(CSRF_HEADER_NAME, csrf);
+    }
+  }
+
+  const res = await fetch(`${API_BASE_URL}${path}`, {
+    ...fetchInit,
+    method,
+    credentials: "include",
+    headers,
+  });
+
+  if (res.status === 401 && retryOn401 && !skipAuth && !NO_RETRY_PATHS.has(path)) {
+    const refreshedToken = await refreshAccessTokenCoordinated();
+    if (refreshedToken) {
+      return requestBlob(path, fallbackFilename, { ...init, retryOn401: false });
+    }
+  }
+
+  if (!res.ok) {
+    let parsed: unknown;
+    try {
+      parsed = await res.json();
+    } catch {
+      // ignore non-json error body
+    }
+    const normalized = normalizeErrorDetail(res.status, parsed);
+    throw new IcpeApiError(res.status, normalized.message, {
+      code: normalized.code,
+      validationErrors: normalized.validationErrors,
+    });
+  }
+
+  const blob = await res.blob();
+  const contentType = res.headers.get("content-type") ?? blob.type ?? "application/octet-stream";
+  const filename = extractDownloadFilename(
+    res.headers.get("content-disposition"),
+    fallbackFilename,
+  );
+  return { blob, filename, contentType };
 }
 
 interface MultipartUploadOptions {
@@ -1985,6 +2084,50 @@ export const icpeClient = {
     return request<void>(`/sites/${siteId}/trusted-sources/${sourceId}`, {
       method: "DELETE",
     });
+  },
+
+  async getOverviewReport(): Promise<OverviewReportDto> {
+    return request<OverviewReportDto>("/reports/overview");
+  },
+
+  async getProductionReport(params?: {
+    date_from?: string | undefined;
+    date_to?: string | undefined;
+    site_id?: string | null | undefined;
+  }): Promise<ProductionReportDto> {
+    const query = buildQuery(params);
+    return request<ProductionReportDto>(`/reports/production${query}`);
+  },
+
+  async getSearchReport(params?: {
+    date_from?: string | undefined;
+    date_to?: string | undefined;
+    site_id?: string | null | undefined;
+    limit?: number | undefined;
+  }): Promise<SearchReportDto> {
+    const query = buildQuery(params);
+    return request<SearchReportDto>(`/reports/search${query}`);
+  },
+
+  async getAiCostsReport(params?: {
+    date_from?: string | undefined;
+    date_to?: string | undefined;
+    site_id?: string | null | undefined;
+  }): Promise<AiCostsReportDto> {
+    const query = buildQuery(params);
+    return request<AiCostsReportDto>(`/reports/ai-costs${query}`);
+  },
+
+  async downloadReportExport(params: {
+    report_type: ReportExportType;
+    format: ReportExportFormat;
+    date_from?: string | undefined;
+    date_to?: string | undefined;
+    site_id?: string | null | undefined;
+  }): Promise<ReportExportDownload> {
+    const query = buildQuery(params);
+    const fallback = `report-${params.report_type}.${params.format}`;
+    return requestBlob(`/reports/export${query}`, fallback);
   },
 };
 

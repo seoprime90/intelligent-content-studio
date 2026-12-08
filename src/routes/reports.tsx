@@ -1,6 +1,5 @@
 import { createFileRoute } from "@tanstack/react-router";
-import { BarChart3 } from "lucide-react";
-import { PlaceholderPage } from "@/components/common/PlaceholderPage";
+import { ReportsPage } from "@/features/reports/ReportsPage";
 
 export const Route = createFileRoute("/reports")({
   head: () => ({
@@ -11,17 +10,5 @@ export const Route = createFileRoute("/reports")({
       { property: "og:description", content: "گزارش عملکرد تولید و جستجو." },
     ],
   }),
-  component: Page,
+  component: ReportsPage,
 });
-
-function Page() {
-  return (
-    <PlaceholderPage
-      title="گزارش‌ها"
-      description="گزارش عملکرد تولید و جستجو."
-      icon={BarChart3}
-      capabilities={["گزارش بهره\u200cوری تیم", "عملکرد جستجو", "خروجی گزارش"]}
-      dependsOn={["ICPE API", "Google Search Console"]}
-    />
-  );
-}
