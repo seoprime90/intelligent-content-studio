@@ -6,6 +6,7 @@ import { AuthContext } from "@/features/auth/AuthContext";
 import type { AuthContextValue } from "@/features/auth/authTypes";
 import * as demoPolicyModule from "@/features/auth/demoPolicy";
 import { OverviewPage } from "@/features/overview/OverviewPage";
+import { formatCsvCell, serializeCsvRows } from "@/features/reports/demoCsvExport";
 import { ReportsPage } from "@/features/reports/ReportsPage";
 import * as hydratedModule from "@/hooks/use-hydrated";
 import { icpeClient } from "@/lib/api/icpeClient";
@@ -177,6 +178,16 @@ const SAMPLE_AI_COSTS: AiCostsReportDto = {
     },
   ],
 };
+
+async function readBlobText(blob: Blob): Promise<string> {
+  const buffer = await new Promise<ArrayBuffer>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(reader.result as ArrayBuffer);
+    reader.onerror = () => reject(reader.error ?? new Error("Failed to read blob"));
+    reader.readAsArrayBuffer(blob);
+  });
+  return new TextDecoder("utf-8", { ignoreBOM: true }).decode(buffer);
+}
 
 async function flushUi(cycles = 6) {
   for (let i = 0; i < cycles; i++) {
@@ -405,4 +416,135 @@ describe("CP06-PR4 Overview & Reports UI", () => {
       );
     },
   );
+
+  it("exports genuine UTF-8 BOM CSV and JSON with matching MIME types and extensions in demo mode", async () => {
+    vi.spyOn(hydratedModule, "useHydrated").mockReturnValue(true);
+    vi.spyOn(demoPolicyModule, "isDemoModeAllowed").mockReturnValue(true);
+
+    const capturedBlobs: Blob[] = [];
+    const capturedFilenames: string[] = [];
+    vi.spyOn(URL, "createObjectURL").mockImplementation((obj: Blob | MediaSource) => {
+      capturedBlobs.push(obj as Blob);
+      return "blob:mock-demo-url";
+    });
+    vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(function (
+      this: HTMLAnchorElement,
+    ) {
+      capturedFilenames.push(this.download);
+    });
+
+    const { container } = renderApp(<ReportsPage />, makeAuthValue("owner"));
+    await flushUi();
+
+    const csvBtn = container.querySelector('[data-testid="export-csv-btn"]') as HTMLButtonElement;
+    const jsonBtn = container.querySelector('[data-testid="export-json-btn"]') as HTMLButtonElement;
+
+    // 1. Production tab -> CSV
+    await act(async () => {
+      csvBtn.click();
+    });
+    await flushUi();
+
+    expect(capturedBlobs).toHaveLength(1);
+    const prodCsvBlob = capturedBlobs[0];
+    if (!prodCsvBlob) throw new Error("Expected production CSV blob");
+    expect(prodCsvBlob.type).toBe("text/csv;charset=utf-8");
+    expect(capturedFilenames[0]).toBe("demo-production.csv");
+    const prodCsv = await readBlobText(prodCsvBlob);
+    expect(prodCsv.startsWith("\uFEFF")).toBe(true);
+    expect(() => JSON.parse(prodCsv.replace(/^\uFEFF/, ""))).toThrow();
+    expect(prodCsv).toContain("section,date,briefs_created,articles_generated,wp_drafts_synced");
+    expect(prodCsv).toContain("throughput,2026-11-05,4,3,2");
+    expect(prodCsv).toContain("wp_delivery_summary,synced,20");
+
+    // 2. Production tab -> JSON (existing behavior preserved)
+    await act(async () => {
+      jsonBtn.click();
+    });
+    await flushUi();
+
+    expect(capturedBlobs).toHaveLength(2);
+    const prodJsonBlob = capturedBlobs[1];
+    if (!prodJsonBlob) throw new Error("Expected production JSON blob");
+    expect(prodJsonBlob.type).toBe("application/json");
+    expect(capturedFilenames[1]).toBe("demo-production.json");
+    const prodJson = JSON.parse(await readBlobText(prodJsonBlob)) as ProductionReportDto;
+    expect(prodJson.tenant_id).toBe("demo-tenant");
+    expect(prodJson.wp_delivery_summary.synced).toBe(20);
+
+    // 3. Search tab -> CSV
+    const searchTab = container.querySelector('[data-testid="tab-search"]') as HTMLElement;
+    await act(async () => {
+      searchTab.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+      searchTab.click();
+    });
+    await flushUi();
+
+    await act(async () => {
+      csvBtn.click();
+    });
+    await flushUi();
+
+    expect(capturedBlobs).toHaveLength(3);
+    const searchCsvBlob = capturedBlobs[2];
+    if (!searchCsvBlob) throw new Error("Expected search CSV blob");
+    expect(searchCsvBlob.type).toBe("text/csv;charset=utf-8");
+    expect(capturedFilenames[2]).toBe("demo-search.csv");
+    const searchCsv = await readBlobText(searchCsvBlob);
+    expect(searchCsv).toContain("section,date,clicks,impressions,avg_ctr,avg_position");
+    expect(searchCsv).toContain("top_queries,kw-1,لپ تاپ دانشجویی ارزان");
+    expect(searchCsv).toContain("top_pages,pg-1,https://example.ir/blog/student-laptop-guide");
+
+    // 4. AI Costs tab -> CSV
+    const aiTab = container.querySelector('[data-testid="tab-ai-costs"]') as HTMLElement;
+    await act(async () => {
+      aiTab.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+      aiTab.click();
+    });
+    await flushUi();
+
+    await act(async () => {
+      csvBtn.click();
+    });
+    await flushUi();
+
+    expect(capturedBlobs).toHaveLength(4);
+    const aiCsvBlob = capturedBlobs[3];
+    if (!aiCsvBlob) throw new Error("Expected AI costs CSV blob");
+    expect(aiCsvBlob.type).toBe("text/csv;charset=utf-8");
+    expect(capturedFilenames[3]).toBe("demo-ai_cost.csv");
+    const aiCsv = await readBlobText(aiCsvBlob);
+    expect(aiCsv).toContain("ai_cost_by_capability,article_generation,62,268000,9.4");
+    expect(aiCsv).toContain("ai_cost_by_provider,9Router,112,320000,11.2,0.018,0.009");
+  });
+
+  it("escapes RFC-4180 CSV cells and neutralizes formula injection while preserving negative numbers", () => {
+    // RFC-4180 escaping for commas, quotes, and newlines
+    expect(formatCsvCell('hello, "world"')).toBe('"hello, ""world"""');
+    expect(formatCsvCell("line1\nline2")).toBe('"line1\nline2"');
+
+    // Formula-injection neutralization on leading =, +, -, @, whitespace+=, and \t/\r/\n
+    expect(formatCsvCell("=SUM(A1:A2)")).toBe("'=SUM(A1:A2)");
+    expect(formatCsvCell("+cmd|' /C calc'!A0")).toBe("'+cmd|' /C calc'!A0");
+    expect(formatCsvCell("-1+1")).toBe("'-1+1");
+    expect(formatCsvCell("@SUM(1+1)")).toBe("'@SUM(1+1)");
+    expect(formatCsvCell('  =HYPERLINK("https://evil.example")')).toBe(
+      '"\'  =HYPERLINK(""https://evil.example"")"',
+    );
+    expect(formatCsvCell("\t=1+1")).toBe("'\t=1+1");
+    expect(formatCsvCell("\r+1")).toBe('"\'\r+1"');
+    expect(formatCsvCell("\n-1")).toBe('"\'\n-1"');
+
+    // Typed numeric values (including negative numbers) are preserved as numeric
+    expect(formatCsvCell(-42)).toBe("-42");
+    expect(formatCsvCell(-3.14)).toBe("-3.14");
+    expect(formatCsvCell(0)).toBe("0");
+
+    // Full row serialization includes UTF-8 BOM and CRLF row endings
+    const csv = serializeCsvRows([
+      ["label", "delta"],
+      ["=1+1", -12.5],
+    ]);
+    expect(csv).toBe("\uFEFFlabel,delta\r\n'=1+1,-12.5");
+  });
 });

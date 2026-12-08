@@ -17,6 +17,7 @@ import { DEMO_SITES } from "@/mocks/keywordSites";
 import { DEMO_AI_COSTS_REPORT, DEMO_PRODUCTION_REPORT, DEMO_SEARCH_REPORT } from "@/mocks/reports";
 import type { ReportExportFormat, ReportExportType } from "@/types/reports";
 import { AiCostsReportTab } from "./AiCostsReportTab";
+import { serializeDemoReportCsv } from "./demoCsvExport";
 import { ProductionReportTab } from "./ProductionReportTab";
 import { SearchReportTab } from "./SearchReportTab";
 
@@ -128,13 +129,22 @@ export function ReportsPage() {
     setExportingFormat(format);
     try {
       if (allowDemo) {
-        const demoPayload =
-          effectiveTab === "production"
-            ? DEMO_PRODUCTION_REPORT
-            : effectiveTab === "search"
-              ? DEMO_SEARCH_REPORT
-              : DEMO_AI_COSTS_REPORT;
-        const content = JSON.stringify(demoPayload, null, 2);
+        const content =
+          format === "csv"
+            ? serializeDemoReportCsv(effectiveTab, {
+                production: DEMO_PRODUCTION_REPORT,
+                search: DEMO_SEARCH_REPORT,
+                ai_cost: DEMO_AI_COSTS_REPORT,
+              })
+            : JSON.stringify(
+                effectiveTab === "production"
+                  ? DEMO_PRODUCTION_REPORT
+                  : effectiveTab === "search"
+                    ? DEMO_SEARCH_REPORT
+                    : DEMO_AI_COSTS_REPORT,
+                null,
+                2,
+              );
         const blob = new Blob([content], {
           type: format === "csv" ? "text/csv;charset=utf-8" : "application/json",
         });
