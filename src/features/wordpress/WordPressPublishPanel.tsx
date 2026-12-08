@@ -316,6 +316,24 @@ export function WordPressPublishPanel({
                     {err.field ? ` (${err.field})` : ""}
                   </p>
                 ))}
+                {preflight.blocking_errors.some((e) =>
+                  [
+                    "media_asset_not_found",
+                    "media_asset_not_ready",
+                    "media_not_synced_to_wordpress",
+                    "wp_media_requires_attention",
+                    "wp_media_upload_unsupported",
+                  ].includes(e.code),
+                ) && (
+                  <p className="pt-1">
+                    <a
+                      href="/media"
+                      className="inline-flex items-center gap-1 font-medium text-primary underline"
+                    >
+                      مدیریت و همگام‌سازی تصاویر در کتابخانه رسانه
+                    </a>
+                  </p>
+                )}
               </div>
             )}
 

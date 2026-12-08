@@ -272,6 +272,100 @@ async function request<T>(path: string, init?: RequestOptions): Promise<T> {
   return JSON.parse(text) as T;
 }
 
+interface MultipartUploadOptions {
+  onProgress?: ((percent: number) => void) | undefined;
+  retryOn401?: boolean | undefined;
+}
+
+function uploadMultipartWithProgress<T>(
+  path: string,
+  formData: FormData,
+  options: MultipartUploadOptions = {},
+): Promise<T> {
+  const { onProgress, retryOn401 = true } = options;
+
+  return new Promise<T>((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open("POST", `${API_BASE_URL}${path}`, true);
+    xhr.withCredentials = true;
+
+    if (inMemoryAccessToken) {
+      xhr.setRequestHeader("Authorization", `Bearer ${inMemoryAccessToken}`);
+    }
+    const csrf = readCsrfToken();
+    if (csrf) {
+      xhr.setRequestHeader(CSRF_HEADER_NAME, csrf);
+    }
+
+    if (onProgress && xhr.upload) {
+      xhr.upload.onprogress = (event: ProgressEvent<EventTarget>) => {
+        if (event.lengthComputable && event.total > 0) {
+          onProgress(Math.min(100, Math.round((event.loaded / event.total) * 100)));
+        }
+      };
+    }
+
+    xhr.onload = () => {
+      if (xhr.status === 401 && retryOn401 && !NO_RETRY_PATHS.has(path)) {
+        void refreshAccessTokenCoordinated().then((refreshed) => {
+          if (!refreshed) {
+            let parsed401: unknown;
+            try {
+              parsed401 = xhr.responseText ? JSON.parse(xhr.responseText) : undefined;
+            } catch {
+              // ignore non-json
+            }
+            const normalized = normalizeErrorDetail(401, parsed401);
+            reject(
+              new IcpeApiError(401, normalized.message, {
+                code: normalized.code,
+                validationErrors: normalized.validationErrors,
+              }),
+            );
+            return;
+          }
+          uploadMultipartWithProgress<T>(path, formData, {
+            onProgress,
+            retryOn401: false,
+          }).then(resolve, reject);
+        }, reject);
+        return;
+      }
+
+      let parsed: unknown;
+      try {
+        parsed = xhr.responseText ? JSON.parse(xhr.responseText) : undefined;
+      } catch {
+        // ignore non-json
+      }
+
+      if (xhr.status >= 200 && xhr.status < 300) {
+        onProgress?.(100);
+        resolve(parsed as T);
+        return;
+      }
+
+      const normalized = normalizeErrorDetail(xhr.status, parsed);
+      reject(
+        new IcpeApiError(xhr.status, normalized.message, {
+          code: normalized.code,
+          validationErrors: normalized.validationErrors,
+        }),
+      );
+    };
+
+    xhr.onerror = () => {
+      reject(new IcpeApiError(0, "خطای شبکه در ارتباط با سرور بارگذاری."));
+    };
+
+    xhr.ontimeout = () => {
+      reject(new IcpeApiError(0, "زمان پاسخ‌گویی سرور بارگذاری به پایان رسید."));
+    };
+
+    xhr.send(formData);
+  });
+}
+
 /* ---------- Raw API DTO shapes ---------- */
 interface RawSiteIntegration {
   id: string;
@@ -937,6 +1031,112 @@ export const icpeClient = {
       method: "POST",
       body: JSON.stringify(body),
     });
+  },
+
+  async uploadMediaAsset(params: {
+    file: File;
+    siteId?: string | undefined;
+    title?: string | undefined;
+    altText?: string | undefined;
+    caption?: string | undefined;
+    category?: string | undefined;
+    onProgress?: ((percent: number) => void) | undefined;
+  }): Promise<MediaAssetDto> {
+    const formData = new FormData();
+    formData.append("file", params.file);
+    if (params.siteId?.trim()) formData.append("site_id", params.siteId.trim());
+    if (params.title !== undefined) formData.append("title", params.title);
+    if (params.altText !== undefined) formData.append("alt_text", params.altText);
+    if (params.caption !== undefined) formData.append("caption", params.caption);
+    if (params.category?.trim()) formData.append("category", params.category.trim());
+    return uploadMultipartWithProgress<MediaAssetDto>("/media/upload", formData, {
+      onProgress: params.onProgress,
+    });
+  },
+
+  async listMediaAssets(
+    params: {
+      siteId?: string | undefined;
+      category?: string | undefined;
+      status?: MediaAssetStatus | undefined;
+      q?: string | undefined;
+      limit?: number | undefined;
+      offset?: number | undefined;
+    } = {},
+  ): Promise<MediaAssetListResponseDto> {
+    const qs = new URLSearchParams();
+    if (params.siteId) qs.set("site_id", params.siteId);
+    if (params.category) qs.set("category", params.category);
+    if (params.status) qs.set("status", params.status);
+    if (params.q) qs.set("q", params.q);
+    if (params.limit !== undefined) qs.set("limit", String(params.limit));
+    if (params.offset !== undefined) qs.set("offset", String(params.offset));
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return request<MediaAssetListResponseDto>(`/media${suffix}`);
+  },
+
+  async getMediaAsset(assetId: string): Promise<MediaAssetDto> {
+    return request<MediaAssetDto>(`/media/${encodeURIComponent(assetId)}`);
+  },
+
+  async updateMediaAsset(
+    assetId: string,
+    body: MediaAssetUpdateRequestDto,
+  ): Promise<MediaAssetDto> {
+    return request<MediaAssetDto>(`/media/${encodeURIComponent(assetId)}`, {
+      method: "PATCH",
+      body: JSON.stringify(body),
+    });
+  },
+
+  async deleteMediaAsset(assetId: string): Promise<void> {
+    await request<void>(`/media/${encodeURIComponent(assetId)}`, {
+      method: "DELETE",
+    });
+  },
+
+  async enqueueWordPressMediaUpload(
+    siteId: string,
+    assetId: string,
+  ): Promise<WordPressMediaSyncJobDto> {
+    return request<WordPressMediaSyncJobDto>(
+      `/sites/${encodeURIComponent(siteId)}/media/${encodeURIComponent(assetId)}/wordpress-upload`,
+      { method: "POST" },
+    );
+  },
+
+  async listSiteWordPressMediaMappings(
+    siteId: string,
+    syncStatus?: WordPressMediaSyncStatus,
+  ): Promise<WordPressMediaMappingDto[]> {
+    const qs = syncStatus ? `?sync_status=${encodeURIComponent(syncStatus)}` : "";
+    return request<WordPressMediaMappingDto[]>(
+      `/sites/${encodeURIComponent(siteId)}/wordpress/media-mappings${qs}`,
+    );
+  },
+
+  async resolveWordPressMediaMapping(
+    mappingId: string,
+    body: WordPressMediaResolveRequestDto,
+  ): Promise<WordPressMediaMappingDto> {
+    return request<WordPressMediaMappingDto>(
+      `/wordpress/media-mappings/${encodeURIComponent(mappingId)}/resolve`,
+      {
+        method: "POST",
+        body: JSON.stringify(body),
+      },
+    );
+  },
+
+  async getWordPressMediaJob(jobId: string): Promise<WordPressMediaSyncJobDto> {
+    return request<WordPressMediaSyncJobDto>(`/wordpress/media-jobs/${encodeURIComponent(jobId)}`);
+  },
+
+  async retryWordPressMediaJob(jobId: string): Promise<WordPressMediaSyncJobDto> {
+    return request<WordPressMediaSyncJobDto>(
+      `/wordpress/media-jobs/${encodeURIComponent(jobId)}/retry`,
+      { method: "POST" },
+    );
   },
 
   async listInventory(siteId: string): Promise<ContentItem[]> {
@@ -1949,13 +2149,22 @@ export interface ContentProjectDetailDto extends ContentProjectDto {
 
 export type ArticleStatus = "draft" | "pending_approval" | "approved" | "rejected";
 
+export interface ImageBlockDto {
+  type: "core/image";
+  src?: string;
+  media_asset_id?: string | null;
+  alt?: string;
+  caption?: string;
+}
+
 export type GutenbergBlockDto =
   | { type: "core/heading"; level: 2 | 3 | 4; content: string }
   | { type: "core/paragraph"; content: string }
   | { type: "core/list"; ordered: boolean; items: string[] }
   | { type: "core/quote"; content: string; citation?: string }
   | { type: "core/code"; content: string; language?: string }
-  | { type: "core/separator"; style?: "default" | "wide" | "dots" };
+  | { type: "core/separator"; style?: "default" | "wide" | "dots" }
+  | ImageBlockDto;
 
 export interface ArticleDto {
   id: string;
@@ -2199,4 +2408,103 @@ export interface WordPressSyncJobDto {
   created_at: string;
   updated_at: string;
   events: WordPressSyncEventDto[];
+}
+
+export type MediaAssetStatus =
+  "uploading" | "processing" | "ready" | "failed" | "archived" | "deleting";
+
+export type WordPressMediaSyncStatus =
+  "pending" | "uploading" | "synced" | "requires_attention" | "failed";
+
+export type WordPressMediaJobStatus =
+  "queued" | "running" | "completed" | "requires_attention" | "failed" | "cancelled";
+
+export interface WordPressMediaMappingDto {
+  id: string;
+  tenant_id: string;
+  site_id: string;
+  media_asset_id: string;
+  wp_media_object_id?: string | null;
+  sha256_uploaded: string;
+  wp_media_id: string | null;
+  wp_source_url: string | null;
+  wp_mime_type: string | null;
+  sync_status: WordPressMediaSyncStatus;
+  last_error: string | null;
+  last_synced_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface WordPressMediaSyncJobDto {
+  id: string;
+  tenant_id: string;
+  site_id: string;
+  media_asset_id: string;
+  status: WordPressMediaJobStatus;
+  worker_id: string | null;
+  fencing_token: number;
+  lease_expires_at: string | null;
+  attempt_count: number;
+  max_attempts: number;
+  next_retry_at: string | null;
+  approved_by: string | null;
+  approved_at: string | null;
+  wp_media_id: string | null;
+  error_code: string | null;
+  error_message: string | null;
+  started_at: string | null;
+  completed_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface MediaAssetDto {
+  id: string;
+  tenant_id: string;
+  site_id: string | null;
+  sha256_original: string;
+  original_filename: string;
+  mime_type: string;
+  byte_size: number;
+  derived_byte_size: number;
+  width: number;
+  height: number;
+  title: string;
+  alt_text: string;
+  caption: string;
+  category: string;
+  tags: string[];
+  status: MediaAssetStatus;
+  error_code: string | null;
+  error_message: string | null;
+  variants: Record<string, unknown>;
+  preview_url: string | null;
+  thumb_url: string | null;
+  usage_count: number;
+  deduplicated: boolean;
+  wordpress_mappings: WordPressMediaMappingDto[];
+  created_at: string;
+  updated_at: string;
+}
+
+export interface MediaAssetListResponseDto {
+  items: MediaAssetDto[];
+  total: number;
+  limit: number;
+  offset: number;
+}
+
+export interface MediaAssetUpdateRequestDto {
+  title?: string;
+  alt_text?: string;
+  caption?: string;
+  category?: string;
+  tags?: string[];
+}
+
+export interface WordPressMediaResolveRequestDto {
+  action: "attach_existing" | "confirm_no_remote_media";
+  wp_media_id?: string | undefined;
+  note?: string | undefined;
 }

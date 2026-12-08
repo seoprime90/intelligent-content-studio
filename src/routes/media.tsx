@@ -1,6 +1,6 @@
 import { createFileRoute } from "@tanstack/react-router";
-import { Images } from "lucide-react";
-import { PlaceholderPage } from "@/components/common/PlaceholderPage";
+import { SiteProvider } from "@/features/keywords/SiteContext";
+import { MediaLibraryPage } from "@/features/media/MediaLibraryPage";
 
 export const Route = createFileRoute("/media")({
   head: () => ({
@@ -16,12 +16,8 @@ export const Route = createFileRoute("/media")({
 
 function Page() {
   return (
-    <PlaceholderPage
-      title="رسانه و تصاویر"
-      description="کتابخانه تصاویر و ترکیب محتوا با رسانه."
-      icon={Images}
-      capabilities={["بارگذاری و مدیریت تصاویر", "متن جایگزین فارسی", "پیوست تصاویر به مقالات"]}
-      dependsOn={["ICPE API", "MinIO"]}
-    />
+    <SiteProvider>
+      <MediaLibraryPage />
+    </SiteProvider>
   );
 }
