@@ -4,6 +4,7 @@
  */
 
 export type ReportType = "production" | "search";
+export type ReportExportType = "production" | "search" | "ai_cost";
 export type ReportExportFormat = "csv" | "json";
 export type ServiceHealthStatus = "ok" | "degraded" | "not_configured";
 
@@ -95,9 +96,18 @@ export interface ProductionReportDto {
   date_from: string;
   date_to: string;
   throughput_series: ProductionThroughputPointDto[];
+  wp_delivery_summary: WpDeliverySummaryDto;
+}
+
+export interface AiCostsReportDto {
+  tenant_id: string;
+  date_from: string;
+  date_to: string;
+  total_requests: number;
+  total_tokens: number;
+  total_cost_usd: number;
   ai_cost_by_capability: AiCostByCapabilityItemDto[];
   ai_cost_by_provider: AiCostByProviderItemDto[];
-  wp_delivery_summary: WpDeliverySummaryDto;
 }
 
 export interface SearchTotalsDto {

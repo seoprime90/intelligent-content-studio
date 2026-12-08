@@ -8,13 +8,14 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 ReportType = Literal["production", "search"]
+ReportExportType = Literal["production", "search", "ai_cost"]
 ReportExportFormat = Literal["csv", "json"]
 ServiceHealthStatus = Literal["ok", "degraded", "not_configured"]
 
 DEFAULT_REPORT_RANGE_DAYS = 30
 MAX_REPORT_RANGE_DAYS = 365
 MAX_REPORT_TOP_LIMIT = 100
-CSV_FORMULA_PREFIXES: tuple[str, ...] = ("=", "+", "-", "@", "\t", "\r")
+CSV_FORMULA_PREFIXES: tuple[str, ...] = ("=", "+", "-", "@", "\t", "\r", "\n")
 
 
 class OverviewStageCount(BaseModel):
@@ -131,9 +132,22 @@ class ProductionReportRead(BaseModel):
     date_from: date
     date_to: date
     throughput_series: list[ProductionThroughputPoint] = Field(default_factory=list)
+    wp_delivery_summary: WpDeliverySummary
+
+
+class AiCostsReportRead(BaseModel):
+    """Frozen response contract for admin-only GET /api/v1/reports/ai-costs."""
+
+    model_config = ConfigDict(frozen=True)
+
+    tenant_id: str
+    date_from: date
+    date_to: date
+    total_requests: int = Field(ge=0)
+    total_tokens: int = Field(ge=0)
+    total_cost_usd: float = Field(ge=0.0)
     ai_cost_by_capability: list[AiCostByCapabilityItem] = Field(default_factory=list)
     ai_cost_by_provider: list[AiCostByProviderItem] = Field(default_factory=list)
-    wp_delivery_summary: WpDeliverySummary
 
 
 class SearchTotals(BaseModel):

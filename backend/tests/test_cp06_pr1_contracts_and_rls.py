@@ -13,7 +13,7 @@ import psycopg
 import pytest
 from alembic import command
 from alembic.config import Config
-from pydantic import ValidationError
+from pydantic import TypeAdapter, ValidationError
 from sqlalchemy import text
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import DBAPIError, IntegrityError
@@ -22,8 +22,10 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from icpe.config import Settings, derive_sync_database_url, get_settings
 from icpe.db import Base, TenantSettings
 from icpe.schemas.reports import (
+    CSV_FORMULA_PREFIXES,
     AiCostByCapabilityItem,
     AiCostByProviderItem,
+    AiCostsReportRead,
     OverviewActivityItem,
     OverviewKpis,
     OverviewRecentProject,
@@ -32,6 +34,7 @@ from icpe.schemas.reports import (
     OverviewStageCount,
     ProductionReportRead,
     ProductionThroughputPoint,
+    ReportExportType,
     SearchDailyPoint,
     SearchReportRead,
     SearchTopPageItem,
@@ -233,6 +236,19 @@ def test_reports_contracts_frozen_and_roundtrip() -> None:
                 date=today, briefs_created=2, articles_generated=1, wp_drafts_synced=1
             )
         ],
+        wp_delivery_summary=WpDeliverySummary(synced=1, pending=0, failed=0, requires_attention=0),
+    )
+    assert "ai_cost_by_capability" not in ProductionReportRead.model_fields
+    assert "ai_cost_by_provider" not in ProductionReportRead.model_fields
+    assert ProductionReportRead.model_validate_json(production.model_dump_json()) == production
+
+    ai_costs = AiCostsReportRead(
+        tenant_id="ten_1",
+        date_from=today,
+        date_to=today,
+        total_requests=2,
+        total_tokens=4500,
+        total_cost_usd=0.045,
         ai_cost_by_capability=[
             AiCostByCapabilityItem(
                 capability="article_generation",
@@ -251,9 +267,19 @@ def test_reports_contracts_frozen_and_roundtrip() -> None:
                 fallback_rate=0.0,
             )
         ],
-        wp_delivery_summary=WpDeliverySummary(synced=1, pending=0, failed=0, requires_attention=0),
     )
-    assert ProductionReportRead.model_validate_json(production.model_dump_json()) == production
+    with pytest.raises(ValidationError):
+        ai_costs.total_cost_usd = 1.0  # type: ignore[misc]
+    assert AiCostsReportRead.model_validate_json(ai_costs.model_dump_json()) == ai_costs
+
+    export_adapter = TypeAdapter(ReportExportType)
+    assert export_adapter.validate_python("production") == "production"
+    assert export_adapter.validate_python("search") == "search"
+    assert export_adapter.validate_python("ai_cost") == "ai_cost"
+    with pytest.raises(ValidationError):
+        export_adapter.validate_python("overview")
+
+    assert CSV_FORMULA_PREFIXES == ("=", "+", "-", "@", "\t", "\r", "\n")
 
     search = SearchReportRead(
         tenant_id="ten_1",
