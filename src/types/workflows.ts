@@ -33,7 +33,7 @@ export type WorkflowApprovalTargetType =
 
 export type WorkflowApprovalStatus = "pending" | "approved" | "rejected" | "cancelled" | "expired";
 
-export type WorkflowRequiredRole = "editor" | "admin";
+export type WorkflowRequiredRole = "editor" | "admin" | "owner";
 
 export interface WorkflowDefinitionDto {
   id: string;
