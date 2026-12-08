@@ -29,19 +29,9 @@ export type WorkflowStepStatus =
   | "cancelled";
 
 export type WorkflowApprovalTargetType =
-  | "brief"
-  | "article"
-  | "seo_links"
-  | "seo_enrichment"
-  | "recommendation"
-  | "wp_draft_gate";
+  "brief" | "article" | "seo_links" | "seo_enrichment" | "recommendation" | "wp_draft_gate";
 
-export type WorkflowApprovalStatus =
-  | "pending"
-  | "approved"
-  | "rejected"
-  | "cancelled"
-  | "expired";
+export type WorkflowApprovalStatus = "pending" | "approved" | "rejected" | "cancelled" | "expired";
 
 export type WorkflowRequiredRole = "editor" | "admin";
 
