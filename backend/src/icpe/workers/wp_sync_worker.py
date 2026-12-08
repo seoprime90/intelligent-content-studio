@@ -1293,7 +1293,12 @@ class WordPressSyncWorker:
                 t.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
             if self._in_flight:
-                await asyncio.wait(self._in_flight, timeout=drain_timeout_seconds)
+                in_flight = list(self._in_flight)
+                _, pending = await asyncio.wait(in_flight, timeout=drain_timeout_seconds)
+                for inflight_task in pending:
+                    inflight_task.cancel()
+                if pending:
+                    await asyncio.gather(*pending, return_exceptions=True)
             await self._wakeup_bus.aclose()
 
 

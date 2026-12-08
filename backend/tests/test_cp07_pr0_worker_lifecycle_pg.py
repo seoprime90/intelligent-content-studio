@@ -14,8 +14,14 @@ from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
 
 from icpe.cli.worker import run_healthcheck
 from icpe.config import Settings
-from icpe.db.media_models import MediaAsset, MediaProcessingDispatch, MediaProcessingJob
-from icpe.db.models import Tenant
+from icpe.db.media_models import (
+    MediaAsset,
+    MediaProcessingDispatch,
+    MediaProcessingJob,
+    WordPressMediaSyncDispatch,
+    WordPressMediaSyncJob,
+)
+from icpe.db.models import Site, Tenant
 from icpe.integrations.object_storage import InMemoryObjectStorage, build_asset_object_key
 from icpe.workers.runner import WorkerRunner
 
@@ -244,6 +250,117 @@ async def test_wp_sync_starts_and_remains_ready_without_redis(
         # Let poll loop run at least one cycle while Redis is unreachable
         await asyncio.sleep(0.3)
         assert await asyncio.to_thread(run_healthcheck, url=f"http://127.0.0.1:{port}/readyz") == 0
+    finally:
+        runner.request_shutdown()
+        await asyncio.wait_for(task, timeout=5.0)
+
+
+@pytest.mark.asyncio
+async def test_wp_media_sync_reclaims_expired_lease_after_interrupted_operation(
+    db_engine: AsyncEngine,
+) -> None:
+    """Verify WordPressMediaSyncWorker reclaims an expired lease after interrupted shutdown."""
+    factory = async_sessionmaker(bind=db_engine, expire_on_commit=False, autoflush=False)
+    storage = InMemoryObjectStorage(healthy=True)
+    settings = _make_test_settings()
+
+    tenant_id = str(uuid.uuid4())
+    site_id = str(uuid.uuid4())
+    asset_id = str(uuid.uuid4())
+    job_id = str(uuid.uuid4())
+    raw_key = build_asset_object_key(
+        tenant_id=tenant_id, asset_id=asset_id, filename="original.png"
+    )
+    png_bytes = _sample_png_bytes()
+    await storage.put_bytes(
+        bucket=settings.minio_bucket,
+        object_key=raw_key,
+        data=png_bytes,
+        content_type="image/png",
+    )
+
+    expired_at = datetime.now(UTC) - timedelta(seconds=60)
+    async with factory() as db:
+        db.add(Tenant(id=tenant_id, name="WP Media Lease Tenant", status="active"))
+        await db.flush()
+        db.add(
+            Site(
+                id=site_id,
+                tenant_id=tenant_id,
+                name="Test Site",
+                domain="example.com",
+                base_url="https://example.com",
+                status="active",
+            )
+        )
+        await db.flush()
+        db.add(
+            MediaAsset(
+                id=asset_id,
+                tenant_id=tenant_id,
+                site_id=site_id,
+                storage_bucket=settings.minio_bucket,
+                original_object_key=raw_key,
+                original_filename="original.png",
+                mime_type="image/png",
+                byte_size=len(png_bytes),
+                sha256_original="b" * 64,
+                status="ready",
+            )
+        )
+        await db.flush()
+        db.add(
+            WordPressMediaSyncJob(
+                id=job_id,
+                tenant_id=tenant_id,
+                site_id=site_id,
+                media_asset_id=asset_id,
+                status="running",
+                worker_id="crashed-wp-media-worker",
+                fencing_token=1,
+                lease_expires_at=expired_at,
+                attempt_count=1,
+                max_attempts=3,
+            )
+        )
+        await db.flush()
+        db.add(
+            WordPressMediaSyncDispatch(
+                job_id=job_id,
+                tenant_id=tenant_id,
+                status="running",
+                available_at=expired_at,
+                lease_expires_at=expired_at,
+            )
+        )
+        await db.commit()
+
+    runner = WorkerRunner(
+        worker_name="wp-media-sync",
+        settings=settings,
+        session_factory=factory,
+        storage=storage,
+        poll_interval_seconds=0.1,
+        drain_timeout_seconds=5.0,
+        health_port=None,
+    )
+
+    task = asyncio.create_task(runner.run(register_signals=False))
+    try:
+        reclaimed = False
+        for _ in range(50):
+            async with factory() as db:
+                job = (
+                    await db.execute(
+                        select(WordPressMediaSyncJob).where(WordPressMediaSyncJob.id == job_id)
+                    )
+                ).scalar_one()
+                if job.fencing_token >= 2:
+                    reclaimed = True
+                    break
+            await asyncio.sleep(0.1)
+
+        assert reclaimed is True, "Expired WordPressMediaSyncJob lease was not reclaimed"
     finally:
         runner.request_shutdown()
         await asyncio.wait_for(task, timeout=5.0)

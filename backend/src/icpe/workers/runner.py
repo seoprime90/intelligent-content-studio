@@ -127,6 +127,11 @@ class WorkerRunner:
         else:
             names = [self.worker_name]
 
+        worker_drain_timeout = (
+            max(0.0, self._drain_timeout_seconds - 0.5)
+            if self._drain_timeout_seconds >= 1.0
+            else self._drain_timeout_seconds * 0.8
+        )
         built: list[tuple[str, _ManagedWorker, Callable[[], None]]] = []
         for name in names:
             if name == "wp-sync":
@@ -138,7 +143,18 @@ class WorkerRunner:
                         else 15.0
                     ),
                 )
-                built.append((name, wp_sync, wp_sync.request_shutdown))
+
+                class _WpSyncAdapter:
+                    def __init__(self, worker: WordPressSyncWorker, drain_s: float) -> None:
+                        self._worker = worker
+                        self._drain_s = drain_s
+
+                    async def run_forever(self) -> None:
+                        await self._worker.run_forever(drain_timeout_seconds=self._drain_s)
+
+                built.append(
+                    (name, _WpSyncAdapter(wp_sync, worker_drain_timeout), wp_sync.request_shutdown)
+                )
             elif name == "wp-media-sync":
                 assert self._storage is not None
                 wp_media = WordPressMediaSyncWorker(
@@ -152,13 +168,17 @@ class WorkerRunner:
                 )
 
                 class _WpMediaAdapter:
-                    def __init__(self, worker: WordPressMediaSyncWorker) -> None:
+                    def __init__(self, worker: WordPressMediaSyncWorker, drain_s: float) -> None:
                         self._worker = worker
+                        self._drain_s = drain_s
 
                     async def run_forever(self) -> None:
-                        await self._worker.run_forever(register_signals=False)
+                        await self._worker.run_forever(
+                            register_signals=False,
+                            drain_timeout_seconds=self._drain_s,
+                        )
 
-                built.append((name, _WpMediaAdapter(wp_media), wp_media.stop))
+                built.append((name, _WpMediaAdapter(wp_media, worker_drain_timeout), wp_media.stop))
             elif name == "media-process":
                 assert self._storage is not None
                 media_proc = MediaProcessingWorker(

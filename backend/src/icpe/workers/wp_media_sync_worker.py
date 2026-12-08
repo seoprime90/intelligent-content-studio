@@ -61,6 +61,7 @@ class WordPressMediaSyncWorker:
         self._site_repo = SiteRepository(CredentialVault())
         self._cap_repo = WordPressCapabilityRepository()
         self._stopping = False
+        self._stop_event: asyncio.Event | None = None
         self._in_flight: set[asyncio.Task[bool]] = set()
 
     @staticmethod
@@ -660,6 +661,8 @@ class WordPressMediaSyncWorker:
                 await heartbeat_task
 
     async def poll_once(self) -> int:
+        if self._stopping:
+            return 0
         async with self._session_factory() as db:
             due = await self._wp_media_repo.list_due_dispatch(db, limit=25)
         processed = 0
@@ -671,6 +674,8 @@ class WordPressMediaSyncWorker:
         return processed
 
     async def reclaim_expired_leases(self) -> int:
+        if self._stopping:
+            return 0
         async with self._session_factory() as db:
             expired = await self._wp_media_repo.list_expired_dispatch(db, limit=25)
         reclaimed = 0
@@ -682,10 +687,14 @@ class WordPressMediaSyncWorker:
         return reclaimed
 
     async def reconcile_stale_dispatch(self) -> int:
+        if self._stopping:
+            return 0
         async with self._session_factory() as db:
             candidates = await self._wp_media_repo.list_dispatch_for_reconcile(db, limit=100)
         removed = 0
         for job_id, tenant_id in candidates:
+            if self._stopping:
+                break
             async with open_tenant_session(tenant_id, session_factory=self._session_factory) as db:
                 if await self._wp_media_repo.delete_stale_dispatch_for_tenant(
                     db, tenant_id=tenant_id, job_id=job_id
@@ -695,6 +704,8 @@ class WordPressMediaSyncWorker:
         return removed
 
     def _spawn_job_task(self, *, tenant_id: str, job_id: str) -> None:
+        if self._stopping:
+            return
         task = asyncio.create_task(self.process_job(tenant_id=tenant_id, job_id=job_id))
         self._in_flight.add(task)
         task.add_done_callback(self._in_flight.discard)
@@ -712,7 +723,11 @@ class WordPressMediaSyncWorker:
                 logger.debug("Media sync wakeup loop restarting: %s", exc)
                 await asyncio.sleep(2.0)
 
-    async def run_forever(self, *, register_signals: bool = True) -> None:
+    async def run_forever(
+        self, *, register_signals: bool = True, drain_timeout_seconds: float = 30.0
+    ) -> None:
+        self._stopping = False
+        self._stop_event = asyncio.Event()
         if register_signals:
             loop = asyncio.get_running_loop()
             for sig in (signal.SIGINT, signal.SIGTERM):
@@ -729,14 +744,29 @@ class WordPressMediaSyncWorker:
                 if now_mono - last_reconcile >= self.reconcile_interval_seconds:
                     await self.reconcile_stale_dispatch()
                     last_reconcile = now_mono
-                await asyncio.sleep(self.poll_interval_seconds)
+                if self._stopping:
+                    break
+                try:
+                    await asyncio.wait_for(
+                        self._stop_event.wait(), timeout=self.poll_interval_seconds
+                    )
+                except TimeoutError:
+                    continue
         finally:
+            self._stopping = True
             wakeup_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await wakeup_task
             if self._in_flight:
-                await asyncio.wait(self._in_flight, timeout=30.0)
+                in_flight = list(self._in_flight)
+                _, pending = await asyncio.wait(in_flight, timeout=drain_timeout_seconds)
+                for task in pending:
+                    task.cancel()
+                if pending:
+                    await asyncio.gather(*pending, return_exceptions=True)
             await self._wakeup_bus.aclose()
 
     def stop(self) -> None:
         self._stopping = True
+        if self._stop_event is not None:
+            self._stop_event.set()

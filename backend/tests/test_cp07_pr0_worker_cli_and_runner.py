@@ -437,3 +437,152 @@ async def test_media_retention_sweeper_stops_between_assets_and_tenants() -> Non
 
     assert purged == 1
     assert swept == [("t1", "asset-1")]
+
+
+@pytest.mark.asyncio
+async def test_wp_media_sync_shutdown_drains_inflight_upload_within_deadline() -> None:
+    from icpe.workers.wp_media_sync_worker import WordPressMediaSyncWorker
+
+    dummy_factory = AsyncMock()
+    storage = InMemoryObjectStorage(healthy=True)
+    upload_started = asyncio.Event()
+    upload_finished = False
+    wakeup_bus = MagicMock()
+
+    async def _listen() -> object:
+        yield ("job-1", "t1")
+        await asyncio.sleep(60.0)
+
+    wakeup_bus.listen_wakeups = _listen
+    wakeup_bus.aclose = AsyncMock()
+
+    worker = WordPressMediaSyncWorker(
+        storage=storage,
+        session_factory=dummy_factory,
+        poll_interval_seconds=10.0,
+        wakeup_bus=wakeup_bus,
+    )
+
+    async def _slow_upload(*, tenant_id: str, job_id: str) -> bool:
+        del tenant_id, job_id
+        nonlocal upload_finished
+        upload_started.set()
+        await asyncio.sleep(0.08)
+        upload_finished = True
+        return True
+
+    with (
+        patch.object(worker, "process_job", side_effect=_slow_upload),
+        patch.object(worker, "poll_once", return_value=0),
+        patch.object(worker, "reclaim_expired_leases", return_value=0),
+        patch.object(worker, "reconcile_stale_dispatch", return_value=0),
+    ):
+        task = asyncio.create_task(
+            worker.run_forever(register_signals=False, drain_timeout_seconds=1.0)
+        )
+        await asyncio.wait_for(upload_started.wait(), timeout=2.0)
+        worker.stop()
+        await asyncio.wait_for(task, timeout=2.0)
+
+    assert upload_finished is True
+    assert len(worker._in_flight) == 0
+    wakeup_bus.aclose.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_wp_media_sync_shutdown_cancels_exceeded_inflight_before_engine_dispose() -> None:
+    from icpe.workers.wp_media_sync_worker import WordPressMediaSyncWorker
+
+    events: list[str] = []
+    upload_started = asyncio.Event()
+    inflight_tasks: list[asyncio.Task[bool]] = []
+    storage = InMemoryObjectStorage(healthy=True)
+
+    wakeup_bus = MagicMock()
+
+    async def _listen() -> object:
+        yield ("job-stuck", "t1")
+        await asyncio.sleep(60.0)
+
+    wakeup_bus.listen_wakeups = _listen
+    wakeup_bus.aclose = AsyncMock()
+
+    worker = WordPressMediaSyncWorker(
+        storage=storage,
+        session_factory=AsyncMock(),
+        poll_interval_seconds=10.0,
+        wakeup_bus=wakeup_bus,
+    )
+
+    async def _stuck_upload(*, tenant_id: str, job_id: str) -> bool:
+        del tenant_id, job_id
+        upload_started.set()
+        try:
+            await asyncio.sleep(60.0)
+        except asyncio.CancelledError:
+            events.append("inflight_cancelled")
+            raise
+        return True
+
+    orig_spawn = worker._spawn_job_task
+
+    def _tracked_spawn(*, tenant_id: str, job_id: str) -> None:
+        orig_spawn(tenant_id=tenant_id, job_id=job_id)
+        inflight_tasks.extend(worker._in_flight)
+
+    async def _fake_dispose() -> None:
+        events.append("dispose_engine")
+
+    runner = WorkerRunner(
+        worker_name="wp-media-sync",
+        settings=_make_settings(),
+        storage=storage,
+        drain_timeout_seconds=0.1,
+        health_port=None,
+    )
+    runner._owns_engine = True
+
+    class _Adapter:
+        async def run_forever(self) -> None:
+            await worker.run_forever(register_signals=False, drain_timeout_seconds=0.05)
+
+    with (
+        patch.object(worker, "process_job", side_effect=_stuck_upload),
+        patch.object(worker, "_spawn_job_task", side_effect=_tracked_spawn),
+        patch.object(worker, "poll_once", return_value=0),
+        patch.object(worker, "reclaim_expired_leases", return_value=0),
+        patch.object(worker, "reconcile_stale_dispatch", return_value=0),
+        patch.object(
+            runner, "_build_workers", return_value=[("wp-media-sync", _Adapter(), worker.stop)]
+        ),
+        patch("icpe.workers.runner.dispose_engine", side_effect=_fake_dispose),
+    ):
+        run_task = asyncio.create_task(runner.run(register_signals=False))
+        await asyncio.wait_for(upload_started.wait(), timeout=2.0)
+        runner.request_shutdown()
+        await asyncio.wait_for(run_task, timeout=2.0)
+
+    assert len(inflight_tasks) == 1
+    assert inflight_tasks[0].done() is True
+    assert inflight_tasks[0].cancelled() is True
+    assert len(worker._in_flight) == 0
+    assert events == ["inflight_cancelled", "dispose_engine"]
+
+
+@pytest.mark.asyncio
+async def test_wp_media_sync_spawns_or_claims_no_jobs_after_shutdown() -> None:
+    from icpe.workers.wp_media_sync_worker import WordPressMediaSyncWorker
+
+    session_factory = MagicMock()
+    worker = WordPressMediaSyncWorker(
+        storage=InMemoryObjectStorage(healthy=True),
+        session_factory=session_factory,
+    )
+    worker.stop()
+
+    worker._spawn_job_task(tenant_id="t1", job_id="job-after-stop")
+    assert len(worker._in_flight) == 0
+    assert await worker.poll_once() == 0
+    assert await worker.reclaim_expired_leases() == 0
+    assert await worker.reconcile_stale_dispatch() == 0
+    session_factory.assert_not_called()
