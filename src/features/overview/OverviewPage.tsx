@@ -334,9 +334,9 @@ function LiveOverviewContent({ report }: { report: OverviewReportDto }) {
 }
 
 export function OverviewPage() {
-  const allowDemo = isDemoModeAllowed();
   const hydrated = useHydrated();
   const auth = useContext(AuthContext);
+  const useDemoMode = isDemoModeAllowed() && auth?.status !== "authenticated";
   const isAuthReady = auth
     ? hydrated && auth.status === "authenticated" && !auth.mustChangePassword
     : false;
@@ -344,7 +344,7 @@ export function OverviewPage() {
   const overviewQuery = useQuery({
     queryKey: ["icpe", "reports", "overview", auth?.activeTenant?.id ?? "none"],
     queryFn: () => icpeClient.getOverviewReport(),
-    enabled: !allowDemo && isAuthReady,
+    enabled: !useDemoMode && isAuthReady,
     staleTime: 30_000,
     refetchOnWindowFocus: false,
   });
@@ -354,9 +354,11 @@ export function OverviewPage() {
       <PageHeader
         title="نمای کلی"
         description="وضعیت چرخه تولید محتوا، از برنامه‌ریزی کلمات کلیدی تا آمادگی انتشار."
-        meta={allowDemo ? <DemoBadge /> : <StatusBadge tone="success">فضای کاری فعال</StatusBadge>}
+        meta={
+          useDemoMode ? <DemoBadge /> : <StatusBadge tone="success">فضای کاری فعال</StatusBadge>
+        }
       />
-      {allowDemo ? (
+      {useDemoMode ? (
         <>
           <div
             role="note"

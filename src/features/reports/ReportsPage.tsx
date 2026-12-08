@@ -45,9 +45,9 @@ function triggerBrowserDownload(blob: Blob, filename: string): void {
 }
 
 export function ReportsPage() {
-  const allowDemo = isDemoModeAllowed();
   const hydrated = useHydrated();
   const auth = useContext(AuthContext);
+  const useDemoMode = isDemoModeAllowed() && auth?.status !== "authenticated";
   const isAuthReady = auth
     ? hydrated && auth.status === "authenticated" && !auth.mustChangePassword
     : false;
@@ -76,17 +76,17 @@ export function ReportsPage() {
   const sitesQuery = useQuery({
     queryKey: ["icpe", "sites", tenantKey],
     queryFn: () => icpeClient.listSites(),
-    enabled: !allowDemo && isAuthReady,
+    enabled: !useDemoMode && isAuthReady,
     staleTime: 30_000,
     refetchOnWindowFocus: false,
   });
 
   const siteOptions = useMemo(() => {
-    if (allowDemo) {
+    if (useDemoMode) {
       return DEMO_SITES.map((s) => ({ id: s.siteId, label: s.name }));
     }
     return (sitesQuery.data ?? []).map((s) => ({ id: s.siteId, label: s.name }));
-  }, [allowDemo, sitesQuery.data]);
+  }, [useDemoMode, sitesQuery.data]);
 
   const filterParams = useMemo(
     () => ({
@@ -100,7 +100,7 @@ export function ReportsPage() {
   const productionQuery = useQuery({
     queryKey: ["icpe", "reports", "production", tenantKey, filterParams],
     queryFn: () => icpeClient.getProductionReport(filterParams),
-    enabled: !allowDemo && isAuthReady && effectiveTab === "production",
+    enabled: !useDemoMode && isAuthReady && effectiveTab === "production",
     staleTime: 30_000,
     refetchOnWindowFocus: false,
   });
@@ -108,7 +108,7 @@ export function ReportsPage() {
   const searchQuery = useQuery({
     queryKey: ["icpe", "reports", "search", tenantKey, filterParams],
     queryFn: () => icpeClient.getSearchReport(filterParams),
-    enabled: !allowDemo && isAuthReady && effectiveTab === "search",
+    enabled: !useDemoMode && isAuthReady && effectiveTab === "search",
     staleTime: 30_000,
     refetchOnWindowFocus: false,
   });
@@ -116,7 +116,7 @@ export function ReportsPage() {
   const aiCostsQuery = useQuery({
     queryKey: ["icpe", "reports", "ai-costs", tenantKey, filterParams],
     queryFn: () => icpeClient.getAiCostsReport(filterParams),
-    enabled: !allowDemo && isAuthReady && canViewAiCosts && effectiveTab === "ai_cost",
+    enabled: !useDemoMode && isAuthReady && canViewAiCosts && effectiveTab === "ai_cost",
     staleTime: 30_000,
     refetchOnWindowFocus: false,
   });
@@ -128,7 +128,7 @@ export function ReportsPage() {
     setExportError(null);
     setExportingFormat(format);
     try {
-      if (allowDemo) {
+      if (useDemoMode) {
         const content =
           format === "csv"
             ? serializeDemoReportCsv(effectiveTab, {
@@ -187,10 +187,12 @@ export function ReportsPage() {
       <PageHeader
         title="گزارش‌ها"
         description="تحلیل بهره‌وری تولید محتوا، عملکرد جستجو و خروجی CSV/JSON."
-        meta={allowDemo ? <DemoBadge /> : <StatusBadge tone="success">گزارش‌گیری زنده</StatusBadge>}
+        meta={
+          useDemoMode ? <DemoBadge /> : <StatusBadge tone="success">گزارش‌گیری زنده</StatusBadge>
+        }
       />
 
-      {allowDemo && (
+      {useDemoMode && (
         <div
           role="note"
           className="mb-6 flex items-start gap-3 rounded-xl border border-demo/25 bg-demo-soft demo-stripes px-4 py-3 text-sm text-foreground"
@@ -203,7 +205,7 @@ export function ReportsPage() {
         </div>
       )}
 
-      {!allowDemo && !isAuthReady ? (
+      {!useDemoMode && !isAuthReady ? (
         <SectionCard
           title="گزارش‌های فضای کاری"
           description="مشاهده گزارش‌های تولید، جستجو و دریافت خروجی"
@@ -304,7 +306,7 @@ export function ReportsPage() {
             </TabsList>
 
             <TabsContent value="production" className="mt-4">
-              {allowDemo ? (
+              {useDemoMode ? (
                 <ProductionReportTab report={DEMO_PRODUCTION_REPORT} isDemo />
               ) : productionQuery.isPending ? (
                 <ReportLoadingCard />
@@ -319,7 +321,7 @@ export function ReportsPage() {
             </TabsContent>
 
             <TabsContent value="search" className="mt-4">
-              {allowDemo ? (
+              {useDemoMode ? (
                 <SearchReportTab report={DEMO_SEARCH_REPORT} isDemo />
               ) : searchQuery.isPending ? (
                 <ReportLoadingCard />
@@ -335,7 +337,7 @@ export function ReportsPage() {
 
             {canViewAiCosts && (
               <TabsContent value="ai_cost" className="mt-4">
-                {allowDemo ? (
+                {useDemoMode ? (
                   <AiCostsReportTab report={DEMO_AI_COSTS_REPORT} isDemo />
                 ) : aiCostsQuery.isPending ? (
                   <ReportLoadingCard />

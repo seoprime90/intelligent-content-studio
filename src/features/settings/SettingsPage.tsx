@@ -16,11 +16,11 @@ import { WorkspaceProfileSection } from "./WorkspaceProfileSection";
 
 export function SettingsPage() {
   const auth = useAuth();
-  const allowDemo = isDemoModeAllowed();
+  const useDemoMode = isDemoModeAllowed() && auth.status !== "authenticated";
   const activeRole = auth.activeTenant?.role as TenantRole | undefined;
   const hasAdminAccess = canAccessNavItem({ allowedRoles: ["owner", "admin"] }, activeRole);
 
-  if (allowDemo && auth.status !== "authenticated") {
+  if (useDemoMode) {
     return (
       <>
         <PageHeader

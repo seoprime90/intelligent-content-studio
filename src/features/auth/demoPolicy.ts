@@ -26,3 +26,14 @@ export function isDemoModeAllowed(envOverride?: DemoEnvLike): boolean {
     env.MODE === "development" || env.MODE === "test" || env.VITE_ENABLE_DEMO_PREVIEW === "true"
   );
 }
+
+/**
+ * Demo mode is active only when the environment permits demo previews AND
+ * there is no authenticated live session.
+ */
+export function shouldUseDemoMode(
+  authStatus: string | null | undefined,
+  envOverride?: DemoEnvLike,
+): boolean {
+  return isDemoModeAllowed(envOverride) && authStatus !== "authenticated";
+}
