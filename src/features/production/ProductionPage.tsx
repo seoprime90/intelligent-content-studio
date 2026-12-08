@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   CheckCircle2,
+  Image as ImageIcon,
   Loader2,
   PenLine,
   Plus,
@@ -28,6 +29,7 @@ import { Textarea } from "@/components/ui/textarea";
 import type { StatusTone } from "@/config/lifecycle";
 import { SiteHydrationGate, useSites } from "@/features/keywords/SiteContext";
 import { SiteSelector } from "@/features/keywords/SiteSelector";
+import { MediaPickerDialog } from "@/features/media/MediaPickerDialog";
 import {
   icpeClient,
   type ArticleDto,
@@ -51,6 +53,7 @@ const BLOCK_TYPE_LABELS: Record<GutenbergBlockDto["type"], string> = {
   "core/quote": "نقل‌قول",
   "core/code": "کد",
   "core/separator": "جداکننده",
+  "core/image": "تصویر",
 };
 
 export function ProductionPage({ initialProjectId }: { initialProjectId?: string | undefined }) {
@@ -213,6 +216,8 @@ function ArticleWorkspace({
   const [title, setTitle] = useState(activeArticle?.title ?? "");
   const [excerpt, setExcerpt] = useState(activeArticle?.excerpt ?? "");
   const [blocks, setBlocks] = useState<GutenbergBlockDto[]>(activeArticle?.blocks ?? []);
+  const [pickerOpen, setPickerOpen] = useState(false);
+  const [editingImageIndex, setEditingImageIndex] = useState<number | null>(null);
   const [advancedMode, setAdvancedMode] = useState(false);
   const [decisionNote, setDecisionNote] = useState("");
   const [busyAction, setBusyAction] = useState<string | null>(null);
@@ -393,19 +398,33 @@ function ArticleWorkspace({
             </div>
 
             <div className="space-y-3">
-              <div className="flex items-center justify-between">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <Label>بلوک‌های محتوا ({faNumber(activeArticle.word_count)} کلمه)</Label>
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="outline"
-                  onClick={() =>
-                    setBlocks([...blocks, { type: "core/paragraph", content: "پاراگراف جدید" }])
-                  }
-                >
-                  <Plus className="size-3.5" />
-                  افزودن پاراگراف
-                </Button>
+                <div className="flex flex-wrap items-center gap-2">
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    onClick={() =>
+                      setBlocks([...blocks, { type: "core/paragraph", content: "پاراگراف جدید" }])
+                    }
+                  >
+                    <Plus className="size-3.5" />
+                    افزودن پاراگراف
+                  </Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    onClick={() => {
+                      setEditingImageIndex(null);
+                      setPickerOpen(true);
+                    }}
+                  >
+                    <ImageIcon className="size-3.5" />
+                    افزودن تصویر
+                  </Button>
+                </div>
               </div>
 
               {blocks.map((block, idx) => (
@@ -449,6 +468,57 @@ function ArticleWorkspace({
                     />
                   ) : block.type === "core/separator" ? (
                     <hr className="border-dashed" />
+                  ) : block.type === "core/image" ? (
+                    <div className="space-y-2 rounded-md border bg-background p-3 text-xs">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="text-muted-foreground">
+                          {block.media_asset_id
+                            ? `تصویر کتابخانه (${block.media_asset_id})`
+                            : block.src
+                              ? `لینک خارجی: ${block.src}`
+                              : "بدون منبع تصویر"}
+                        </span>
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          onClick={() => {
+                            setEditingImageIndex(idx);
+                            setPickerOpen(true);
+                          }}
+                        >
+                          تغییر تصویر
+                        </Button>
+                      </div>
+                      <div className="grid gap-2 sm:grid-cols-2">
+                        <Input
+                          value={block.alt ?? ""}
+                          placeholder="متن جایگزین (Alt)"
+                          onChange={(e) =>
+                            setBlocks(
+                              blocks.map((b, i) =>
+                                i === idx && b.type === "core/image"
+                                  ? { ...b, alt: e.target.value }
+                                  : b,
+                              ),
+                            )
+                          }
+                        />
+                        <Input
+                          value={block.caption ?? ""}
+                          placeholder="کپشن تصویر"
+                          onChange={(e) =>
+                            setBlocks(
+                              blocks.map((b, i) =>
+                                i === idx && b.type === "core/image"
+                                  ? { ...b, caption: e.target.value }
+                                  : b,
+                              ),
+                            )
+                          }
+                        />
+                      </div>
+                    </div>
                   ) : (
                     <Textarea
                       rows={block.type === "core/heading" ? 1 : 3}
@@ -600,6 +670,30 @@ function ArticleWorkspace({
           </div>
         </SectionCard>
       )}
+
+      <MediaPickerDialog
+        open={pickerOpen}
+        onOpenChange={setPickerOpen}
+        siteId={project.site_id}
+        initialValue={
+          editingImageIndex !== null && blocks[editingImageIndex]?.type === "core/image"
+            ? {
+                mediaAssetId: blocks[editingImageIndex].media_asset_id,
+                src: blocks[editingImageIndex].src,
+                alt: blocks[editingImageIndex].alt,
+                caption: blocks[editingImageIndex].caption,
+              }
+            : undefined
+        }
+        onSelect={(imgBlock) => {
+          if (editingImageIndex !== null) {
+            setBlocks(blocks.map((b, i) => (i === editingImageIndex ? imgBlock : b)));
+          } else {
+            setBlocks([...blocks, imgBlock]);
+          }
+          setEditingImageIndex(null);
+        }}
+      />
     </div>
   );
 }
