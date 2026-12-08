@@ -45,6 +45,7 @@ from icpe.security import (
     get_tenant_db,
 )
 from icpe.services.media_service import MediaService
+from icpe.services.reports_service import ReportsService
 from icpe.services.wp_discovery_service import WordPressDiscoveryService
 from icpe.services.wp_media_service import WP_MEDIA_SYNC_WAKEUP_CHANNEL, WordPressMediaService
 from icpe.services.wp_preflight_service import WpPreflightService
@@ -437,6 +438,12 @@ def get_media_service(
         site_repo=site_repo,
         settings=settings,
     )
+
+
+def get_reports_service(
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> ReportsService:
+    return ReportsService(settings=settings)
 
 
 def get_tenant_settings_service(

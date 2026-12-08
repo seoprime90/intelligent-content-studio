@@ -15,6 +15,7 @@ from icpe.api.v1 import (
     mappings,
     media,
     projects,
+    reports,
     seo,
     sites,
     sync,
@@ -46,3 +47,4 @@ api_v1_router.include_router(wordpress.jobs_router)
 api_v1_router.include_router(media.router)
 api_v1_router.include_router(wp_media.site_router)
 api_v1_router.include_router(wp_media.router)
+api_v1_router.include_router(reports.router)
