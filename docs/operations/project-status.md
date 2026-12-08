@@ -1,6 +1,6 @@
 # ICPE Project Status & Internal Auth Roadmap
 
-- **Base `main` SHA:** `1f9a8b58f57c038583ea47716800570a3f0589ae` (PR #49 merged; PR-level Backend and Frontend CI passed; separate post-merge push run not observed at documentation time)
+- **Base `main` SHA:** `1b7626bdffb3fe94995300952e8a26a014eeef24` (`CP07-PR0` merged in PR #52)
 - **Governing Architecture:** [ADR-005-internal-auth-architecture.md](../adr/ADR-005-internal-auth-architecture.md) (v3, Product Owner Approved)
 - **Git Governance:** Temporary operational controls active under [git-workflow.md](../development/git-workflow.md) ([`RISK-GIT-001`](risk-register.md#risk-git-001))
 
@@ -37,3 +37,5 @@ ICPE is advancing through the **Internal Authentication & Tenant Isolation Found
 | **`CP-04`** | **Completed** (PRs #31–#35, `1ded743bb1b5732159e9e3069996fb44864a60c8`) | [content-production-cp04.md](../architecture/content-production-cp04.md), [ADR-006](../adr/ADR-006-wordpress-ssrf-network-isolation.md), [ADR-007](../adr/ADR-007-rankmath-write-and-partial-sync.md), [ADR-008](../adr/ADR-008-async-worker-and-idempotent-drafts.md) |
 | **`CP-05`** | **Completed** (PRs #38, #40, #41, #42; final squash `8224cfb67b59e633984451c99751268b9968b62d`; post-merge `ICPE CI` run `48016111196` passed) | [content-production-cp05.md](../architecture/content-production-cp05.md), [ADR-009](../adr/ADR-009-canonical-media-ownership-and-minio-storage.md), [ADR-010](../adr/ADR-010-media-processing-and-wordpress-media-sync-workers.md) |
 | **`CP-06`** | **Completed** (CP06-PR1–PR5 merged in PRs #44–#48; DEF-CP06-01 fixed in PR #49) | [content-production-cp06.md](../architecture/content-production-cp06.md) |
+| **`CP07-PR0`** | **Completed** (PR #52, `1b7626bdffb3fe94995300952e8a26a014eeef24`) | [worker-runtime.md](worker-runtime.md), [ADR-010](../adr/ADR-010-media-processing-and-wordpress-media-sync-workers.md) |
+| **`CP07-PR1`** | **In Review / Contract Freeze** | [content-production-cp07.md](../architecture/content-production-cp07.md), [ADR-011](../adr/ADR-011-cp07-workflow-state-and-execution.md), [ADR-012](../adr/ADR-012-cp07-n8n-trust-boundary.md), [ADR-013](../adr/ADR-013-cp07-human-approval-and-recovery.md) |
