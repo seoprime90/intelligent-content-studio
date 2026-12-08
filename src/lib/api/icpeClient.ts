@@ -36,6 +36,16 @@ import type {
   ReportExportType,
   SearchReportDto,
 } from "@/types/reports";
+import type {
+  TenantInvitationCreateRequestDto,
+  TenantInvitationCreateResponseDto,
+  TenantInvitationDto,
+  TenantMemberDto,
+  TenantMemberStatus,
+  TenantMemberUpdateRequestDto,
+  TenantSettingsDto,
+  TenantSettingsUpdateRequestDto,
+} from "@/types/settings";
 
 export const API_BASE_URL =
   (typeof import.meta !== "undefined" &&
@@ -2128,6 +2138,58 @@ export const icpeClient = {
     const query = buildQuery(params);
     const fallback = `report-${params.report_type}.${params.format}`;
     return requestBlob(`/reports/export${query}`, fallback);
+  },
+
+  async getTenantSettings(): Promise<TenantSettingsDto> {
+    return request<TenantSettingsDto>("/tenants/settings");
+  },
+
+  async updateTenantSettings(body: TenantSettingsUpdateRequestDto): Promise<TenantSettingsDto> {
+    return request<TenantSettingsDto>("/tenants/settings", {
+      method: "PATCH",
+      body: JSON.stringify(body),
+    });
+  },
+
+  async listTenantMembers(status?: TenantMemberStatus): Promise<TenantMemberDto[]> {
+    const query = status ? buildQuery({ status }) : "";
+    return request<TenantMemberDto[]>(`/tenants/members${query}`);
+  },
+
+  async updateTenantMember(
+    userId: string,
+    body: TenantMemberUpdateRequestDto,
+  ): Promise<TenantMemberDto> {
+    return request<TenantMemberDto>(`/tenants/members/${encodeURIComponent(userId)}`, {
+      method: "PATCH",
+      body: JSON.stringify(body),
+    });
+  },
+
+  async listTenantInvitations(): Promise<TenantInvitationDto[]> {
+    return request<TenantInvitationDto[]>("/tenants/invitations");
+  },
+
+  async createTenantInvitation(
+    body: TenantInvitationCreateRequestDto,
+  ): Promise<TenantInvitationCreateResponseDto> {
+    return request<TenantInvitationCreateResponseDto>("/tenants/invitations", {
+      method: "POST",
+      body: JSON.stringify(body),
+    });
+  },
+
+  async revokeTenantInvitation(invitationId: string): Promise<void> {
+    return request<void>(`/tenants/invitations/${encodeURIComponent(invitationId)}`, {
+      method: "DELETE",
+    });
+  },
+
+  async resendTenantInvitation(invitationId: string): Promise<TenantInvitationCreateResponseDto> {
+    return request<TenantInvitationCreateResponseDto>(
+      `/tenants/invitations/${encodeURIComponent(invitationId)}/resend`,
+      { method: "POST" },
+    );
   },
 };
 
