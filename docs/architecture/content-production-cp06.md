@@ -44,7 +44,7 @@ flowchart LR
 ### Architectural Invariants
 - **Strict Tenant Isolation:** Every reporting query and settings read/write executes inside `get_tenant_db()` with `app.current_tenant_id` set and PostgreSQL `FORCE ROW LEVEL SECURITY` enforced.
 - **No Unbounded Queries:** All reporting endpoints enforce explicit `date_from`/`date_to` bounds (default `30d`, max `365d`) and pagination/top-N limits (`<= 100`).
-- **CSV Export Safety:** `/api/v1/reports/export` streams UTF-8 BOM CSV (`text/csv; charset=utf-8`) for Persian Excel compatibility and neutralizes spreadsheet formula injection by prefixing cells starting with `=`, `+`, `-`, `@`, `\t`, or `\r` with `'`.
+- **CSV Export Safety:** `/api/v1/reports/export` streams UTF-8 BOM CSV (`text/csv; charset=utf-8`) for Persian Excel compatibility. Before serialization, sanitize untrusted text cells: inspect the first non-whitespace/control character and prefix the original cell text with `'` when it is `=`, `+`, `-`, or `@`; also neutralize text cells beginning with tab, CR, or LF. Preserve typed numeric values, including legitimate negative numbers, as numeric values. CSV quoting alone is not a mitigation. Apply this sanitizer consistently to every CSV export path.
 - **No Secret Leakage:** Platform service status in `/reports/overview` reports connection health/configured boolean only — never decrypted credentials or API keys.
 
 ---
@@ -71,7 +71,8 @@ flowchart LR
 | `GET /api/v1/reports/overview` | `ALL_ROLES` | Returns `OverviewReportRead`: `kpis` (projects by stage, articles generated/approved, WP drafts synced/attention, media bytes used/quota), `recent_projects` (top 5), `recent_activity` (top 10 audit/job events), `service_health` (PostgreSQL, Redis, MinIO, AI providers configured count). |
 | `GET /api/v1/reports/production` | `ALL_ROLES` | Query params: `date_from`, `date_to`, `site_id?`. Returns `ProductionReportRead`: `throughput_series` (daily briefs/articles/WP drafts) and `wp_delivery_summary`. Must not expose AI spend, provider cost, or sensitive token-cost breakdowns. |
 | `GET /api/v1/reports/search` | `ALL_ROLES` | Query params: `date_from`, `date_to`, `site_id?`, `limit` (`<= 100`). Returns `SearchReportRead`: `totals` (clicks, impressions, avg CTR, avg position), `daily_series`, `top_pages`, `top_queries`. |
-| `GET /api/v1/reports/export` | `ALL_ROLES` | Query params: `report_type` (`production \| search`), `format` (`csv \| json`), `date_from`, `date_to`, `site_id?`. Streams formula-safe CSV or JSON attachment (`Content-Disposition: attachment`). |
+| `GET /api/v1/reports/ai-costs` | `ADMIN_ROLES` (`owner`, `admin`) | Query params: `date_from`, `date_to`, `site_id?`. Returns AI spend, tokens, cost by capability/provider, and error/fallback rates. |
+| `GET /api/v1/reports/export` | Role depends on `report_type` | Query params: `report_type` (`production \| search \| ai_cost`), `format` (`csv \| json`), `date_from`, `date_to`, `site_id?`. `production` and `search` exports are `ALL_ROLES`; `ai_cost` export is `ADMIN_ROLES` only. Streams sanitized CSV or JSON attachment (`Content-Disposition: attachment`). |
 | `GET /api/v1/tenants/settings` | `ALL_ROLES` | Returns `TenantSettingsRead` (`workspace_display_name`, `default_locale`, `default_tone`, `default_site_id`, `media_quota_bytes`, `media_quota_count`). |
 | `PATCH /api/v1/tenants/settings` | `ADMIN_ROLES` (`owner`, `admin`) | Updates `workspace_display_name`, `default_locale`, `default_tone`, `default_site_id` (validates `default_site_id` belongs to tenant). |
 
