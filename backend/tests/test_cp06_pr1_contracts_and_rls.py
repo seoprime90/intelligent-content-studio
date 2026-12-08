@@ -418,8 +418,8 @@ async def test_postgres_0013_migration_cycle_force_rls_and_composite_fk() -> Non
                 await session.execute(text("SET LOCAL ROLE icpe_app_runtime"))
                 # Unset tenant_id -> 0 rows
                 rows_unset = (
-                    await session.execute(text("SELECT id FROM tenant_settings"))
-                ).scalars().all()
+                    (await session.execute(text("SELECT id FROM tenant_settings"))).scalars().all()
+                )
                 assert rows_unset == []
 
                 # Set tenant_id = ten_a -> only tset_a visible
@@ -427,8 +427,8 @@ async def test_postgres_0013_migration_cycle_force_rls_and_composite_fk() -> Non
                     text("SELECT set_config('app.current_tenant_id', 'ten_a', true)")
                 )
                 rows_a = (
-                    await session.execute(text("SELECT id FROM tenant_settings"))
-                ).scalars().all()
+                    (await session.execute(text("SELECT id FROM tenant_settings"))).scalars().all()
+                )
                 assert rows_a == ["tset_a"]
 
                 # Cross-tenant insert under RLS fails
