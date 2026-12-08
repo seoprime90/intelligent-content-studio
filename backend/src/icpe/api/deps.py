@@ -66,6 +66,7 @@ from icpe.services import (
     SyncService,
 )
 from icpe.services.tenant_governance_service import TenantGovernanceService
+from icpe.services.tenant_settings_service import TenantSettingsService
 
 
 def get_vault(settings: Annotated[Settings, Depends(get_settings)]) -> CredentialVault:
@@ -436,3 +437,9 @@ def get_media_service(
         site_repo=site_repo,
         settings=settings,
     )
+
+
+def get_tenant_settings_service(
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> TenantSettingsService:
+    return TenantSettingsService(settings=settings)
