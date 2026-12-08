@@ -25,7 +25,8 @@ export type WorkflowStepStatus =
   | "retry_scheduled"
   | "failed"
   | "skipped"
-  | "requires_attention";
+  | "requires_attention"
+  | "cancelled";
 
 export type WorkflowApprovalTargetType =
   "brief" | "article" | "seo_links" | "seo_enrichment" | "recommendation" | "wp_draft_gate";
