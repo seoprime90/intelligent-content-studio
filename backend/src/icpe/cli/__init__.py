@@ -10,6 +10,7 @@ import stat
 import sys
 from collections.abc import Sequence
 
+from icpe.cli.worker import handle_worker_command, register_worker_subcommands
 from icpe.db.session import dispose_engine
 from icpe.services.operator_auth_service import OperatorAuthError, OperatorAuthService
 
@@ -32,6 +33,7 @@ def build_parser() -> argparse.ArgumentParser:
     reset.add_argument("--reason", required=True)
     reset.add_argument("--no-must-change-password", action="store_true")
     _add_password_source(reset)
+    register_worker_subcommands(commands)
     return parser
 
 
@@ -121,6 +123,8 @@ async def _run(args: argparse.Namespace) -> str:
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    if args.command == "worker":
+        return handle_worker_command(args)
     try:
         _ensure_safe_password_source(args)
         message = asyncio.run(_run(args))

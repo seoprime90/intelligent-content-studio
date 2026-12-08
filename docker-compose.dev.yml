@@ -45,6 +45,148 @@ services:
       - icpe_minio_data:/data
     mem_limit: 512m
 
+  worker-wp-sync:
+    image: ghcr.io/astral-sh/uv:python3.13-bookworm-slim
+    container_name: icpe-dev-worker-wp-sync
+    profiles: ["workers"]
+    working_dir: /app/backend
+    volumes:
+      - ./backend:/app/backend
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      ICPE_ENV: ${ICPE_ENV:-development}
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-icpe}:${POSTGRES_PASSWORD:-icpe_dev_password}@postgres:5432/${POSTGRES_DB:-icpe_dev}
+      REDIS_URL: redis://redis:6379/0
+    command: ["uv", "run", "--frozen", "icpe", "worker", "run", "wp-sync", "--health-port", "8081"]
+    healthcheck:
+      test: ["CMD", "uv", "run", "--frozen", "icpe", "worker", "healthcheck", "--url", "http://127.0.0.1:8081/readyz"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+    mem_limit: 512m
+
+  worker-wp-media-sync:
+    image: ghcr.io/astral-sh/uv:python3.13-bookworm-slim
+    container_name: icpe-dev-worker-wp-media-sync
+    profiles: ["workers"]
+    working_dir: /app/backend
+    volumes:
+      - ./backend:/app/backend
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      minio:
+        condition: service_started
+    environment:
+      ICPE_ENV: ${ICPE_ENV:-development}
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-icpe}:${POSTGRES_PASSWORD:-icpe_dev_password}@postgres:5432/${POSTGRES_DB:-icpe_dev}
+      REDIS_URL: redis://redis:6379/0
+      MINIO_ENDPOINT: minio:9000
+      MINIO_ACCESS_KEY: ${MINIO_ACCESS_KEY:-icpe_minio_dev}
+      MINIO_SECRET_KEY: ${MINIO_SECRET_KEY:-icpe_minio_dev_secret}
+      MINIO_BUCKET: ${MINIO_BUCKET:-icpe-media}
+      MINIO_USE_SSL: "false"
+    command: ["uv", "run", "--frozen", "icpe", "worker", "run", "wp-media-sync", "--health-port", "8081"]
+    healthcheck:
+      test: ["CMD", "uv", "run", "--frozen", "icpe", "worker", "healthcheck", "--url", "http://127.0.0.1:8081/readyz"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+    mem_limit: 512m
+
+  worker-media-process:
+    image: ghcr.io/astral-sh/uv:python3.13-bookworm-slim
+    container_name: icpe-dev-worker-media-process
+    profiles: ["workers"]
+    working_dir: /app/backend
+    volumes:
+      - ./backend:/app/backend
+    depends_on:
+      postgres:
+        condition: service_healthy
+      minio:
+        condition: service_started
+    environment:
+      ICPE_ENV: ${ICPE_ENV:-development}
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-icpe}:${POSTGRES_PASSWORD:-icpe_dev_password}@postgres:5432/${POSTGRES_DB:-icpe_dev}
+      MINIO_ENDPOINT: minio:9000
+      MINIO_ACCESS_KEY: ${MINIO_ACCESS_KEY:-icpe_minio_dev}
+      MINIO_SECRET_KEY: ${MINIO_SECRET_KEY:-icpe_minio_dev_secret}
+      MINIO_BUCKET: ${MINIO_BUCKET:-icpe-media}
+      MINIO_USE_SSL: "false"
+    command: ["uv", "run", "--frozen", "icpe", "worker", "run", "media-process", "--health-port", "8081"]
+    healthcheck:
+      test: ["CMD", "uv", "run", "--frozen", "icpe", "worker", "healthcheck", "--url", "http://127.0.0.1:8081/readyz"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+    mem_limit: 768m
+
+  worker-media-retention:
+    image: ghcr.io/astral-sh/uv:python3.13-bookworm-slim
+    container_name: icpe-dev-worker-media-retention
+    profiles: ["workers"]
+    working_dir: /app/backend
+    volumes:
+      - ./backend:/app/backend
+    depends_on:
+      postgres:
+        condition: service_healthy
+      minio:
+        condition: service_started
+    environment:
+      ICPE_ENV: ${ICPE_ENV:-development}
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-icpe}:${POSTGRES_PASSWORD:-icpe_dev_password}@postgres:5432/${POSTGRES_DB:-icpe_dev}
+      MINIO_ENDPOINT: minio:9000
+      MINIO_ACCESS_KEY: ${MINIO_ACCESS_KEY:-icpe_minio_dev}
+      MINIO_SECRET_KEY: ${MINIO_SECRET_KEY:-icpe_minio_dev_secret}
+      MINIO_BUCKET: ${MINIO_BUCKET:-icpe-media}
+      MINIO_USE_SSL: "false"
+    command: ["uv", "run", "--frozen", "icpe", "worker", "run", "media-retention", "--health-port", "8081"]
+    healthcheck:
+      test: ["CMD", "uv", "run", "--frozen", "icpe", "worker", "healthcheck", "--url", "http://127.0.0.1:8081/readyz"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+    mem_limit: 512m
+
+  worker-all:
+    image: ghcr.io/astral-sh/uv:python3.13-bookworm-slim
+    container_name: icpe-dev-worker-all
+    profiles: ["workers-all"]
+    working_dir: /app/backend
+    volumes:
+      - ./backend:/app/backend
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      minio:
+        condition: service_started
+    environment:
+      ICPE_ENV: ${ICPE_ENV:-development}
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-icpe}:${POSTGRES_PASSWORD:-icpe_dev_password}@postgres:5432/${POSTGRES_DB:-icpe_dev}
+      REDIS_URL: redis://redis:6379/0
+      MINIO_ENDPOINT: minio:9000
+      MINIO_ACCESS_KEY: ${MINIO_ACCESS_KEY:-icpe_minio_dev}
+      MINIO_SECRET_KEY: ${MINIO_SECRET_KEY:-icpe_minio_dev_secret}
+      MINIO_BUCKET: ${MINIO_BUCKET:-icpe-media}
+      MINIO_USE_SSL: "false"
+    command: ["uv", "run", "--frozen", "icpe", "worker", "run", "all", "--health-port", "8081"]
+    healthcheck:
+      test: ["CMD", "uv", "run", "--frozen", "icpe", "worker", "healthcheck", "--url", "http://127.0.0.1:8081/readyz"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+    mem_limit: 1024m
+
 volumes:
   icpe_pg_data:
   icpe_redis_data:

@@ -1,7 +1,7 @@
 # ADR-010: Media Processing & WordPress Media-Sync Worker Topology
 
-- **Status:** Accepted (Product Owner Approved — Implementation Not Started)
-- **Date:** 2026-12-06
+- **Status:** Accepted & Implemented (Reconciled in CP07-PR0)
+- **Date:** 2026-12-06 (Reconciled: 2026-12-08)
 - **Related Blueprint:** [CP-05 Media Library & Asset Management](../architecture/content-production-cp05.md)
 - **Supersedes / Extends:** Extends the worker pattern established in [ADR-008](ADR-008-async-worker-and-idempotent-drafts.md).
 
@@ -24,3 +24,4 @@ CP-05 introduces two asynchronous workloads:
 - Zero new broker or worker deployment infrastructure is required for V1.
 - Image processing and WordPress media sync scale and fail independently while sharing proven fencing, lease-reclaim, and RLS guarantees.
 - Future extraction of CPU-intensive Pillow workers into a dedicated worker pool remains straightforward because the queues and dispatch tables are logically separated.
+- **Operational Entrypoint (CP07-PR0):** All CP-04/05 workers are launched via `icpe worker run <wp-sync|wp-media-sync|media-process|media-retention>` (with `all` restricted to local development/testing) backed by `WorkerRunner`, loopback `/livez` & `/readyz` probes, and bounded 30-second shutdown drain.
