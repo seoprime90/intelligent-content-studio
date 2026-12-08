@@ -712,11 +712,12 @@ class WordPressMediaSyncWorker:
                 logger.debug("Media sync wakeup loop restarting: %s", exc)
                 await asyncio.sleep(2.0)
 
-    async def run_forever(self) -> None:
-        loop = asyncio.get_running_loop()
-        for sig in (signal.SIGINT, signal.SIGTERM):
-            with contextlib.suppress(NotImplementedError):
-                loop.add_signal_handler(sig, self.stop)
+    async def run_forever(self, *, register_signals: bool = True) -> None:
+        if register_signals:
+            loop = asyncio.get_running_loop()
+            for sig in (signal.SIGINT, signal.SIGTERM):
+                with contextlib.suppress(NotImplementedError):
+                    loop.add_signal_handler(sig, self.stop)
 
         wakeup_task = asyncio.create_task(self._wakeup_loop())
         last_reconcile = asyncio.get_running_loop().time()

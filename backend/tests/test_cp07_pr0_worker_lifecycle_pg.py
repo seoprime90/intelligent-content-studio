@@ -207,3 +207,43 @@ async def test_media_processing_worker_reclaims_expired_lease_via_runner(
         assert "web" in asset.variants_json
         assert "thumb" in asset.variants_json
         assert dispatch.status == "done"
+
+
+@pytest.mark.asyncio
+async def test_wp_sync_starts_and_remains_ready_without_redis(
+    db_engine: AsyncEngine,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify wp-sync starts, passes /readyz, and drains cleanly when Redis is unreachable."""
+    monkeypatch.setenv("REDIS_URL", "redis://127.0.0.1:1/0")
+    factory = async_sessionmaker(bind=db_engine, expire_on_commit=False, autoflush=False)
+    runner = WorkerRunner(
+        worker_name="wp-sync",
+        settings=_make_test_settings(),
+        session_factory=factory,
+        poll_interval_seconds=0.2,
+        drain_timeout_seconds=5.0,
+        health_host="127.0.0.1",
+        health_port=0,
+    )
+
+    task = asyncio.create_task(runner.run(register_signals=False))
+    try:
+        for _ in range(20):
+            if runner.health_server is not None and runner.health_server.bound_port is not None:
+                break
+            await asyncio.sleep(0.05)
+
+        assert runner.health_server is not None
+        port = runner.health_server.bound_port
+        assert port is not None
+
+        assert await asyncio.to_thread(run_healthcheck, url=f"http://127.0.0.1:{port}/livez") == 0
+        assert await asyncio.to_thread(run_healthcheck, url=f"http://127.0.0.1:{port}/readyz") == 0
+
+        # Let poll loop run at least one cycle while Redis is unreachable
+        await asyncio.sleep(0.3)
+        assert await asyncio.to_thread(run_healthcheck, url=f"http://127.0.0.1:{port}/readyz") == 0
+    finally:
+        runner.request_shutdown()
+        await asyncio.wait_for(task, timeout=5.0)

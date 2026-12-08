@@ -39,6 +39,10 @@ MEDIA_WORKERS: frozenset[str] = frozenset(
 DEFAULT_DRAIN_TIMEOUT_SECONDS = 30.0
 
 
+class UnexpectedWorkerExitError(RuntimeError):
+    """Raised when a supervised worker exits cleanly before shutdown was requested."""
+
+
 class _ManagedWorker(Protocol):
     async def run_forever(self) -> None: ...
 
@@ -146,7 +150,15 @@ class WorkerRunner:
                         else 15.0
                     ),
                 )
-                built.append((name, wp_media, wp_media.stop))
+
+                class _WpMediaAdapter:
+                    def __init__(self, worker: WordPressMediaSyncWorker) -> None:
+                        self._worker = worker
+
+                    async def run_forever(self) -> None:
+                        await self._worker.run_forever(register_signals=False)
+
+                built.append((name, _WpMediaAdapter(wp_media), wp_media.stop))
             elif name == "media-process":
                 assert self._storage is not None
                 media_proc = MediaProcessingWorker(
@@ -239,16 +251,28 @@ class WorkerRunner:
         all_tasks: list[asyncio.Task[object]] = [*worker_tasks, shutdown_task]
         try:
             done, _ = await asyncio.wait(all_tasks, return_when=asyncio.FIRST_COMPLETED)
+            unexpected_error: BaseException | None = None
             for finished in done:
                 if finished is shutdown_task:
                     continue
                 exc = finished.exception()
                 if exc is not None and not isinstance(exc, asyncio.CancelledError):
-                    if self._health_server is not None:
-                        self._health_server.mark_unhealthy(str(exc))
-                    self.request_shutdown()
-                    await self._drain_pending([t for t in worker_tasks if not t.done()])
-                    raise exc
+                    unexpected_error = exc
+                    break
+                if not self._stopping and not isinstance(exc, asyncio.CancelledError):
+                    unexpected_error = UnexpectedWorkerExitError(
+                        f"Worker '{finished.get_name()}' exited unexpectedly."
+                    )
+                    break
+
+            if unexpected_error is not None:
+                logger.error("Worker supervision failure: %s", unexpected_error)
+                if self._health_server is not None:
+                    self._health_server.mark_unhealthy(str(unexpected_error))
+                self.request_shutdown()
+                await self._drain_pending([t for t in worker_tasks if not t.done()])
+                raise unexpected_error
+
             await self._drain_pending([t for t in worker_tasks if not t.done()])
         except asyncio.CancelledError:
             self.request_shutdown()

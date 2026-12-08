@@ -55,8 +55,6 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
-      redis:
-        condition: service_healthy
     environment:
       ICPE_ENV: ${ICPE_ENV:-development}
       DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-icpe}:${POSTGRES_PASSWORD:-icpe_dev_password}@postgres:5432/${POSTGRES_DB:-icpe_dev}
@@ -78,8 +76,6 @@ services:
       - ./backend:/app/backend
     depends_on:
       postgres:
-        condition: service_healthy
-      redis:
         condition: service_healthy
       minio:
         condition: service_started
@@ -165,8 +161,6 @@ services:
       - ./backend:/app/backend
     depends_on:
       postgres:
-        condition: service_healthy
-      redis:
         condition: service_healthy
       minio:
         condition: service_started

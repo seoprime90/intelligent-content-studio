@@ -5,9 +5,11 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import os
+import signal
 import urllib.request
 from pathlib import Path
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -15,8 +17,9 @@ from icpe.cli import build_parser, main
 from icpe.cli.worker import run_healthcheck
 from icpe.config import Settings
 from icpe.integrations.object_storage import InMemoryObjectStorage
+from icpe.services.media_service import MediaProcessingWorker, MediaRetentionSweeper
 from icpe.workers.health import WorkerHealthServer
-from icpe.workers.runner import WorkerRunner
+from icpe.workers.runner import UnexpectedWorkerExitError, WorkerRunner
 
 
 def _make_settings(*, icpe_env: str = "test") -> Settings:
@@ -203,3 +206,234 @@ async def test_runner_bounded_drain_cancels_stuck_worker() -> None:
     assert not Path("nonexistent-marker").exists()
     with contextlib.suppress(Exception):
         await asyncio.sleep(0)
+
+
+@pytest.mark.asyncio
+async def test_runner_coordinates_shutdown_on_unexpected_clean_exit() -> None:
+    dummy_factory = AsyncMock()
+    other_stopped = False
+
+    class _EarlyExitWorker:
+        async def run_forever(self) -> None:
+            await asyncio.sleep(0.02)
+
+        def stop(self) -> None:
+            pass
+
+    class _LongRunningWorker:
+        def __init__(self) -> None:
+            self._ev = asyncio.Event()
+
+        async def run_forever(self) -> None:
+            await self._ev.wait()
+
+        def stop(self) -> None:
+            nonlocal other_stopped
+            other_stopped = True
+            self._ev.set()
+
+    runner = WorkerRunner(
+        worker_name="all",
+        settings=_make_settings(),
+        session_factory=dummy_factory,
+        storage=InMemoryObjectStorage(healthy=True),
+        drain_timeout_seconds=1.0,
+        health_port=None,
+    )
+    early = _EarlyExitWorker()
+    long_running = _LongRunningWorker()
+
+    with (
+        patch.object(
+            runner,
+            "_build_workers",
+            return_value=[
+                ("wp-sync", early, early.stop),
+                ("media-process", long_running, long_running.stop),
+            ],
+        ),
+        pytest.raises(UnexpectedWorkerExitError, match="exited unexpectedly"),
+    ):
+        await asyncio.wait_for(runner.run(register_signals=False), timeout=2.0)
+
+    assert other_stopped is True
+
+
+@pytest.mark.asyncio
+async def test_runner_coordinates_shutdown_and_preserves_exception() -> None:
+    dummy_factory = AsyncMock()
+    other_stopped = False
+
+    class _FailingWorker:
+        async def run_forever(self) -> None:
+            await asyncio.sleep(0.02)
+            raise RuntimeError("boom-worker")
+
+        def stop(self) -> None:
+            pass
+
+    class _LongRunningWorker:
+        def __init__(self) -> None:
+            self._ev = asyncio.Event()
+
+        async def run_forever(self) -> None:
+            await self._ev.wait()
+
+        def stop(self) -> None:
+            nonlocal other_stopped
+            other_stopped = True
+            self._ev.set()
+
+    runner = WorkerRunner(
+        worker_name="all",
+        settings=_make_settings(),
+        session_factory=dummy_factory,
+        storage=InMemoryObjectStorage(healthy=True),
+        drain_timeout_seconds=1.0,
+        health_port=None,
+    )
+    failing = _FailingWorker()
+    long_running = _LongRunningWorker()
+
+    with (
+        patch.object(
+            runner,
+            "_build_workers",
+            return_value=[
+                ("wp-sync", failing, failing.stop),
+                ("media-process", long_running, long_running.stop),
+            ],
+        ),
+        pytest.raises(RuntimeError, match="boom-worker"),
+    ):
+        await asyncio.wait_for(runner.run(register_signals=False), timeout=2.0)
+
+    assert other_stopped is True
+
+
+@pytest.mark.asyncio
+async def test_sigterm_in_all_mode_stops_all_workers_and_marks_stopping() -> None:
+    dummy_factory = AsyncMock()
+    storage = InMemoryObjectStorage(healthy=True)
+    runner = WorkerRunner(
+        worker_name="all",
+        settings=_make_settings(),
+        session_factory=dummy_factory,
+        storage=storage,
+        poll_interval_seconds=0.05,
+        drain_timeout_seconds=2.0,
+        health_port=0,
+    )
+
+    with (
+        patch.object(runner, "check_readiness", return_value=(True, {"postgres": "ok"})),
+        patch("icpe.workers.wp_sync_worker.WordPressSyncWorker.poll_once", return_value=0),
+        patch(
+            "icpe.workers.wp_sync_worker.WordPressSyncWorker.reconcile_dispatch_once",
+            return_value=0,
+        ),
+        patch(
+            "icpe.workers.wp_media_sync_worker.WordPressMediaSyncWorker.poll_once", return_value=0
+        ),
+        patch(
+            "icpe.workers.wp_media_sync_worker.WordPressMediaSyncWorker.reclaim_expired_leases",
+            return_value=0,
+        ),
+        patch(
+            "icpe.workers.wp_media_sync_worker.WordPressMediaSyncWorker.reconcile_stale_dispatch",
+            return_value=0,
+        ),
+        patch("icpe.services.media_service.MediaProcessingWorker.poll_once", return_value=0),
+        patch("icpe.services.media_service.MediaRetentionSweeper.sweep_once", return_value=0),
+    ):
+        task = asyncio.create_task(runner.run(register_signals=True))
+        await asyncio.sleep(0.1)
+        assert runner.health_server is not None
+        port = runner.health_server.bound_port
+        assert port is not None
+        assert await asyncio.to_thread(run_healthcheck, url=f"http://127.0.0.1:{port}/readyz") == 0
+
+        # Send SIGTERM; WordPressMediaSyncWorker must not have overwritten WorkerRunner's handler.
+        os.kill(os.getpid(), signal.SIGTERM)
+        await asyncio.wait_for(task, timeout=3.0)
+        assert runner._stopping is True
+
+
+@pytest.mark.asyncio
+async def test_media_processing_worker_stops_between_jobs() -> None:
+    session_ctx = MagicMock()
+    session_ctx.__aenter__ = AsyncMock(return_value=AsyncMock())
+    session_ctx.__aexit__ = AsyncMock(return_value=False)
+    factory = MagicMock(return_value=session_ctx)
+
+    worker = MediaProcessingWorker(
+        session_factory=factory,
+        storage=InMemoryObjectStorage(healthy=True),
+        settings=_make_settings(),
+    )
+    processed_jobs: list[str] = []
+
+    async def _fake_process(*, tenant_id: str, job_id: str) -> bool:
+        del tenant_id
+        processed_jobs.append(job_id)
+        worker.stop()
+        return True
+
+    with (
+        patch.object(
+            worker._repo,
+            "list_due_dispatch",
+            return_value=[("job-1", "t1"), ("job-2", "t1"), ("job-3", "t1")],
+        ),
+        patch.object(worker, "process_job", side_effect=_fake_process),
+    ):
+        count = await worker.poll_once()
+
+    assert count == 1
+    assert processed_jobs == ["job-1"]
+
+
+@pytest.mark.asyncio
+async def test_media_retention_sweeper_stops_between_assets_and_tenants() -> None:
+    db_mock = MagicMock()
+    scalars_mock = MagicMock()
+    scalars_mock.all.return_value = ["t1", "t2"]
+    exec_result = MagicMock()
+    exec_result.scalars.return_value = scalars_mock
+    db_mock.execute = AsyncMock(return_value=exec_result)
+
+    session_ctx = MagicMock()
+    session_ctx.__aenter__ = AsyncMock(return_value=db_mock)
+    session_ctx.__aexit__ = AsyncMock(return_value=False)
+    factory = MagicMock(return_value=session_ctx)
+
+    sweeper = MediaRetentionSweeper(
+        session_factory=factory,
+        storage=InMemoryObjectStorage(healthy=True),
+        settings=_make_settings(),
+    )
+    swept: list[tuple[str, str]] = []
+
+    async def _fake_sweep(*, tenant_id: str, asset_id: str, now: object = None) -> bool:
+        del now
+        swept.append((tenant_id, asset_id))
+        sweeper.stop()
+        return True
+
+    tenant_ctx = MagicMock()
+    tenant_ctx.__aenter__ = AsyncMock(return_value=AsyncMock())
+    tenant_ctx.__aexit__ = AsyncMock(return_value=False)
+
+    with (
+        patch("icpe.services.media_service.open_tenant_session", return_value=tenant_ctx),
+        patch.object(
+            sweeper._repo,
+            "find_tenant_sweep_candidates",
+            return_value=["asset-1", "asset-2"],
+        ),
+        patch.object(sweeper, "sweep_asset", side_effect=_fake_sweep),
+    ):
+        purged = await sweeper.sweep_once()
+
+    assert purged == 1
+    assert swept == [("t1", "asset-1")]

@@ -422,10 +422,14 @@ class MediaProcessingWorker:
                 continue
 
     async def poll_once(self) -> int:
+        if self._stopping:
+            return 0
         async with self._session_factory() as db:
             due = await self._repo.list_due_dispatch(db, limit=10)
         processed = 0
         for job_id, tenant_id in due:
+            if self._stopping:
+                break
             if await self.process_job(tenant_id=tenant_id, job_id=job_id):
                 processed += 1
         return processed
@@ -720,6 +724,8 @@ class MediaRetentionSweeper:
         return failed_cutoff, deleted_cutoff, stale_deleting_cutoff, orphan_cutoff
 
     async def sweep_once(self, *, now: datetime | None = None, limit_per_tenant: int = 25) -> int:
+        if self._stopping:
+            return 0
         ts = now or datetime.now(UTC)
         failed_cutoff, deleted_cutoff, stale_deleting_cutoff, orphan_cutoff = self._cutoffs(ts)
         async with self._session_factory() as db:
@@ -731,6 +737,8 @@ class MediaRetentionSweeper:
 
         purged = 0
         for tenant_id in tenant_ids:
+            if self._stopping:
+                break
             async with open_tenant_session(tenant_id, session_factory=self._session_factory) as db:
                 candidate_ids = await self._repo.find_tenant_sweep_candidates(
                     db,
@@ -742,6 +750,8 @@ class MediaRetentionSweeper:
                     limit=limit_per_tenant,
                 )
             for asset_id in candidate_ids:
+                if self._stopping:
+                    break
                 if await self.sweep_asset(tenant_id=tenant_id, asset_id=asset_id, now=ts):
                     purged += 1
         return purged
