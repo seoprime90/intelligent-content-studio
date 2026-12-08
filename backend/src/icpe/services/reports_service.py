@@ -459,12 +459,18 @@ class ReportsService:
         if site_id is not None:
             filters.append(KeywordMetric.site_id == site_id)
 
+        weighted_avg_pos = func.coalesce(
+            func.sum(KeywordMetric.avg_position * KeywordMetric.impressions)
+            / func.nullif(func.sum(KeywordMetric.impressions), 0),
+            0.0,
+        )
+
         totals_row = (
             await db.execute(
                 select(
                     func.coalesce(func.sum(KeywordMetric.clicks), 0),
                     func.coalesce(func.sum(KeywordMetric.impressions), 0),
-                    func.coalesce(func.avg(KeywordMetric.avg_position), 0.0),
+                    weighted_avg_pos,
                 ).where(*filters)
             )
         ).one()
@@ -479,7 +485,7 @@ class ReportsService:
                     KeywordMetric.metric_date,
                     func.coalesce(func.sum(KeywordMetric.clicks), 0),
                     func.coalesce(func.sum(KeywordMetric.impressions), 0),
-                    func.coalesce(func.avg(KeywordMetric.avg_position), 0.0),
+                    weighted_avg_pos,
                 )
                 .where(*filters)
                 .group_by(KeywordMetric.metric_date)
@@ -505,7 +511,7 @@ class ReportsService:
                     ContentPage.title,
                     func.coalesce(func.sum(KeywordMetric.clicks), 0).label("clicks_sum"),
                     func.coalesce(func.sum(KeywordMetric.impressions), 0).label("impressions_sum"),
-                    func.coalesce(func.avg(KeywordMetric.avg_position), 0.0),
+                    weighted_avg_pos,
                 )
                 .join(ContentPage, KeywordMetric.page_id == ContentPage.id)
                 .where(*filters, KeywordMetric.page_id.is_not(None))
@@ -538,7 +544,7 @@ class ReportsService:
                     Keyword.display_keyword,
                     func.coalesce(func.sum(KeywordMetric.clicks), 0),
                     func.coalesce(func.sum(KeywordMetric.impressions), 0),
-                    func.coalesce(func.avg(KeywordMetric.avg_position), 0.0),
+                    weighted_avg_pos,
                 )
                 .join(Keyword, KeywordMetric.keyword_id == Keyword.id)
                 .where(*filters)

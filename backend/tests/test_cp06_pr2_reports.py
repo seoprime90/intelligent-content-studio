@@ -632,3 +632,265 @@ async def test_reports_endpoints_rbac_bounds_isolation_and_export(
     ):
         empty_resp = await api_client.get(path, headers=h_empty)
         assert empty_resp.status_code == 200, f"{path} failed for empty tenant: {empty_resp.text}"
+
+
+@pytest.mark.asyncio
+async def test_search_report_impression_weighted_avg_position_and_zero_impressions(
+    api_client: AsyncClient,
+    db_session: AsyncSession,
+) -> None:
+    _install_role_headers(api_client)
+
+    suffix = uuid.uuid4().hex[:6]
+    tenant_id = f"ten-wavg-{suffix}"
+    zero_tenant_id = f"ten-wavg-zero-{suffix}"
+    db_session.add_all(
+        [
+            Tenant(id=tenant_id, name="Weighted Avg Tenant", status="active"),
+            Tenant(id=zero_tenant_id, name="Zero Impressions Tenant", status="active"),
+        ]
+    )
+    await db_session.flush()
+
+    site = Site(
+        id=f"site-wavg-{suffix}",
+        tenant_id=tenant_id,
+        name="Weighted Avg Site",
+        domain=f"wavg-{suffix}.example.com",
+        base_url=f"https://wavg-{suffix}.example.com",
+    )
+    zero_site = Site(
+        id=f"site-wavg-zero-{suffix}",
+        tenant_id=zero_tenant_id,
+        name="Zero Site",
+        domain=f"wavg-zero-{suffix}.example.com",
+        base_url=f"https://wavg-zero-{suffix}.example.com",
+    )
+    db_session.add_all([site, zero_site])
+    await db_session.flush()
+
+    page_main = ContentPage(
+        id=f"pg-wavg-1-{suffix}",
+        tenant_id=tenant_id,
+        site_id=site.id,
+        external_id="3001",
+        url="https://wavg.example.com/main",
+        slug="main",
+        title="Main Page",
+    )
+    page_other = ContentPage(
+        id=f"pg-wavg-2-{suffix}",
+        tenant_id=tenant_id,
+        site_id=site.id,
+        external_id="3002",
+        url="https://wavg.example.com/other",
+        slug="other",
+        title="Other Page",
+    )
+    page_zero = ContentPage(
+        id=f"pg-wavg-z-{suffix}",
+        tenant_id=tenant_id,
+        site_id=site.id,
+        external_id="3003",
+        url="https://wavg.example.com/zero",
+        slug="zero",
+        title="Zero Page",
+    )
+    page_only_zero = ContentPage(
+        id=f"pg-only-z-{suffix}",
+        tenant_id=zero_tenant_id,
+        site_id=zero_site.id,
+        external_id="4001",
+        url="https://wavg-zero.example.com/only-zero",
+        slug="only-zero",
+        title="Only Zero Page",
+    )
+
+    kw_main = Keyword(
+        id=f"kw-wavg-1-{suffix}",
+        tenant_id=tenant_id,
+        site_id=site.id,
+        normalized_keyword="primary keyword",
+        display_keyword="primary keyword",
+    )
+    kw_secondary = Keyword(
+        id=f"kw-wavg-2-{suffix}",
+        tenant_id=tenant_id,
+        site_id=site.id,
+        normalized_keyword="secondary keyword",
+        display_keyword="secondary keyword",
+    )
+    kw_zero = Keyword(
+        id=f"kw-wavg-z-{suffix}",
+        tenant_id=tenant_id,
+        site_id=site.id,
+        normalized_keyword="zero keyword",
+        display_keyword="zero keyword",
+    )
+    kw_only_zero = Keyword(
+        id=f"kw-only-z-{suffix}",
+        tenant_id=zero_tenant_id,
+        site_id=zero_site.id,
+        normalized_keyword="only zero keyword",
+        display_keyword="only zero keyword",
+    )
+    db_session.add_all(
+        [
+            page_main,
+            page_other,
+            page_zero,
+            page_only_zero,
+            kw_main,
+            kw_secondary,
+            kw_zero,
+            kw_only_zero,
+        ]
+    )
+    await db_session.flush()
+
+    today = datetime.now(UTC).date()
+    day_a = today - timedelta(days=2)
+    day_b = today - timedelta(days=1)
+    day_zero = today
+
+    db_session.add_all(
+        [
+            # Day A: 1000 imp @ pos 2.0 + 10 imp @ pos 20.0 -> weighted = 2200/1010 != 11.0
+            # Also both rows share page_main, so top_pages[page_main] = 2200/1010
+            KeywordMetric(
+                id=f"km-wavg-1-{suffix}",
+                tenant_id=tenant_id,
+                site_id=site.id,
+                keyword_id=kw_main.id,
+                page_id=page_main.id,
+                metric_date=day_a,
+                period_start=day_a,
+                period_end=day_a,
+                clicks=100,
+                impressions=1000,
+                ctr=0.1,
+                avg_position=2.0,
+            ),
+            KeywordMetric(
+                id=f"km-wavg-2-{suffix}",
+                tenant_id=tenant_id,
+                site_id=site.id,
+                keyword_id=kw_secondary.id,
+                page_id=page_main.id,
+                metric_date=day_a,
+                period_start=day_a,
+                period_end=day_a,
+                clicks=1,
+                impressions=10,
+                ctr=0.1,
+                avg_position=20.0,
+            ),
+            # Day B: kw_main gets 10 imp @ pos 20.0 -> top_queries[kw_main] = 2200/1010 != 11.0
+            KeywordMetric(
+                id=f"km-wavg-3-{suffix}",
+                tenant_id=tenant_id,
+                site_id=site.id,
+                keyword_id=kw_main.id,
+                page_id=page_other.id,
+                metric_date=day_b,
+                period_start=day_b,
+                period_end=day_b,
+                clicks=2,
+                impressions=10,
+                ctr=0.2,
+                avg_position=20.0,
+            ),
+            # Day Zero: 0 impressions -> daily, page, query avg_position & avg_ctr must be 0.0
+            KeywordMetric(
+                id=f"km-wavg-z-{suffix}",
+                tenant_id=tenant_id,
+                site_id=site.id,
+                keyword_id=kw_zero.id,
+                page_id=page_zero.id,
+                metric_date=day_zero,
+                period_start=day_zero,
+                period_end=day_zero,
+                clicks=0,
+                impressions=0,
+                ctr=0.0,
+                avg_position=15.0,
+            ),
+            # Separate tenant with only zero-impression row -> overall totals must be 0.0
+            KeywordMetric(
+                id=f"km-only-z-{suffix}",
+                tenant_id=zero_tenant_id,
+                site_id=zero_site.id,
+                keyword_id=kw_only_zero.id,
+                page_id=page_only_zero.id,
+                metric_date=today,
+                period_start=today,
+                period_end=today,
+                clicks=0,
+                impressions=0,
+                ctr=0.0,
+                avg_position=12.5,
+            ),
+        ]
+    )
+    await db_session.commit()
+
+    headers = {"X-Tenant-Id": tenant_id, "X-Dev-User": "viewer-wavg", "X-Role": "viewer"}
+    resp = await api_client.get(
+        f"/api/v1/reports/search?date_from={day_a.isoformat()}&date_to={day_zero.isoformat()}",
+        headers=headers,
+    )
+    assert resp.status_code == 200, resp.text
+    data = resp.json()
+
+    # 1. Overall totals: (2.0*1000 + 20.0*10 + 20.0*10 + 15.0*0) / 1020 = 2400 / 1020
+    assert data["totals"]["clicks"] == 103
+    assert data["totals"]["impressions"] == 1020
+    assert data["totals"]["avg_ctr"] == pytest.approx(103 / 1020)
+    assert data["totals"]["avg_position"] == pytest.approx(2400 / 1020)
+    assert data["totals"]["avg_position"] != pytest.approx((2.0 + 20.0 + 20.0 + 15.0) / 4)
+
+    # 2. Daily series: day_a weighted = 2200/1010 (not 11.0), day_zero = 0.0
+    daily_by_date = {item["date"]: item for item in data["daily_series"]}
+    assert daily_by_date[day_a.isoformat()]["avg_ctr"] == pytest.approx(101 / 1010)
+    assert daily_by_date[day_a.isoformat()]["avg_position"] == pytest.approx(2200 / 1010)
+    assert daily_by_date[day_a.isoformat()]["avg_position"] != pytest.approx(11.0)
+    assert daily_by_date[day_b.isoformat()]["avg_ctr"] == pytest.approx(2 / 10)
+    assert daily_by_date[day_b.isoformat()]["avg_position"] == pytest.approx(20.0)
+    assert daily_by_date[day_zero.isoformat()]["impressions"] == 0
+    assert daily_by_date[day_zero.isoformat()]["avg_ctr"] == 0.0
+    assert daily_by_date[day_zero.isoformat()]["avg_position"] == 0.0
+
+    # 3. Top pages: page_main weighted = 2200/1010 (not 11.0), page_zero = 0.0
+    pages_by_id = {item["page_id"]: item for item in data["top_pages"]}
+    assert pages_by_id[page_main.id]["avg_ctr"] == pytest.approx(101 / 1010)
+    assert pages_by_id[page_main.id]["avg_position"] == pytest.approx(2200 / 1010)
+    assert pages_by_id[page_main.id]["avg_position"] != pytest.approx(11.0)
+    assert pages_by_id[page_zero.id]["impressions"] == 0
+    assert pages_by_id[page_zero.id]["avg_ctr"] == 0.0
+    assert pages_by_id[page_zero.id]["avg_position"] == 0.0
+
+    # 4. Top queries: kw_main weighted = 2200/1010 (not 11.0), kw_zero = 0.0
+    queries_by_id = {item["keyword_id"]: item for item in data["top_queries"]}
+    assert queries_by_id[kw_main.id]["avg_ctr"] == pytest.approx(102 / 1010)
+    assert queries_by_id[kw_main.id]["avg_position"] == pytest.approx(2200 / 1010)
+    assert queries_by_id[kw_main.id]["avg_position"] != pytest.approx(11.0)
+    assert queries_by_id[kw_zero.id]["impressions"] == 0
+    assert queries_by_id[kw_zero.id]["avg_ctr"] == 0.0
+    assert queries_by_id[kw_zero.id]["avg_position"] == 0.0
+
+    # 5. Zero-impressions-only tenant overall totals
+    zero_headers = {
+        "X-Tenant-Id": zero_tenant_id,
+        "X-Dev-User": "viewer-zero",
+        "X-Role": "viewer",
+    }
+    zero_resp = await api_client.get(
+        f"/api/v1/reports/search?date_from={today.isoformat()}&date_to={today.isoformat()}",
+        headers=zero_headers,
+    )
+    assert zero_resp.status_code == 200, zero_resp.text
+    zero_data = zero_resp.json()
+    assert zero_data["totals"]["clicks"] == 0
+    assert zero_data["totals"]["impressions"] == 0
+    assert zero_data["totals"]["avg_ctr"] == 0.0
+    assert zero_data["totals"]["avg_position"] == 0.0
