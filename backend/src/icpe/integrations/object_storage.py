@@ -70,6 +70,8 @@ class ObjectStorageBackend(Protocol):
         ttl_seconds: int = MAX_PRESIGNED_TTL_SECONDS,
     ) -> str: ...
 
+    async def check_health(self, *, bucket: str) -> bool: ...
+
 
 def ensure_private_bucket(client: Minio, *, bucket: str, region: str = "us-east-1") -> None:
     """Idempotently provision a private MinIO bucket (admin setup, never grants public access)."""
@@ -212,12 +214,22 @@ class MinioObjectStorage:
 
         return await self._run_op("presign_get", _op)
 
+    async def check_health(self, *, bucket: str) -> bool:
+        """Verify MinIO connectivity and target bucket availability without mutating state."""
+
+        def _op() -> bool:
+            client = self._build_client()
+            return bool(client.bucket_exists(bucket))
+
+        return await self._run_op("check_health", _op)
+
 
 class InMemoryObjectStorage:
     """In-memory `ObjectStorageBackend` for fast, isolated unit tests."""
 
-    def __init__(self, *, base_url: str = "https://minio-test.local") -> None:
+    def __init__(self, *, base_url: str = "https://minio-test.local", healthy: bool = True) -> None:
         self._base_url = base_url.rstrip("/")
+        self._healthy = healthy
         self._objects: dict[tuple[str, str], tuple[bytes, str]] = {}
 
     async def put_bytes(
@@ -260,3 +272,7 @@ class InMemoryObjectStorage:
         key = validate_tenant_object_key(object_key)
         qs = urlencode({"X-Amz-Expires": str(ttl_seconds)})
         return f"{self._base_url}/{bucket}/{key}?{qs}"
+
+    async def check_health(self, *, bucket: str) -> bool:
+        del bucket
+        return self._healthy

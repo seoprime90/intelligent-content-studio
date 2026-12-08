@@ -401,12 +401,35 @@ class MediaProcessingWorker:
         self._settings = settings or get_settings()
         self._repo = MediaRepository()
         self._semaphore = asyncio.Semaphore(self._settings.media_processing_max_concurrency)
+        self._stopping = False
+        self._stop_event: asyncio.Event | None = None
+
+    def stop(self) -> None:
+        self._stopping = True
+        if self._stop_event is not None:
+            self._stop_event.set()
+
+    async def run_forever(self, *, poll_interval_seconds: float = 10.0) -> None:
+        self._stopping = False
+        self._stop_event = asyncio.Event()
+        while not self._stopping:
+            await self.poll_once()
+            if self._stopping:
+                break
+            try:
+                await asyncio.wait_for(self._stop_event.wait(), timeout=poll_interval_seconds)
+            except TimeoutError:
+                continue
 
     async def poll_once(self) -> int:
+        if self._stopping:
+            return 0
         async with self._session_factory() as db:
             due = await self._repo.list_due_dispatch(db, limit=10)
         processed = 0
         for job_id, tenant_id in due:
+            if self._stopping:
+                break
             if await self.process_job(tenant_id=tenant_id, job_id=job_id):
                 processed += 1
         return processed
@@ -673,6 +696,25 @@ class MediaRetentionSweeper:
         self._settings = settings or get_settings()
         self._lease_seconds = lease_seconds
         self._repo = MediaRepository()
+        self._stopping = False
+        self._stop_event: asyncio.Event | None = None
+
+    def stop(self) -> None:
+        self._stopping = True
+        if self._stop_event is not None:
+            self._stop_event.set()
+
+    async def run_forever(self, *, poll_interval_seconds: float = 300.0) -> None:
+        self._stopping = False
+        self._stop_event = asyncio.Event()
+        while not self._stopping:
+            await self.sweep_once()
+            if self._stopping:
+                break
+            try:
+                await asyncio.wait_for(self._stop_event.wait(), timeout=poll_interval_seconds)
+            except TimeoutError:
+                continue
 
     def _cutoffs(self, ts: datetime) -> tuple[datetime, datetime, datetime, datetime]:
         failed_cutoff = ts - timedelta(hours=24)
@@ -682,6 +724,8 @@ class MediaRetentionSweeper:
         return failed_cutoff, deleted_cutoff, stale_deleting_cutoff, orphan_cutoff
 
     async def sweep_once(self, *, now: datetime | None = None, limit_per_tenant: int = 25) -> int:
+        if self._stopping:
+            return 0
         ts = now or datetime.now(UTC)
         failed_cutoff, deleted_cutoff, stale_deleting_cutoff, orphan_cutoff = self._cutoffs(ts)
         async with self._session_factory() as db:
@@ -693,6 +737,8 @@ class MediaRetentionSweeper:
 
         purged = 0
         for tenant_id in tenant_ids:
+            if self._stopping:
+                break
             async with open_tenant_session(tenant_id, session_factory=self._session_factory) as db:
                 candidate_ids = await self._repo.find_tenant_sweep_candidates(
                     db,
@@ -704,6 +750,8 @@ class MediaRetentionSweeper:
                     limit=limit_per_tenant,
                 )
             for asset_id in candidate_ids:
+                if self._stopping:
+                    break
                 if await self.sweep_asset(tenant_id=tenant_id, asset_id=asset_id, now=ts):
                     purged += 1
         return purged
