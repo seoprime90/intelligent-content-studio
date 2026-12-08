@@ -1,9 +1,9 @@
 # CP-06: Operational Analytics, Reporting & Workspace Administration — Technical Architecture Blueprint v1.1
 
-- **Status:** In Progress (`CP06-PR1` **Implemented** on `feat/cp-06-pr1-contract-freeze` — migration `0013_cp06_workspace_settings`, `TenantSettings` ORM/`FORCE RLS`, frozen Pydantic & TypeScript contracts; `CP06-PR2`–`PR5` pending)
+- **Status:** **Completed** — CP06-PR1–PR5 implemented and merged (PRs #44–#48); post-delivery defect DEF-CP06-01 fixed and merged in PR #49. The original sections below preserve the approved architecture and implementation plan; final delivery evidence is recorded in §6.
 - **Product Owner Decisions (2026-12-08):** Scope approved (`/`, `/reports`, `/settings`); report RBAC split; hardened CSV formula-injection handling; read-only virtual defaults for settings GET. These decisions are binding constraints for CP06 implementation.
 - **Date:** 2026-12-08
-- **Base `main` SHA:** `8224cfb67b59e633984451c99751268b9968b62d` (`CP-05` Completed)
+- **Base `main` SHA:** `1f9a8b58f57c038583ea47716800570a3f0589ae` (`CP-06` and DEF-CP06-01 merged)
 - **Prerequisites:** `AUTH-01`–`AUTH-07`, `CP-01`–`CP-05`, Multi-Provider AI, Keyword & SEO Intelligence
 - **Governing ADRs:**
   - [ADR-001: Frontend Stack](../adr/ADR-001-frontend-stack.md)
@@ -106,3 +106,41 @@ flowchart LR
 - **Wave 1 (`CP06-PR1`):** Must merge first so the database schema, Pydantic response models, and TypeScript contract types are frozen.
 - **Wave 2 (`CP06-PR2`, `CP06-PR3`, `CP06-PR4`):** Can safely execute **in parallel** on separate branches/worktrees because `CP06-PR2` (`/reports/*`) and `CP06-PR3` (`/tenants/settings`) touch disjoint backend modules, while `CP06-PR4` builds the frontend against the frozen `CP06-PR1` contract.
 - **Wave 3 (`CP06-PR5`):** Integrates `/settings` UI after `CP06-PR3` lands and verifies end-to-end compatibility across `/`, `/reports`, and `/settings`.
+
+
+## 6. Final Delivery & Verification Record (2026-12-08)
+
+### 6.1 Merged Delivery
+
+| Work item | PR | Merge commit | Delivered scope |
+| --- | --- | --- | --- |
+| CP06-PR1 | [#44](https://github.com/seoprime90/intelligent-content-studio/pull/44) | `29cde239fe33a46c1396aea77e074604899c8a93` | Migration `0013_cp06_workspace_settings`, `TenantSettings` ORM and `FORCE RLS`, frozen Pydantic and TypeScript contracts |
+| CP06-PR3 | [#45](https://github.com/seoprime90/intelligent-content-studio/pull/45) | `ada41a1ca7293dad9d3d13ffb55a3d33f72cc6a3` | Tenant settings GET/PATCH service and API; read-only virtual defaults and atomic upsert |
+| CP06-PR2 | [#46](https://github.com/seoprime90/intelligent-content-studio/pull/46) | `e4456bf3539e8126bc463d6b3bff2c5e9929e2b7` | Operational reporting API, tenant-scoped aggregates, role-split AI-cost access, hardened CSV/JSON export |
+| CP06-PR4 | [#47](https://github.com/seoprime90/intelligent-content-studio/pull/47) | `362de137e4cc0c6ca3507573a82688fd69133475` | Live Overview and Reports UI, filters, exports, AI-cost RBAC |
+| CP06-PR5 | [#48](https://github.com/seoprime90/intelligent-content-studio/pull/48) | `0f408601f052bbe47bd4bfa10853df6ae4c48157` | Workspace settings, team administration, invitations, media quota UI |
+| DEF-CP06-01 | [#49](https://github.com/seoprime90/intelligent-content-studio/pull/49) | `1f9a8b58f57c038583ea47716800570a3f0589ae` | Demo mode is restricted to explicitly unauthenticated development sessions; loading, service-unavailable, missing auth context, and authenticated sessions never fall through to demo data |
+
+### 6.2 DEF-CP06-01 Final Behavior
+
+- Authenticated sessions use the live API in both development and production.
+- Demo preview is available only when the environment permits it and auth status is explicitly `unauthenticated`.
+- `loading`, `service_unavailable`, and missing `AuthContext` do not activate demo mode.
+- Authenticated API failures surface errors and do not fall back to synthetic demo data.
+- Overview, Reports, and Settings share the same demo policy; report RBAC remains enforced.
+
+### 6.3 Verification Evidence
+
+For PR #49 head `56014ba119ec751af5c99804820c08bb5690ead1`:
+
+- Local frontend typecheck passed: `npx tsc --noEmit`.
+- Local lint passed with zero errors (11 pre-existing warnings in unrelated files).
+- Local tests passed: 20 test files, 129 tests, zero failures.
+- Local production build passed (Vite + Nitro).
+- GitHub Actions `ICPE CI` run [48126597690](https://github.com/seoprime90/intelligent-content-studio/actions/runs/48126597690) passed both Backend and Frontend jobs.
+- PR #49 was squash-merged to `main` as `1f9a8b58f57c038583ea47716800570a3f0589ae`.
+- A separate post-merge `push` workflow run for the merge commit was not returned by GitHub when this record was prepared; PR checks are not represented as a separately observed post-merge run.
+
+### 6.4 Completion Boundary
+
+CP-06 and DEF-CP06-01 are complete and merged. This record does not claim implementation of CP-07 or AUTH-08; those remain separate roadmap items and require their own scope and readiness decisions.
