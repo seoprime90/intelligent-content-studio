@@ -6,11 +6,17 @@ from collections.abc import Callable
 from functools import wraps
 from typing import Annotated, Any, Literal
 
-from fastapi import APIRouter, Depends, Header, Query, Request, Response, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response, status
+from sqlalchemy.ext.asyncio import AsyncSession
 
-from icpe.api.deps import get_auth_service, get_tenant_governance_service
+from icpe.api.deps import (
+    get_auth_service,
+    get_tenant_governance_service,
+    get_tenant_settings_service,
+)
 from icpe.api.v1.auth import handle_common_auth_exception
 from icpe.config import get_settings
+from icpe.schemas.tenant_settings import TenantSettingsRead, TenantSettingsUpdateRequest
 from icpe.schemas.tenants import (
     ExistingInvitationAcceptResponse,
     TenantInvitationCreateRequest,
@@ -20,9 +26,13 @@ from icpe.schemas.tenants import (
     TenantMemberRead,
     TenantMemberUpdateRequest,
 )
-from icpe.security import ADMIN_ROLES, TenantContext, require_roles
+from icpe.security import ADMIN_ROLES, ALL_ROLES, TenantContext, get_tenant_db, require_roles
 from icpe.services.auth_service import AuthService
 from icpe.services.tenant_governance_service import TenantGovernanceService
+from icpe.services.tenant_settings_service import (
+    TenantSettingsService,
+    TenantSettingsValidationError,
+)
 
 router = APIRouter(prefix="/tenants", tags=["tenant-governance"])
 
@@ -159,3 +169,30 @@ async def accept_existing_invitation(
     return await service.accept_invitation(
         user.id, invitation_id, client_host=_client_host(request)
     )
+
+
+@router.get("/settings", response_model=TenantSettingsRead)
+@_common_auth_errors
+async def get_tenant_settings(
+    ctx: Annotated[TenantContext, Depends(require_roles(*ALL_ROLES))],
+    db: Annotated[AsyncSession, Depends(get_tenant_db)],
+    service: Annotated[TenantSettingsService, Depends(get_tenant_settings_service)],
+) -> TenantSettingsRead:
+    return await service.get_settings(db, tenant_id=ctx.tenant_id)
+
+
+@router.patch("/settings", response_model=TenantSettingsRead)
+@_common_auth_errors
+async def update_tenant_settings(
+    payload: TenantSettingsUpdateRequest,
+    ctx: _AdminContext,
+    db: Annotated[AsyncSession, Depends(get_tenant_db)],
+    service: Annotated[TenantSettingsService, Depends(get_tenant_settings_service)],
+) -> TenantSettingsRead:
+    try:
+        return await service.update_settings(db, tenant_id=ctx.tenant_id, payload=payload)
+    except TenantSettingsValidationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=str(exc),
+        ) from exc
