@@ -31,8 +31,20 @@ PG_RUNTIME_URL = (
     "postgresql+asyncpg://icpe_poc_runtime:icpe_poc_runtime_pw@localhost:5433/icpe_test"
 )
 MAX_CHECKPOINT_BYTES = 65_536
-FORBIDDEN_KEYS = frozenset(
-    {"authorization", "cookie", "app_password", "password", "secret", "token", "api_key"}
+# Mirrors canonical `icpe.security.network._SENSITIVE_KEYS` (kept inline so the isolated PoC has zero `icpe` imports).
+_SENSITIVE_KEYS = frozenset(
+    {
+        "authorization",
+        "proxy-authorization",
+        "cookie",
+        "set-cookie",
+        "app_password",
+        "password",
+        "secret",
+        "token",
+        "api_key",
+        "x-wp-nonce",
+    }
 )
 
 
@@ -41,7 +53,7 @@ def _assert_safe_payload(obj: Any, *, depth: int = 0) -> None:
         raise ValueError("Checkpoint payload nesting exceeds limit.")
     if isinstance(obj, dict):
         for k, v in obj.items():
-            if str(k).lower() in FORBIDDEN_KEYS:
+            if str(k).lower() in _SENSITIVE_KEYS:
                 raise ValueError(f"Forbidden sensitive key '{k}' in checkpoint state.")
             _assert_safe_payload(v, depth=depth + 1)
     elif isinstance(obj, (list, tuple)):
@@ -311,7 +323,7 @@ class TenantPostgresCheckpointSaver(BaseCheckpointSaver[str]):
                 {"tid": self._tenant_id},
             )
             for idx, (channel, value) in enumerate(writes):
-                if str(channel).lower() in FORBIDDEN_KEYS:
+                if str(channel).lower() in _SENSITIVE_KEYS:
                     raise ValueError(
                         f"Forbidden sensitive key '{channel}' in pending write channel."
                     )
@@ -600,6 +612,27 @@ async def test_langgraph_checkpointer_full_poc(
             [("token", "leaked-token")],
             task_id="task-bad-ch",
         )
+    for missing_canon_key in ("proxy-authorization", "set-cookie", "x-wp-nonce"):
+        with pytest.raises(ValueError, match="Forbidden sensitive key"):
+            await saver2.aput(
+                cfg1,
+                {
+                    "v": 4,
+                    "id": f"ck-bad-{missing_canon_key}",
+                    "ts": "2026-12-08T00:00:00Z",
+                    "channel_values": {missing_canon_key: "leaked"},
+                    "channel_versions": {},
+                    "versions_seen": {},
+                },
+                {"source": "input", "step": 1, "parents": {}},
+                {},
+            )
+        with pytest.raises(ValueError, match="Forbidden sensitive key"):
+            await saver2.aput_writes(
+                {"configurable": {"thread_id": f"{t1}:{r1}", "checkpoint_id": "ck-1"}},
+                [("ch", {missing_canon_key: "leaked"})],
+                task_id=f"task-bad-{missing_canon_key}",
+            )
     with pytest.raises(ValueError, match="exceeds"):
         await saver2.aput(
             cfg1,

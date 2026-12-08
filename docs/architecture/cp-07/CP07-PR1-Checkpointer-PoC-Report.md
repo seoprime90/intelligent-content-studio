@@ -23,8 +23,9 @@
 
 ## 2. Sensitive-Data Validation Scope
 
-- **Validated:**
-  - `checkpoint["channel_values"]` (recursive dict/list/tuple scan, max depth `20`, rejecting `_SENSITIVE_KEYS` / `FORBIDDEN_KEYS`).
+- **Validated (Mirrors `icpe.security.network._SENSITIVE_KEYS`):**
+  - Exact 10-key canonical set: `authorization`, `proxy-authorization`, `cookie`, `set-cookie`, `app_password`, `password`, `secret`, `token`, `api_key`, `x-wp-nonce` (mirrored inline in the isolated PoC so it has zero `icpe` package imports).
+  - `checkpoint["channel_values"]` (recursive dict/list/tuple scan, max depth `20`).
   - `metadata` (recursive scan with the same key & depth guard; legitimate LangGraph keys `source`, `step`, `parents`, `writes`, etc. are permitted).
   - Pending-write `channel` name and `value` payload in `aput_writes`.
   - Combined `checkpoint_blob + metadata_blob` size `<= 65,536` bytes (`64 KB`) in `aput`, and `value_blob <= 65,536` bytes in `aput_writes`.

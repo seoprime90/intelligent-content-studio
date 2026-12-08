@@ -25,8 +25,7 @@ export type WorkflowStepStatus =
   | "retry_scheduled"
   | "failed"
   | "skipped"
-  | "requires_attention"
-  | "cancelled";
+  | "requires_attention";
 
 export type WorkflowApprovalTargetType =
   "brief" | "article" | "seo_links" | "seo_enrichment" | "recommendation" | "wp_draft_gate";
@@ -129,7 +128,7 @@ export interface WorkflowApprovalDecisionRequestDto {
   reason?: string | null;
 }
 
-export type WorkflowRecoverAction = "reopen_approval" | "retry_step" | "cancel";
+export type WorkflowRecoverAction = "reopen_approval" | "cancel";
 
 export interface WorkflowRunRecoverRequestDto {
   action: WorkflowRecoverAction;
