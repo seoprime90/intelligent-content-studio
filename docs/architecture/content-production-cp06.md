@@ -61,6 +61,7 @@ flowchart LR
    - `default_site_id` (`String(64)`, nullable, composite FK `(default_site_id, tenant_id) -> sites (id, tenant_id) ON DELETE SET NULL (default_site_id)` so deleting a `Site` nulls only `default_site_id` and preserves `tenant_id`).
    - `created_at`, `updated_at` (`TimestampMixin`).
    - `ENABLE` + `FORCE ROW LEVEL SECURITY` (`FOR ALL` under `icpe_app_runtime`, `NOBYPASSRLS`).
+   - **Virtual GET defaults when no row exists:** `workspace_display_name=null`, `default_locale="fa-IR"`, `default_tone="professional"`, `default_site_id=null`; quota fields are read from the existing tenant quota source. This response is computed without `INSERT`, `UPDATE`, or other database mutation. The first `PATCH` performs an atomic insert-or-update under the tenant context.
 2. **Read-Only Analytics Indexes (if query plans require):**
    - Composite indexes on `(tenant_id, created_at)` for `ai_usage_logs`, `articles`, and `wordpress_sync_jobs` (non-breaking, additive only).
 
