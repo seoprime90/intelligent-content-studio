@@ -104,8 +104,41 @@ class MediaAssetUsage(Base, TimestampMixin, TenantScopedMixin):
     block_index: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
 
 
+class WordPressMediaObject(Base, TimestampMixin, TenantScopedMixin):
+    """Canonical WordPress Media Library object deduplicated by `(tenant_id, site_id, sha256)`."""
+
+    __tablename__ = "wordpress_media_objects"
+    __table_args__ = (
+        UniqueConstraint("id", "tenant_id", name="uq_wp_media_objects_id_tenant"),
+        UniqueConstraint(
+            "tenant_id",
+            "site_id",
+            "sha256_uploaded",
+            name="uq_wp_media_objects_tenant_site_sha256",
+        ),
+        ForeignKeyConstraint(
+            ["site_id", "tenant_id"],
+            ["sites.id", "sites.tenant_id"],
+            name="fk_wp_media_objects_site_tenant",
+            ondelete="CASCADE",
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True, default=lambda: new_id("wmo"))
+    site_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    sha256_uploaded: Mapped[str] = mapped_column(String(64), nullable=False)
+    wp_media_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    wp_source_url: Mapped[str | None] = mapped_column(Text, nullable=True)
+    wp_mime_type: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    sync_status: Mapped[str] = mapped_column(String(32), default="pending", nullable=False)
+    claiming_job_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    claiming_fencing_token: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    last_synced_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
 class WordPressMediaMapping(Base, TimestampMixin, TenantScopedMixin):
-    """Tracks per-site WordPress Media Library copies deduplicated by (tenant, site, sha256)."""
+    """Per-asset WordPress Media Library mapping referencing a canonical `WordPressMediaObject`."""
 
     __tablename__ = "wordpress_media_mappings"
     __table_args__ = (
@@ -115,11 +148,11 @@ class WordPressMediaMapping(Base, TimestampMixin, TenantScopedMixin):
             "media_asset_id",
             name="uq_wp_media_mappings_tenant_site_asset",
         ),
-        UniqueConstraint(
+        Index(
+            "ix_wordpress_media_mappings_tenant_site_sha256",
             "tenant_id",
             "site_id",
             "sha256_uploaded",
-            name="uq_wp_media_mappings_tenant_site_sha256",
         ),
         ForeignKeyConstraint(
             ["site_id", "tenant_id"],
@@ -133,11 +166,18 @@ class WordPressMediaMapping(Base, TimestampMixin, TenantScopedMixin):
             name="fk_wp_media_mappings_asset_tenant",
             ondelete="CASCADE",
         ),
+        ForeignKeyConstraint(
+            ["wp_media_object_id", "tenant_id"],
+            ["wordpress_media_objects.id", "wordpress_media_objects.tenant_id"],
+            name="fk_wp_media_mappings_object_tenant",
+            ondelete="NO ACTION",
+        ),
     )
 
     id: Mapped[str] = mapped_column(String(64), primary_key=True, default=lambda: new_id("wmm"))
     site_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
     media_asset_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    wp_media_object_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
     sha256_uploaded: Mapped[str] = mapped_column(String(64), nullable=False)
     wp_media_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
     wp_source_url: Mapped[str | None] = mapped_column(Text, nullable=True)

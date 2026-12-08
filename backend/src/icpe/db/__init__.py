@@ -28,6 +28,7 @@ from icpe.db.media_models import (
     MediaProcessingDispatch,
     MediaProcessingJob,
     WordPressMediaMapping,
+    WordPressMediaObject,
     WordPressMediaSyncDispatch,
     WordPressMediaSyncJob,
 )
@@ -116,6 +117,7 @@ __all__ = [
     "MediaProcessingDispatch",
     "MediaProcessingJob",
     "WordPressMediaMapping",
+    "WordPressMediaObject",
     "WordPressMediaSyncDispatch",
     "WordPressMediaSyncJob",
     "dispose_engine",

@@ -9,14 +9,16 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from icpe.config import get_settings
 from icpe.repositories.articles import ArticleRepository
+from icpe.repositories.media import MediaRepository, extract_media_asset_usages
 from icpe.repositories.projects import ContentProjectRepository
 from icpe.repositories.seo import SeoEnrichmentRepository, TrustedSourceRepository, extract_domain
 from icpe.repositories.sites import SiteRepository
 from icpe.repositories.wp_capabilities import WordPressCapabilityRepository
+from icpe.repositories.wp_media import WordPressMediaRepository
 from icpe.schemas.seo import ExternalLinkItem, InternalLinkItem
 from icpe.schemas.wordpress import WordPressPreflightIssue, WordPressPreflightReport
 from icpe.security.network import SSRFError, validate_outbound_url
-from icpe.services.gutenberg import serialize_raw_gutenberg_blocks
+from icpe.services.gutenberg import ResolvedMediaAsset, serialize_raw_gutenberg_blocks
 
 _INTERNAL_LINKS_ADAPTER: TypeAdapter[list[InternalLinkItem]] = TypeAdapter(list[InternalLinkItem])
 _EXTERNAL_LINKS_ADAPTER: TypeAdapter[list[ExternalLinkItem]] = TypeAdapter(list[ExternalLinkItem])
@@ -35,6 +37,8 @@ class WpPreflightService:
         trusted_source_repo: TrustedSourceRepository,
         site_repo: SiteRepository,
         capability_repo: WordPressCapabilityRepository,
+        media_repo: MediaRepository | None = None,
+        wp_media_repo: WordPressMediaRepository | None = None,
     ) -> None:
         self._project_repo = project_repo
         self._article_repo = article_repo
@@ -42,6 +46,8 @@ class WpPreflightService:
         self._trusted_source_repo = trusted_source_repo
         self._site_repo = site_repo
         self._capability_repo = capability_repo
+        self._media_repo = media_repo or MediaRepository()
+        self._wp_media_repo = wp_media_repo or WordPressMediaRepository()
 
     async def run_preflight(
         self,
@@ -223,10 +229,98 @@ class WpPreflightService:
                     )
                 )
             else:
+                media_refs = extract_media_asset_usages(raw_blocks)
+                resolved_media: dict[str, ResolvedMediaAsset] = {}
+                if media_refs:
+                    distinct_ids = sorted({mid for _, mid in media_refs})
+                    assets_by_id = await self._media_repo.get_assets_by_ids(
+                        db, tenant_id=tenant_id, asset_ids=distinct_ids
+                    )
+                    mappings_by_id = await self._wp_media_repo.list_mappings_for_assets_on_site(
+                        db, tenant_id=tenant_id, site_id=site.id, media_asset_ids=distinct_ids
+                    )
+                    for block_idx, asset_id in media_refs:
+                        field = f"blocks_json[{block_idx}]"
+                        asset = assets_by_id.get(asset_id)
+                        if asset is None or asset.deleted_at is not None:
+                            blocking_errors.append(
+                                WordPressPreflightIssue(
+                                    code="media_asset_not_found",
+                                    message=(
+                                        f"Media asset '{asset_id}' was not found or was deleted."
+                                    ),
+                                    field=field,
+                                )
+                            )
+                            continue
+                        if asset.status != "ready":
+                            blocking_errors.append(
+                                WordPressPreflightIssue(
+                                    code="media_asset_not_ready",
+                                    message=(
+                                        f"Media asset '{asset_id}' has status '{asset.status}' "
+                                        "(must be 'ready')."
+                                    ),
+                                    field=field,
+                                )
+                            )
+                            continue
+                        mapping = mappings_by_id.get(asset_id)
+                        if (
+                            mapping is None
+                            or mapping.sync_status != "synced"
+                            or not mapping.wp_media_id
+                            or not mapping.wp_source_url
+                        ):
+                            if capability is not None and not capability.media_upload_supported:
+                                blocking_errors.append(
+                                    WordPressPreflightIssue(
+                                        code="wp_media_upload_unsupported",
+                                        message=(
+                                            "Target WordPress site does not support "
+                                            "/wp/v2/media uploads."
+                                        ),
+                                        field=field,
+                                    )
+                                )
+                            elif (
+                                mapping is not None and mapping.sync_status == "requires_attention"
+                            ):
+                                blocking_errors.append(
+                                    WordPressPreflightIssue(
+                                        code="wp_media_requires_attention",
+                                        message=(
+                                            f"Media asset '{asset_id}' WordPress upload requires "
+                                            "manual resolution before publishing."
+                                        ),
+                                        field=field,
+                                    )
+                                )
+                            else:
+                                blocking_errors.append(
+                                    WordPressPreflightIssue(
+                                        code="media_not_synced_to_wordpress",
+                                        message=(
+                                            f"Media asset '{asset_id}' has not been synced to "
+                                            f"WordPress site '{site.id}' yet."
+                                        ),
+                                        field=field,
+                                    )
+                                )
+                            continue
+                        resolved_media[asset_id] = ResolvedMediaAsset(
+                            media_asset_id=asset_id,
+                            wp_media_id=mapping.wp_media_id,
+                            wp_source_url=mapping.wp_source_url,
+                            default_alt=asset.alt_text,
+                            default_caption=asset.caption,
+                        )
+
                 ser_result = serialize_raw_gutenberg_blocks(
                     raw_blocks,
                     site_domain=site.domain,
                     icpe_env=settings.icpe_env,
+                    resolved_media=resolved_media or None,
                 )
                 serialized_preview = ser_result.serialized_html
                 block_count = ser_result.block_count

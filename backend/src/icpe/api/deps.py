@@ -35,6 +35,7 @@ from icpe.repositories import (
     WordPressSyncRepository,
 )
 from icpe.repositories.media import MediaRepository
+from icpe.repositories.wp_media import WordPressMediaRepository
 from icpe.security import (
     AuthRateLimiter,
     BoundedArgon2idHasher,
@@ -45,6 +46,7 @@ from icpe.security import (
 )
 from icpe.services.media_service import MediaService
 from icpe.services.wp_discovery_service import WordPressDiscoveryService
+from icpe.services.wp_media_service import WP_MEDIA_SYNC_WAKEUP_CHANNEL, WordPressMediaService
 from icpe.services.wp_preflight_service import WpPreflightService
 from icpe.services.wp_publish_service import WpPublishService
 from icpe.services.wp_wakeup import WordPressWakeupBus
@@ -332,6 +334,8 @@ def get_wp_preflight_service(
     trusted_source_repo: Annotated[TrustedSourceRepository, Depends(get_trusted_source_repo)],
     site_repo: Annotated[SiteRepository, Depends(get_site_repo)],
     capability_repo: Annotated[WordPressCapabilityRepository, Depends(get_wp_capability_repo)],
+    media_repo: Annotated[MediaRepository, Depends(get_media_repo)],
+    wp_media_repo: Annotated[WordPressMediaRepository, Depends(get_wp_media_repo)],
 ) -> WpPreflightService:
     return WpPreflightService(
         project_repo=project_repo,
@@ -340,6 +344,8 @@ def get_wp_preflight_service(
         trusted_source_repo=trusted_source_repo,
         site_repo=site_repo,
         capability_repo=capability_repo,
+        media_repo=media_repo,
+        wp_media_repo=wp_media_repo,
     )
 
 
@@ -392,6 +398,30 @@ def get_object_storage(
 
 def get_media_repo() -> MediaRepository:
     return MediaRepository()
+
+
+def get_wp_media_repo() -> WordPressMediaRepository:
+    return WordPressMediaRepository()
+
+
+def get_wp_media_wakeup_bus() -> WordPressWakeupBus:
+    return WordPressWakeupBus(channel=WP_MEDIA_SYNC_WAKEUP_CHANNEL)
+
+
+def get_wp_media_service(
+    media_repo: Annotated[MediaRepository, Depends(get_media_repo)],
+    wp_media_repo: Annotated[WordPressMediaRepository, Depends(get_wp_media_repo)],
+    site_repo: Annotated[SiteRepository, Depends(get_site_repo)],
+    capability_repo: Annotated[WordPressCapabilityRepository, Depends(get_wp_capability_repo)],
+    wakeup_bus: Annotated[WordPressWakeupBus, Depends(get_wp_media_wakeup_bus)],
+) -> WordPressMediaService:
+    return WordPressMediaService(
+        media_repo=media_repo,
+        wp_media_repo=wp_media_repo,
+        site_repo=site_repo,
+        capability_repo=capability_repo,
+        wakeup_bus=wakeup_bus,
+    )
 
 
 def get_media_service(

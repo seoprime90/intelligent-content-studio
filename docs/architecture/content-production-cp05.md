@@ -1,6 +1,6 @@
 # CP-05: Media Library & Asset Management — Technical Architecture Blueprint v1.0
 
-- **Status:** In Progress (`CP05-PR1` **Merged** — PR #38, `a3a58d984cdb8ba8a50874e511667cc960642644`; `CP05-PR2`–`PR4` pending)
+- **Status:** In Progress (`CP05-PR1` **Merged** — PR #38, `a3a58d9`; `CP05-PR2` **Merged** — PR #40, `df4d87a`; `CP05-PR3` Implemented on `feat/cp-05-wp-media-integration`; `CP05-PR4` pending)
 - **Date:** 2026-12-06
 - **Prerequisites:** CP-02 (`dbd298d`), CP-04 (PRs #31–#35, `1ded743bb1b5732159e9e3069996fb44864a60c8`)
 - **Governing ADRs:**
@@ -88,12 +88,9 @@ All tenant-scoped tables inherit `TenantScopedMixin` + `TimestampMixin`, enforce
    - `id`, `tenant_id`, `media_asset_id`, `project_id`, `article_id`, `article_version` (`int`), `block_index` (`int`).
    - Composite FKs to `media_assets (id, tenant_id)` and `articles (id, project_id, tenant_id)`.
    - `UniqueConstraint("tenant_id", "media_asset_id", "article_id", "article_version", "block_index")`.
-3. **`wordpress_media_mappings`**
-   - `id` (`wmm_...`), `tenant_id`, `site_id`, `media_asset_id`, `sha256_uploaded` (`String(64)`).
-   - `wp_media_id` (`String(64)`, nullable until verified), `wp_source_url` (`Text`, nullable), `wp_mime_type`.
-   - `sync_status` (`pending | uploading | synced | requires_attention | failed`), `last_error`, `last_synced_at`.
-   - Composite FKs to `sites (id, tenant_id)` and `media_assets (id, tenant_id)`.
-   - `UniqueConstraint("tenant_id", "site_id", "media_asset_id")` and `UniqueConstraint("tenant_id", "site_id", "sha256_uploaded", name="uq_wp_media_mappings_tenant_site_sha256")`.
+3. **`wordpress_media_objects` & `wordpress_media_mappings` (`0012_cp05_wp_media_objects`)**
+   - `wordpress_media_objects` (`wmo_...`): canonical WordPress Media Library object per `(tenant_id, site_id, sha256_uploaded)` with `UniqueConstraint("tenant_id", "site_id", "sha256_uploaded")`, `UniqueConstraint("id", "tenant_id")`, composite FK to `sites (id, tenant_id)`, `claiming_job_id`, `claiming_fencing_token`, `wp_media_id`, `wp_source_url`, `wp_mime_type`, `sync_status`, `FORCE RLS`. Prevents concurrent duplicate `POST /wp/v2/media` uploads without holding DB locks during HTTP, and fences stale worker attempts on lease reclaim.
+   - `wordpress_media_mappings` (`wmm_...`): per-asset mapping with `wp_media_object_id` (composite FK to `wordpress_media_objects (id, tenant_id)` `ON DELETE NO ACTION` to prevent deleting referenced objects while allowing `Site` cascade), `sha256_uploaded` (indexed), `wp_media_id`, `wp_source_url`, `wp_mime_type`, `sync_status`, `UniqueConstraint("tenant_id", "site_id", "media_asset_id")`, and `FORCE RLS`. Allows multiple `media_asset_id`s with identical uploaded bytes to share one canonical WordPress media object while each asset resolves independently during preflight and Gutenberg serialization.
 4. **`media_processing_jobs` & `media_processing_dispatch`**
    - Logically separated image-processing queue following `0009` (`FOR UPDATE SKIP LOCKED`, `fencing_token`, `lease_expires_at`, composite FK to `media_assets (id, tenant_id)`, and non-sensitive `media_processing_dispatch` outbox index with composite FK `(job_id, tenant_id) -> media_processing_jobs (id, tenant_id)` and no `icpe_mcp_readonly` grant).
 5. **`wordpress_media_sync_jobs` & `wordpress_media_sync_dispatch`**
@@ -126,7 +123,9 @@ All tenant-scoped tables inherit `TenantScopedMixin` + `TimestampMixin`, enforce
 - `PATCH /media/{asset_id}` (`EDITOR_ROLES`) — Update `title`, `alt_text`, `caption`, `category`, `tags`.
 - `DELETE /media/{asset_id}` (`EDITOR_ROLES`) — `409 Conflict` if referenced in `media_asset_usages`; otherwise soft-delete (`7-day` retention).
 - `POST /sites/{site_id}/media/{asset_id}/wordpress-upload` (`EDITOR_ROLES`, `202`) — Enqueue idempotent upload to `/wp-json/wp/v2/media`.
+- `GET /sites/{site_id}/wordpress/media-mappings` (`ALL_ROLES`) — List site WordPress media mappings (`pending | uploading | synced | requires_attention | failed`).
 - `POST /wordpress/media-mappings/{mapping_id}/resolve` (`EDITOR_ROLES`) — Resolve `requires_attention` (`attach_existing` / `confirm_no_remote_media`).
+- `GET /wordpress/media-jobs/{job_id}` (`ALL_ROLES`) & `POST /wordpress/media-jobs/{job_id}/retry` (`EDITOR_ROLES`) — Inspect media sync job status or retry non-ambiguous `failed` jobs.
 
 ---
 
@@ -144,13 +143,13 @@ All tenant-scoped tables inherit `TenantScopedMixin` + `TimestampMixin`, enforce
 | PR | Task ID | Scope | Dependencies | Risk | Test Plan | Status |
 | --- | --- | --- | --- | --- | --- | --- |
 | **1** | `CP05-PR1` | MinIO client/config, `0010` + `0011` migrations (`FORCE RLS`, composite FKs, `derived_byte_size`), `media_assets` upload/list/update/delete APIs, presigned URLs (`<= 300s`), async image-processing worker (EXIF strip, WebP/thumb), actual original+derived quota & magic-byte guards | CP-04 | Med | Alembic cycle, RLS cross-tenant tests, magic-byte/size/SVG/GIF rejection, image bomb (`>25 MP`), EXIF GPS strip, concurrent upload/worker quota & retry tests | **Merged** (PR #38, `a3a58d98`) |
-| **2** | `CP05-PR2` | `media_asset_usages` article-revision tracking, protected `409` vs. historical deletion rules, and `MediaRetentionSweeper` (`failed` >24h, soft-deleted >7d, orphan cleanup) | `CP05-PR1` | Med | Usage sync, idempotency, immutability, `409` protected vs. historical deletion, sweeper retention/partial-failure/concurrency & RLS tests | **In Review** (`feat/cp-05-media-usage-and-retention`) |
-| **3** | `CP05-PR3` | WordPress `/wp/v2/media` adapter (`SSRFNetworkBackend`), SHA-256 dedup, read-back, `requires_attention`, `gutenberg.py` + `WpPreflightService` `media_asset_id` resolution | `CP05-PR2`, CP-04 | High | `respx` WP media upload/read-back/timeout tests, SSRF tests, preflight integration | Pending |
+| **2** | `CP05-PR2` | `media_asset_usages` article-revision tracking, protected `409` vs. historical deletion rules, and `MediaRetentionSweeper` (`failed` >24h, soft-deleted >7d, orphan cleanup) | `CP05-PR1` | Med | Usage sync, idempotency, immutability, `409` protected vs. historical deletion, sweeper retention/partial-failure/concurrency & RLS tests | **Merged** (PR #40, `df4d87a`) |
+| **3** | `CP05-PR3` | WordPress `/wp/v2/media` adapter (`SSRFNetworkBackend`), SHA-256 dedup, read-back, `requires_attention`, `gutenberg.py` + `WpPreflightService` `media_asset_id` resolution | `CP05-PR2`, CP-04 | High | `respx` WP media upload/read-back/timeout tests, SSRF tests, preflight integration | **Implemented** (`feat/cp-05-wp-media-integration`) |
 | **4** | `CP05-PR4` | `/media` library UI, Persian alt/caption editor, article/SEO image picker, WP media status & recovery UI | `CP05-PR3` | Low–Med | Vitest component tests, ESLint, `tsc`, `vite build` | Pending |
 
 ---
 
 ## 9. Engineering Validation Items
 1. ~~Confirm MinIO SDK choice and local/CI `docker-compose` MinIO service wiring.~~ **Completed (`CP05-PR1`):** Selected `minio` wrapped in `asyncio.to_thread` with Chainguard MinIO pinned in `docker-compose.dev.yml` and `.github/workflows/ci.yml`.
-2. Confirm exact `ImageBlock` schema migration/backwards-compatibility so existing CP-02/CP-04 `core/image` blocks with external `src` continue passing preflight alongside new `media_asset_id`-backed blocks (`CP05-PR3`).
+2. ~~Confirm exact `ImageBlock` schema migration/backwards-compatibility so existing CP-02/CP-04 `core/image` blocks with external `src` continue passing preflight alongside new `media_asset_id`-backed blocks (`CP05-PR3`).~~ **Completed (`CP05-PR3`):** `gutenberg.py`, `WpPreflightService`, and `WordPressSyncWorker` resolve `media_asset_id` to verified WordPress `wp_source_url` + `wp-image-{wp_media_id}` while preserving existing external `src` `core/image` blocks.
 3. ~~Confirm per-tenant default storage quota (`bytes` and `asset_count`) configuration keys in `config.py`.~~ **Completed (`CP05-PR1`):** `MEDIA_TENANT_QUOTA_BYTES = 1073741824` (`1 GiB`) and `MEDIA_TENANT_QUOTA_COUNT = 500` active assets (strictly positive).
