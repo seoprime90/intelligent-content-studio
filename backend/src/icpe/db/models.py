@@ -53,6 +53,41 @@ class Tenant(Base, TimestampMixin):
     )
 
 
+class TenantSettings(Base, TimestampMixin, TenantScopedMixin):
+    """Per-tenant workspace profile and content defaults (CP-06)."""
+
+    __tablename__ = "tenant_settings"
+    __table_args__ = (
+        UniqueConstraint("tenant_id", name="uq_tenant_settings_tenant_id"),
+        ForeignKeyConstraint(
+            ["tenant_id"],
+            ["tenants.id"],
+            name="fk_tenant_settings_tenant_id",
+            ondelete="RESTRICT",
+        ),
+        ForeignKeyConstraint(
+            ["default_site_id", "tenant_id"],
+            ["sites.id", "sites.tenant_id"],
+            name="fk_tenant_settings_default_site_tenant",
+            ondelete="SET NULL (default_site_id)",
+        ),
+        CheckConstraint(
+            "default_locale IN ('fa-IR', 'en-US')",
+            name="ck_tenant_settings_default_locale",
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True, default=lambda: new_id("tset"))
+    workspace_display_name: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    default_locale: Mapped[str] = mapped_column(
+        String(16), default="fa-IR", server_default="fa-IR", nullable=False
+    )
+    default_tone: Mapped[str] = mapped_column(
+        String(32), default="professional", server_default="professional", nullable=False
+    )
+    default_site_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+
+
 class Site(Base, TimestampMixin, TenantScopedMixin):
     __tablename__ = "sites"
     __table_args__ = (
