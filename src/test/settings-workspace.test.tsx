@@ -469,4 +469,53 @@ describe("CP06-PR5 Workspace Settings UI", () => {
     await flushUi();
     expect(revokeSpy).toHaveBeenCalledWith("inv-pending");
   });
+
+  it("does not activate demo mode on loading or service_unavailable, and shows demo notice only when explicitly unauthenticated", async () => {
+    vi.spyOn(demoPolicyModule, "isDemoModeAllowed").mockReturnValue(true);
+    const getSettingsSpy = vi.spyOn(icpeClient, "getTenantSettings");
+
+    // 1. loading
+    await act(async () => {
+      root.render(
+        <AuthContext.Provider
+          value={makeAuthValue("owner", { status: "loading", activeTenant: null })}
+        >
+          <SettingsPage />
+        </AuthContext.Provider>,
+      );
+    });
+    await flushUi();
+    expect(container.textContent).toContain("در حال بررسی وضعیت نشست");
+    expect(container.textContent).not.toContain("حالت نمایشی فعال است");
+    expect(getSettingsSpy).not.toHaveBeenCalled();
+
+    // 2. service_unavailable
+    await act(async () => {
+      root.render(
+        <AuthContext.Provider
+          value={makeAuthValue("owner", { status: "service_unavailable", activeTenant: null })}
+        >
+          <SettingsPage />
+        </AuthContext.Provider>,
+      );
+    });
+    await flushUi();
+    expect(container.textContent).toContain("سرویس احراز هویت در دسترس نیست");
+    expect(container.textContent).not.toContain("حالت نمایشی فعال است");
+    expect(getSettingsSpy).not.toHaveBeenCalled();
+
+    // 3. explicit unauthenticated -> demo notice
+    await act(async () => {
+      root.render(
+        <AuthContext.Provider
+          value={makeAuthValue("owner", { status: "unauthenticated", activeTenant: null })}
+        >
+          <SettingsPage />
+        </AuthContext.Provider>,
+      );
+    });
+    await flushUi();
+    expect(container.textContent).toContain("حالت نمایشی فعال است");
+    expect(getSettingsSpy).not.toHaveBeenCalled();
+  });
 });

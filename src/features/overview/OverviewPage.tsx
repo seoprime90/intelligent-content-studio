@@ -16,7 +16,7 @@ import {
 } from "@/components/ui/table";
 import { LIFECYCLE, type StatusTone } from "@/config/lifecycle";
 import { AuthContext } from "@/features/auth/AuthContext";
-import { isDemoModeAllowed } from "@/features/auth/demoPolicy";
+import { isDemoModeAllowed, shouldUseDemoMode } from "@/features/auth/demoPolicy";
 import { useHydrated } from "@/hooks/use-hydrated";
 import { icpeClient } from "@/lib/api/icpeClient";
 import { faDate, faNumber } from "@/lib/format";
@@ -334,9 +334,9 @@ function LiveOverviewContent({ report }: { report: OverviewReportDto }) {
 }
 
 export function OverviewPage() {
-  const allowDemo = isDemoModeAllowed();
   const hydrated = useHydrated();
   const auth = useContext(AuthContext);
+  const useDemoMode = shouldUseDemoMode(auth?.status, isDemoModeAllowed());
   const isAuthReady = auth
     ? hydrated && auth.status === "authenticated" && !auth.mustChangePassword
     : false;
@@ -344,7 +344,7 @@ export function OverviewPage() {
   const overviewQuery = useQuery({
     queryKey: ["icpe", "reports", "overview", auth?.activeTenant?.id ?? "none"],
     queryFn: () => icpeClient.getOverviewReport(),
-    enabled: !allowDemo && isAuthReady,
+    enabled: !useDemoMode && isAuthReady,
     staleTime: 30_000,
     refetchOnWindowFocus: false,
   });
@@ -354,9 +354,15 @@ export function OverviewPage() {
       <PageHeader
         title="نمای کلی"
         description="وضعیت چرخه تولید محتوا، از برنامه‌ریزی کلمات کلیدی تا آمادگی انتشار."
-        meta={allowDemo ? <DemoBadge /> : <StatusBadge tone="success">فضای کاری فعال</StatusBadge>}
+        meta={
+          useDemoMode ? (
+            <DemoBadge />
+          ) : isAuthReady ? (
+            <StatusBadge tone="success">فضای کاری فعال</StatusBadge>
+          ) : undefined
+        }
       />
-      {allowDemo ? (
+      {useDemoMode ? (
         <>
           <div
             role="note"
@@ -384,6 +390,21 @@ export function OverviewPage() {
             </div>
           </div>
         </>
+      ) : auth?.status === "loading" ? (
+        <SectionCard title="در حال بررسی وضعیت نشست" description="لطفاً چند لحظه صبر کنید...">
+          <p className="text-sm leading-7 text-muted-foreground">
+            در حال بررسی وضعیت احراز هویت فضای کاری...
+          </p>
+        </SectionCard>
+      ) : auth?.status === "service_unavailable" ? (
+        <SectionCard
+          title="سرویس احراز هویت در دسترس نیست"
+          description="برقراری ارتباط با سرویس احراز هویت با خطا مواجه شد."
+        >
+          <p className="text-sm leading-7 text-destructive">
+            سرویس احراز هویت در حال حاضر در دسترس نیست. لطفاً اتصال بک‌اند را بررسی کنید.
+          </p>
+        </SectionCard>
       ) : !isAuthReady ? (
         <SectionCard
           title="نمای کلی فضای کاری"
