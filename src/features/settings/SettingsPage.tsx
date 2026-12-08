@@ -6,7 +6,7 @@ import { SectionCard } from "@/components/common/SectionCard";
 import { StatusBadge } from "@/components/common/StatusBadge";
 import { Button } from "@/components/ui/button";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { isDemoModeAllowed } from "@/features/auth/demoPolicy";
+import { isDemoModeAllowed, shouldUseDemoMode } from "@/features/auth/demoPolicy";
 import { useAuth } from "@/features/auth/useAuth";
 import { canAccessNavItem } from "@/config/navigation";
 import type { TenantRole } from "@/types/settings";
@@ -16,9 +16,32 @@ import { WorkspaceProfileSection } from "./WorkspaceProfileSection";
 
 export function SettingsPage() {
   const auth = useAuth();
-  const useDemoMode = isDemoModeAllowed() && auth.status !== "authenticated";
+  const useDemoMode = shouldUseDemoMode(auth.status, isDemoModeAllowed());
   const activeRole = auth.activeTenant?.role as TenantRole | undefined;
   const hasAdminAccess = canAccessNavItem({ allowedRoles: ["owner", "admin"] }, activeRole);
+
+  if (auth.status === "loading") {
+    return (
+      <SectionCard title="در حال بررسی وضعیت نشست" description="لطفاً چند لحظه صبر کنید...">
+        <p className="text-sm leading-7 text-muted-foreground">
+          در حال بررسی وضعیت احراز هویت فضای کاری...
+        </p>
+      </SectionCard>
+    );
+  }
+
+  if (auth.status === "service_unavailable") {
+    return (
+      <SectionCard
+        title="سرویس احراز هویت در دسترس نیست"
+        description="برقراری ارتباط با سرویس احراز هویت با خطا مواجه شد."
+      >
+        <p className="text-sm leading-7 text-destructive">
+          سرویس احراز هویت در حال حاضر در دسترس نیست. لطفاً اتصال بک‌اند را بررسی کنید.
+        </p>
+      </SectionCard>
+    );
+  }
 
   if (useDemoMode) {
     return (

@@ -10,7 +10,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { AuthContext } from "@/features/auth/AuthContext";
-import { isDemoModeAllowed } from "@/features/auth/demoPolicy";
+import { isDemoModeAllowed, shouldUseDemoMode } from "@/features/auth/demoPolicy";
 import { useHydrated } from "@/hooks/use-hydrated";
 import { icpeClient } from "@/lib/api/icpeClient";
 import { DEMO_SITES } from "@/mocks/keywordSites";
@@ -47,7 +47,7 @@ function triggerBrowserDownload(blob: Blob, filename: string): void {
 export function ReportsPage() {
   const hydrated = useHydrated();
   const auth = useContext(AuthContext);
-  const useDemoMode = isDemoModeAllowed() && auth?.status !== "authenticated";
+  const useDemoMode = shouldUseDemoMode(auth?.status, isDemoModeAllowed());
   const isAuthReady = auth
     ? hydrated && auth.status === "authenticated" && !auth.mustChangePassword
     : false;
@@ -188,7 +188,11 @@ export function ReportsPage() {
         title="گزارش‌ها"
         description="تحلیل بهره‌وری تولید محتوا، عملکرد جستجو و خروجی CSV/JSON."
         meta={
-          useDemoMode ? <DemoBadge /> : <StatusBadge tone="success">گزارش‌گیری زنده</StatusBadge>
+          useDemoMode ? (
+            <DemoBadge />
+          ) : isAuthReady ? (
+            <StatusBadge tone="success">گزارش‌گیری زنده</StatusBadge>
+          ) : undefined
         }
       />
 
@@ -205,7 +209,22 @@ export function ReportsPage() {
         </div>
       )}
 
-      {!useDemoMode && !isAuthReady ? (
+      {auth?.status === "loading" ? (
+        <SectionCard title="در حال بررسی وضعیت نشست" description="لطفاً چند لحظه صبر کنید...">
+          <p className="text-sm leading-7 text-muted-foreground">
+            در حال بررسی وضعیت احراز هویت فضای کاری...
+          </p>
+        </SectionCard>
+      ) : auth?.status === "service_unavailable" ? (
+        <SectionCard
+          title="سرویس احراز هویت در دسترس نیست"
+          description="برقراری ارتباط با سرویس احراز هویت با خطا مواجه شد."
+        >
+          <p className="text-sm leading-7 text-destructive">
+            سرویس احراز هویت در حال حاضر در دسترس نیست. لطفاً اتصال بک‌اند را بررسی کنید.
+          </p>
+        </SectionCard>
+      ) : !useDemoMode && !isAuthReady ? (
         <SectionCard
           title="گزارش‌های فضای کاری"
           description="مشاهده گزارش‌های تولید، جستجو و دریافت خروجی"

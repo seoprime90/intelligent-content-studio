@@ -29,11 +29,13 @@ export function isDemoModeAllowed(envOverride?: DemoEnvLike): boolean {
 
 /**
  * Demo mode is active only when the environment permits demo previews AND
- * there is no authenticated live session.
+ * the authentication status is explicitly `"unauthenticated"`.
  */
 export function shouldUseDemoMode(
   authStatus: string | null | undefined,
-  envOverride?: DemoEnvLike,
+  envOrAllowed?: DemoEnvLike | boolean,
 ): boolean {
-  return isDemoModeAllowed(envOverride) && authStatus !== "authenticated";
+  const allowed =
+    typeof envOrAllowed === "boolean" ? envOrAllowed : isDemoModeAllowed(envOrAllowed);
+  return allowed && authStatus === "unauthenticated";
 }

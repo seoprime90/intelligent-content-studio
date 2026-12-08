@@ -557,13 +557,19 @@ describe("CP06-PR4 Overview & Reports UI", () => {
     expect(csv).toBe("\uFEFFlabel,delta\r\n'=1+1,-12.5");
   });
 
-  it("shouldUseDemoMode activates demo only when allowed and unauthenticated", () => {
+  it("shouldUseDemoMode activates demo only when allowed and authStatus is explicitly 'unauthenticated'", () => {
     expect(demoPolicyModule.shouldUseDemoMode("unauthenticated", { MODE: "development" })).toBe(
       true,
     );
     expect(demoPolicyModule.shouldUseDemoMode("authenticated", { MODE: "development" })).toBe(
       false,
     );
+    expect(demoPolicyModule.shouldUseDemoMode("loading", { MODE: "development" })).toBe(false);
+    expect(demoPolicyModule.shouldUseDemoMode("service_unavailable", { MODE: "development" })).toBe(
+      false,
+    );
+    expect(demoPolicyModule.shouldUseDemoMode(null, { MODE: "development" })).toBe(false);
+    expect(demoPolicyModule.shouldUseDemoMode(undefined, { MODE: "development" })).toBe(false);
     expect(
       demoPolicyModule.shouldUseDemoMode("unauthenticated", { MODE: "production", PROD: true }),
     ).toBe(false);
@@ -685,5 +691,97 @@ describe("CP06-PR4 Overview & Reports UI", () => {
       });
       host.remove();
     }
+  });
+
+  it("Finding 2: loading, service_unavailable, and missing AuthContext never activate demo mode on Overview or Reports", async () => {
+    vi.spyOn(hydratedModule, "useHydrated").mockReturnValue(true);
+    vi.spyOn(demoPolicyModule, "isDemoModeAllowed").mockReturnValue(true);
+    const overviewSpy = vi.spyOn(icpeClient, "getOverviewReport");
+    const prodSpy = vi.spyOn(icpeClient, "getProductionReport");
+
+    // 1. loading
+    const loadingOverview = renderApp(
+      <OverviewPage />,
+      makeAuthValue("owner", { status: "loading", activeTenant: null }),
+    );
+    await flushUi();
+    expect(loadingOverview.container.textContent).toContain("در حال بررسی وضعیت نشست");
+    expect(loadingOverview.container.textContent).not.toContain("داده نمایشی");
+
+    const loadingReports = renderApp(
+      <ReportsPage />,
+      makeAuthValue("owner", { status: "loading", activeTenant: null }),
+    );
+    await flushUi();
+    expect(loadingReports.container.textContent).toContain("در حال بررسی وضعیت نشست");
+    expect(loadingReports.container.textContent).not.toContain("داده نمایشی");
+
+    // 2. service_unavailable
+    const unavailOverview = renderApp(
+      <OverviewPage />,
+      makeAuthValue("owner", { status: "service_unavailable", activeTenant: null }),
+    );
+    await flushUi();
+    expect(unavailOverview.container.textContent).toContain("سرویس احراز هویت در دسترس نیست");
+    expect(unavailOverview.container.textContent).not.toContain("داده نمایشی");
+
+    const unavailReports = renderApp(
+      <ReportsPage />,
+      makeAuthValue("owner", { status: "service_unavailable", activeTenant: null }),
+    );
+    await flushUi();
+    expect(unavailReports.container.textContent).toContain("سرویس احراز هویت در دسترس نیست");
+    expect(unavailReports.container.textContent).not.toContain("داده نمایشی");
+
+    // 3. null / missing AuthContext
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    const localRoot = createRoot(host);
+    try {
+      await act(async () => {
+        localRoot.render(
+          <QueryClientProvider client={qc}>
+            <OverviewPage />
+            <ReportsPage />
+          </QueryClientProvider>,
+        );
+      });
+      await flushUi();
+      expect(host.textContent).not.toContain("داده نمایشی");
+      expect(host.textContent).not.toContain("پیش‌نمایش نمایشی");
+      expect(overviewSpy).not.toHaveBeenCalled();
+      expect(prodSpy).not.toHaveBeenCalled();
+    } finally {
+      await act(async () => {
+        localRoot.unmount();
+      });
+      host.remove();
+    }
+  });
+
+  it("Finding 3: Production + Authenticated Overview and Reports call live APIs with no demo payload", async () => {
+    vi.spyOn(hydratedModule, "useHydrated").mockReturnValue(true);
+    vi.spyOn(demoPolicyModule, "isDemoModeAllowed").mockReturnValue(false);
+    const overviewSpy = vi
+      .spyOn(icpeClient, "getOverviewReport")
+      .mockResolvedValue(SAMPLE_OVERVIEW);
+    const sitesSpy = vi.spyOn(icpeClient, "listSites").mockResolvedValue([]);
+    const prodSpy = vi
+      .spyOn(icpeClient, "getProductionReport")
+      .mockResolvedValue(SAMPLE_PRODUCTION);
+
+    const overviewRender = renderApp(<OverviewPage />, makeAuthValue("owner"));
+    await flushUi();
+    expect(overviewSpy).toHaveBeenCalledTimes(1);
+    expect(overviewRender.container.textContent).toContain("پروژه زنده راهنمای سئو");
+    expect(overviewRender.container.textContent).not.toContain("داده نمایشی");
+
+    const reportsRender = renderApp(<ReportsPage />, makeAuthValue("owner"));
+    await flushUi();
+    expect(sitesSpy).toHaveBeenCalledTimes(1);
+    expect(prodSpy).toHaveBeenCalledTimes(1);
+    expect(reportsRender.container.textContent).toContain("گزارش‌گیری زنده");
+    expect(reportsRender.container.textContent).not.toContain("داده نمایشی");
   });
 });
