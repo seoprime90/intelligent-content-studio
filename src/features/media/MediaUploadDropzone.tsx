@@ -33,6 +33,24 @@ import {
 
 const MAX_PROCESS_POLLS = 60;
 
+async function computeFileSha256Hex(file: File): Promise<string | null> {
+  if (typeof globalThis.crypto === "undefined" || !globalThis.crypto.subtle) {
+    return null;
+  }
+  try {
+    const buffer =
+      typeof file.arrayBuffer === "function"
+        ? await file.arrayBuffer()
+        : await new Response(file).arrayBuffer();
+    const hashBuffer = await globalThis.crypto.subtle.digest("SHA-256", buffer);
+    return Array.from(new Uint8Array(hashBuffer))
+      .map((b) => b.toString(16).padStart(2, "0"))
+      .join("");
+  } catch {
+    return null;
+  }
+}
+
 interface MediaUploadDropzoneProps {
   siteId?: string | undefined;
   onUploaded?: ((asset: MediaAssetDto) => void) | undefined;
@@ -174,21 +192,23 @@ export function MediaUploadDropzone({ siteId, onUploaded }: MediaUploadDropzoneP
         setClientError(formatMediaError(err));
       } else {
         // Ambiguous outcome (network / timeout / 5xx): never blindly auto-reupload.
-        // Run a best-effort filename search hint to recover if already accepted.
+        // Query by filename strictly as a hint and verify identity via SHA-256 only.
         const errMsg = formatMediaError(err);
         try {
-          const hint = await icpeClient.listMediaAssets({
-            q: selectedFile.name,
-            limit: 10,
-            offset: 0,
-          });
-          const match = hint.items.find(
-            (item) =>
-              item.original_filename === selectedFile.name && item.byte_size === selectedFile.size,
-          );
-          if (match) {
-            setRecoveredAsset(match);
-            setActiveAsset(match);
+          const [localSha256, hint] = await Promise.all([
+            computeFileSha256Hex(selectedFile),
+            icpeClient.listMediaAssets({
+              q: selectedFile.name,
+              limit: 10,
+              offset: 0,
+            }),
+          ]);
+          const verifiedMatch = localSha256
+            ? hint.items.find((item) => item.sha256_original === localSha256)
+            : undefined;
+          if (verifiedMatch) {
+            setRecoveredAsset(verifiedMatch);
+            setActiveAsset(verifiedMatch);
             await queryClient.invalidateQueries({ queryKey: mediaKeys.lists() });
             return;
           }
@@ -196,7 +216,7 @@ export function MediaUploadDropzone({ siteId, onUploaded }: MediaUploadDropzoneP
           // ignore hint lookup failure
         }
         setAmbiguousError(
-          `${errMsg} نتیجه نهایی بارگذاری در سرور نامشخص است؛ جستجوی نام فایل صرفاً یک بررسی کمکی است و نبود نتیجه به‌تنهایی نشانه رد شدن نیست. در صورت نیاز می‌توانید به‌صورت دستی ارسال مجدد را انجام دهید (سرور از ثبت تکراری بر اساس SHA-256 جلوگیری می‌کند).`,
+          `${errMsg} نتیجه نهایی بارگذاری در سرور نامشخص است؛ جستجوی نام فایل صرفاً یک بررسی کمکی است و نبود نتیجه یا تطابق نداشتن SHA-256 به‌معنای تأیید یا رد قطعی نیست. در صورت نیاز می‌توانید به‌صورت دستی ارسال مجدد را انجام دهید (سرور از ثبت تکراری بر اساس SHA-256 جلوگیری می‌کند).`,
         );
       }
     } finally {

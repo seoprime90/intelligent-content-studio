@@ -213,6 +213,76 @@ describe("CP05-PR4 MediaPickerDialog & Article Integration", () => {
     });
   });
 
+  it("prevents duplicate WordPress enqueue calls on rapid double-click in MediaPickerDialog", async () => {
+    const asset = makeReadyAsset("med-sync-race");
+    vi.spyOn(icpeClient, "listMediaAssets").mockResolvedValue({
+      items: [asset],
+      total: 1,
+      limit: 12,
+      offset: 0,
+    });
+    vi.spyOn(icpeClient, "listSiteWordPressMediaMappings").mockResolvedValue([]);
+    const enqueueSpy = vi
+      .spyOn(icpeClient, "enqueueWordPressMediaUpload")
+      .mockImplementation(async () => {
+        await new Promise((r) => setTimeout(r, 20));
+        return {
+          id: "wmj-1",
+          tenant_id: "ten-1",
+          site_id: "site-1",
+          media_asset_id: "med-sync-race",
+          status: "queued",
+          worker_id: null,
+          fencing_token: 0,
+          lease_expires_at: null,
+          attempt_count: 0,
+          max_attempts: 3,
+          next_retry_at: null,
+          approved_by: "editor@example.com",
+          approved_at: "2026-12-08T00:00:00Z",
+          wp_media_id: null,
+          error_code: null,
+          error_message: null,
+          started_at: null,
+          completed_at: null,
+          created_at: "2026-12-08T00:00:00Z",
+          updated_at: "2026-12-08T00:00:00Z",
+        };
+      });
+
+    renderWithProviders(
+      <MediaPickerDialog
+        open={true}
+        onOpenChange={() => {}}
+        siteId="site-1"
+        requireWordPressSynced={true}
+        onSelect={vi.fn()}
+      />,
+    );
+    await flushUi(10);
+
+    const assetBtn = Array.from(document.body.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("نمودار سئو"),
+    );
+    await act(async () => {
+      assetBtn?.click();
+    });
+    await flushUi(4);
+
+    const syncBtn = Array.from(document.body.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("ارسال به وردپرس"),
+    );
+    expect(syncBtn).toBeDefined();
+
+    await act(async () => {
+      syncBtn?.click();
+      syncBtn?.click();
+    });
+    await flushUi(10);
+
+    expect(enqueueSpy).toHaveBeenCalledTimes(1);
+  });
+
   it("persists internal media_asset_id and external src blocks in ProductionPage without triggering WP sync", async () => {
     const project: ContentProjectDto = {
       id: "proj-1",

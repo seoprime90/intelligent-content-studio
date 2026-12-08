@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   AlertTriangle,
@@ -71,6 +71,7 @@ export function MediaPickerDialog({
   const [externalSrc, setExternalSrc] = useState(initialValue?.src ?? "");
   const [externalError, setExternalError] = useState<string | null>(null);
   const [syncingAssetId, setSyncingAssetId] = useState<string | null>(null);
+  const syncInFlightRef = useRef(false);
   const [syncNotice, setSyncNotice] = useState<string | null>(null);
 
   useEffect(() => {
@@ -121,7 +122,8 @@ export function MediaPickerDialog({
   const isSelectedSynced = selectedMapping?.sync_status === "synced";
 
   const handleSyncSelected = async (assetId: string) => {
-    if (!siteId || syncingAssetId !== null) return;
+    if (!siteId || syncInFlightRef.current || syncingAssetId !== null) return;
+    syncInFlightRef.current = true;
     setSyncingAssetId(assetId);
     setSyncNotice(null);
     try {
@@ -131,6 +133,7 @@ export function MediaPickerDialog({
     } catch (err) {
       setSyncNotice(formatMediaError(err));
     } finally {
+      syncInFlightRef.current = false;
       setSyncingAssetId(null);
     }
   };

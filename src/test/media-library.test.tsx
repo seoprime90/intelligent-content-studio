@@ -360,6 +360,48 @@ describe("CP05-PR4 Media Library & WordPress Media Sync UI", () => {
     expect(container.textContent).toContain("بررسی و ارسال مجدد");
   });
 
+  it("does not claim ambiguous recovery for same-name/same-size candidate with mismatched sha256_original", async () => {
+    const uploadSpy = vi
+      .spyOn(icpeClient, "uploadMediaAsset")
+      .mockRejectedValue(new IcpeApiError(504, "Gateway Timeout"));
+    const sameNameDifferentContent = makeAsset({
+      id: "med-other",
+      original_filename: "ambig.webp",
+      byte_size: 3,
+      sha256_original: "f".repeat(64),
+    });
+    vi.spyOn(icpeClient, "listMediaAssets").mockResolvedValue({
+      items: [sameNameDifferentContent],
+      total: 1,
+      limit: 10,
+      offset: 0,
+    });
+
+    const { container } = renderWithProviders(<MediaUploadDropzone siteId="site-1" />, "editor");
+    await flushUi(6);
+
+    const fileInput = container.querySelector('input[type="file"]') as HTMLInputElement;
+    const validFile = new File([new Uint8Array([1, 2, 3])], "ambig.webp", { type: "image/webp" });
+    Object.defineProperty(fileInput, "files", { value: [validFile], configurable: true });
+    await act(async () => {
+      fileInput.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    await flushUi(4);
+
+    const uploadBtn = Array.from(container.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("شروع بارگذاری"),
+    );
+    await act(async () => {
+      uploadBtn?.click();
+    });
+    await flushUi(8);
+
+    expect(uploadSpy).toHaveBeenCalledTimes(1);
+    expect(container.textContent).not.toContain("تصویر قبلاً ثبت شده بود");
+    expect(container.textContent).toContain("وضعیت بارگذاری نامشخص");
+    expect(container.textContent).toContain("بررسی و ارسال مجدد");
+  });
+
   it("handles WordPress failed-mapping post-refresh retry and requires_attention recovery without duplicate jobs", async () => {
     const asset = makeAsset();
     const failedMapping = makeMapping({
