@@ -1,6 +1,6 @@
 # CP-05: Media Library & Asset Management — Technical Architecture Blueprint v1.0
 
-- **Status:** In Progress (`CP05-PR1` **Merged** — PR #38, `a3a58d9`; `CP05-PR2` **Merged** — PR #40, `df4d87a`; `CP05-PR3` Implemented on `feat/cp-05-wp-media-integration`; `CP05-PR4` pending)
+- **Status:** Completed (`CP05-PR1` through `CP05-PR4` **Merged** — final `main` SHA `8224cfb67b59e633984451c99751268b9968b62d`; post-merge `ICPE CI` run `48016111196` passed)
 - **Date:** 2026-12-06
 - **Prerequisites:** CP-02 (`dbd298d`), CP-04 (PRs #31–#35, `1ded743bb1b5732159e9e3069996fb44864a60c8`)
 - **Governing ADRs:**
@@ -144,8 +144,12 @@ All tenant-scoped tables inherit `TenantScopedMixin` + `TimestampMixin`, enforce
 | --- | --- | --- | --- | --- | --- | --- |
 | **1** | `CP05-PR1` | MinIO client/config, `0010` + `0011` migrations (`FORCE RLS`, composite FKs, `derived_byte_size`), `media_assets` upload/list/update/delete APIs, presigned URLs (`<= 300s`), async image-processing worker (EXIF strip, WebP/thumb), actual original+derived quota & magic-byte guards | CP-04 | Med | Alembic cycle, RLS cross-tenant tests, magic-byte/size/SVG/GIF rejection, image bomb (`>25 MP`), EXIF GPS strip, concurrent upload/worker quota & retry tests | **Merged** (PR #38, `a3a58d98`) |
 | **2** | `CP05-PR2` | `media_asset_usages` article-revision tracking, protected `409` vs. historical deletion rules, and `MediaRetentionSweeper` (`failed` >24h, soft-deleted >7d, orphan cleanup) | `CP05-PR1` | Med | Usage sync, idempotency, immutability, `409` protected vs. historical deletion, sweeper retention/partial-failure/concurrency & RLS tests | **Merged** (PR #40, `df4d87a`) |
-| **3** | `CP05-PR3` | WordPress `/wp/v2/media` adapter (`SSRFNetworkBackend`), SHA-256 dedup, read-back, `requires_attention`, `gutenberg.py` + `WpPreflightService` `media_asset_id` resolution | `CP05-PR2`, CP-04 | High | `respx` WP media upload/read-back/timeout tests, SSRF tests, preflight integration | **Implemented** (`feat/cp-05-wp-media-integration`) |
-| **4** | `CP05-PR4` | `/media` library UI, Persian alt/caption editor, article/SEO image picker, WP media status & recovery UI | `CP05-PR3` | Low–Med | Vitest component tests, ESLint, `tsc`, `vite build` | Pending |
+| **3** | `CP05-PR3` | WordPress `/wp/v2/media` adapter (`SSRFNetworkBackend`), `0012_cp05_wp_media_objects` canonical `wordpress_media_objects` + fencing-token ownership, SHA-256 dedup, `context=edit` read-back, `requires_attention` recovery, `gutenberg.py` + `WpPreflightService` `media_asset_id` resolution | `CP05-PR2`, CP-04 | High | `respx` WP media upload/read-back/timeout tests, SSRF tests, PG17 concurrent fencing-token reclaim tests, preflight integration | **Merged** (PR #41, `109bef04`) |
+| **4** | `CP05-PR4` | `/media` library UI, `MediaUploadDropzone` (with SHA-256 ambiguous recovery check), Persian alt/caption editor, article `MediaPickerDialog` (with synchronous `useRef` sync guard), WP media status & recovery UI | `CP05-PR3` | Low–Med | Vitest component & regression tests (18 files), ESLint (0 errors), `tsc --noEmit`, `vite build`, post-merge `ICPE CI` (`48016111196`) | **Merged** (PR #42, `8224cfb6`) |
+
+### 8.1 Closure Verification & Outstanding Items
+- **Verified `main` SHA:** `8224cfb67b59e633984451c99751268b9968b62d` (PR #42 merged `2026-12-08T08:04:07Z`; `ICPE CI` run `48016111196` succeeded for both Backend and Frontend suites).
+- **Genuine Outstanding Items:** None in application code. Production deployment requires provisioning the private MinIO bucket (`icpe-media` over TLS) + Secret-Manager MinIO credentials and running the `MediaProcessingWorker`, `WordPressMediaSyncWorker`, and `MediaRetentionSweeper` worker processes alongside the FastAPI service. V2 media features (remote URL sideloading, video/audio/PDF, AI image generation, bulk WP backfill) remain deferred.
 
 ---
 
