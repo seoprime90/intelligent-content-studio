@@ -49,6 +49,7 @@ from icpe.db.models import (
     SyncHistory,
     SyncJob,
     Tenant,
+    TenantSettings,
     TopicCluster,
 )
 from icpe.db.session import (
@@ -104,6 +105,7 @@ __all__ = [
     "Tenant",
     "TenantInvitation",
     "TenantMembership",
+    "TenantSettings",
     "TopicCluster",
     "User",
     "WordPressPostMapping",
