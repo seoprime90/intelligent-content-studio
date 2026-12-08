@@ -57,6 +57,8 @@ export interface WorkflowStepRunDto {
   error_code: string | null;
   started_at: string | null;
   finished_at: string | null;
+  created_at: string;
+  updated_at: string;
 }
 
 export interface WorkflowApprovalRequestDto {
@@ -70,7 +72,7 @@ export interface WorkflowApprovalRequestDto {
   status: WorkflowApprovalStatus;
   version: number;
   requested_at: string;
-  expires_at: string | null;
+  expires_at: string;
   decided_by: string | null;
   decided_at: string | null;
   decision_reason: string | null;
@@ -123,6 +125,14 @@ export interface WorkflowRunControlRequestDto {
 
 export interface WorkflowApprovalDecisionRequestDto {
   decision: "approved" | "rejected";
+  expected_version: number;
+  reason?: string | null;
+}
+
+export type WorkflowRecoverAction = "reopen_approval" | "retry_step" | "cancel";
+
+export interface WorkflowRunRecoverRequestDto {
+  action: WorkflowRecoverAction;
   expected_version: number;
   reason?: string | null;
 }

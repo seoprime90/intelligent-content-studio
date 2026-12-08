@@ -239,11 +239,13 @@ class TenantPostgresCheckpointSaver(BaseCheckpointSaver[str]):
         cid = checkpoint["id"]
 
         _assert_safe_payload(checkpoint.get("channel_values", {}))
+        _assert_safe_payload(metadata)
         ck_type, ck_blob = self.serde.dumps_typed(checkpoint)
         meta_type, meta_blob = self.serde.dumps_typed(metadata)
-        if len(ck_blob) > MAX_CHECKPOINT_BYTES:
+        if len(ck_blob) + len(meta_blob) > MAX_CHECKPOINT_BYTES:
             raise ValueError(
-                f"Checkpoint payload {len(ck_blob)} bytes exceeds {MAX_CHECKPOINT_BYTES} limit."
+                f"Checkpoint+metadata payload {len(ck_blob) + len(meta_blob)} bytes exceeds "
+                f"{MAX_CHECKPOINT_BYTES} limit."
             )
 
         async with self._session_factory() as db:
@@ -309,6 +311,10 @@ class TenantPostgresCheckpointSaver(BaseCheckpointSaver[str]):
                 {"tid": self._tenant_id},
             )
             for idx, (channel, value) in enumerate(writes):
+                if str(channel).lower() in FORBIDDEN_KEYS:
+                    raise ValueError(
+                        f"Forbidden sensitive key '{channel}' in pending write channel."
+                    )
                 _assert_safe_payload(value)
                 w_type, w_blob = self.serde.dumps_typed(value)
                 if len(w_blob) > MAX_CHECKPOINT_BYTES:
@@ -553,7 +559,7 @@ async def test_langgraph_checkpointer_full_poc(
             )
             await db.commit()
 
-    # 5. Sensitive key & 64 KB payload rejection
+    # 5. Sensitive key & 64 KB payload rejection (channel_values, metadata, and pending writes)
     with pytest.raises(ValueError, match="Forbidden sensitive key"):
         await saver2.aput(
             cfg1,
@@ -568,6 +574,32 @@ async def test_langgraph_checkpointer_full_poc(
             {"source": "input", "step": 1, "parents": {}},
             {},
         )
+    with pytest.raises(ValueError, match="Forbidden sensitive key"):
+        await saver2.aput(
+            cfg1,
+            {
+                "v": 4,
+                "id": "ck-bad-meta",
+                "ts": "2026-12-08T00:00:00Z",
+                "channel_values": {"step_log": ["ok"]},
+                "channel_versions": {},
+                "versions_seen": {},
+            },
+            {"source": "loop", "step": 1, "parents": {}, "api_key": "leaked-key"},
+            {},
+        )
+    with pytest.raises(ValueError, match="Forbidden sensitive key"):
+        await saver2.aput_writes(
+            {"configurable": {"thread_id": f"{t1}:{r1}", "checkpoint_id": "ck-1"}},
+            [("ch", {"password": "leaked-password"})],
+            task_id="task-bad-val",
+        )
+    with pytest.raises(ValueError, match="Forbidden sensitive key"):
+        await saver2.aput_writes(
+            {"configurable": {"thread_id": f"{t1}:{r1}", "checkpoint_id": "ck-1"}},
+            [("token", "leaked-token")],
+            task_id="task-bad-ch",
+        )
     with pytest.raises(ValueError, match="exceeds"):
         await saver2.aput(
             cfg1,
@@ -580,6 +612,20 @@ async def test_langgraph_checkpointer_full_poc(
                 "versions_seen": {},
             },
             {"source": "input", "step": 1, "parents": {}},
+            {},
+        )
+    with pytest.raises(ValueError, match="exceeds"):
+        await saver2.aput(
+            cfg1,
+            {
+                "v": 4,
+                "id": "ck-big-meta",
+                "ts": "2026-12-08T00:00:00Z",
+                "channel_values": {"step_log": ["ok"]},
+                "channel_versions": {},
+                "versions_seen": {},
+            },
+            {"source": "input", "step": 1, "parents": {}, "note": "y" * 70_000},
             {},
         )
 
