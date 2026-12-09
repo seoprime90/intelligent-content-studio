@@ -96,7 +96,9 @@ def downgrade() -> None:
             END $$;
             """
         )
-        op.execute("DROP POLICY IF EXISTS tenant_settings_tenant_isolation ON tenant_settings;")
+        op.execute(
+            "DROP POLICY IF EXISTS tenant_settings_tenant_isolation ON tenant_settings;"
+        )
         op.execute("ALTER TABLE tenant_settings NO FORCE ROW LEVEL SECURITY;")
         op.execute("ALTER TABLE tenant_settings DISABLE ROW LEVEL SECURITY;")
 

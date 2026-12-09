@@ -54,7 +54,9 @@ def upgrade() -> None:
     )
     op.create_index("ix_content_projects_tenant_id", "content_projects", ["tenant_id"])
     op.create_index("ix_content_projects_site_id", "content_projects", ["site_id"])
-    op.create_index("ix_content_projects_tenant_site", "content_projects", ["tenant_id", "site_id"])
+    op.create_index(
+        "ix_content_projects_tenant_site", "content_projects", ["tenant_id", "site_id"]
+    )
 
     op.create_table(
         "content_project_keywords",
@@ -137,9 +139,7 @@ def upgrade() -> None:
     op.create_index("ix_content_briefs_tenant_id", "content_briefs", ["tenant_id"])
     op.create_index("ix_content_briefs_project_id", "content_briefs", ["project_id"])
     op.create_index("ix_content_briefs_site_id", "content_briefs", ["site_id"])
-    op.create_index(
-        "ix_content_briefs_tenant_project", "content_briefs", ["tenant_id", "project_id"]
-    )
+    op.create_index("ix_content_briefs_tenant_project", "content_briefs", ["tenant_id", "project_id"])
 
     for tbl in NEW_TENANT_TABLES:
         op.execute(f"ALTER TABLE {tbl} ENABLE ROW LEVEL SECURITY;")

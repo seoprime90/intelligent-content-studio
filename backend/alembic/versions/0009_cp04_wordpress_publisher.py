@@ -106,7 +106,9 @@ def upgrade() -> None:
         sa.Column("remote_modified_gmt", sa.String(length=64), nullable=True),
         sa.Column("wp_post_id", sa.String(length=64), nullable=False),
         sa.Column("wp_post_type", sa.String(length=64), nullable=False, server_default="post"),
-        sa.Column("requested_status", sa.String(length=32), nullable=False, server_default="draft"),
+        sa.Column(
+            "requested_status", sa.String(length=32), nullable=False, server_default="draft"
+        ),
         sa.Column("remote_status", sa.String(length=32), nullable=True),
         sa.Column("wp_edit_url", sa.String(length=1000), nullable=True),
         sa.Column("wp_preview_url", sa.String(length=1000), nullable=True),
@@ -184,7 +186,9 @@ def upgrade() -> None:
         sa.Column("seo_version", sa.Integer(), nullable=False),
         sa.Column("idempotency_key", sa.String(length=128), nullable=False),
         sa.Column("job_type", sa.String(length=32), nullable=False),
-        sa.Column("requested_status", sa.String(length=32), nullable=False, server_default="draft"),
+        sa.Column(
+            "requested_status", sa.String(length=32), nullable=False, server_default="draft"
+        ),
         sa.Column("status", sa.String(length=32), nullable=False, server_default="queued"),
         sa.Column("worker_id", sa.String(length=128), nullable=True),
         sa.Column("fencing_token", sa.BigInteger(), nullable=False, server_default="0"),
@@ -305,7 +309,9 @@ def upgrade() -> None:
     op.create_index(
         "ix_wordpress_sync_dispatch_tenant_id", "wordpress_sync_dispatch", ["tenant_id"]
     )
-    op.create_index("ix_wp_dispatch_due", "wordpress_sync_dispatch", ["status", "available_at"])
+    op.create_index(
+        "ix_wp_dispatch_due", "wordpress_sync_dispatch", ["status", "available_at"]
+    )
 
     # Enable and FORCE RLS on the 4 tenant-scoped tables only.
     for tbl in (
