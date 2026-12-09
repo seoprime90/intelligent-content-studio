@@ -359,7 +359,7 @@ class ArticleService:
         project = await self._projects.get_project_for_update(
             db, tenant_id=tenant_id, project_id=project_id
         )
-        article = await self._articles.get_article(
+        article = await self._articles.get_article_for_update(
             db, tenant_id=tenant_id, project_id=project.id, article_id=article_id
         )
         if article.status != "pending_approval":

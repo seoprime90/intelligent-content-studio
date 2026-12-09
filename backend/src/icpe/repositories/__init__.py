@@ -14,6 +14,7 @@ from icpe.repositories.keywords import KeywordRepository, normalize_keyword
 from icpe.repositories.projects import ContentProjectRepository
 from icpe.repositories.seo import SeoEnrichmentRepository, TrustedSourceRepository
 from icpe.repositories.sites import SiteRepository
+from icpe.repositories.workflows import WorkflowRepository
 from icpe.repositories.wp_capabilities import WordPressCapabilityRepository
 from icpe.repositories.wp_sync import WordPressSyncRepository
 
@@ -30,6 +31,7 @@ __all__ = [
     "SiteRepository",
     "TrustedSourceRepository",
     "ValidationConflictError",
+    "WorkflowRepository",
     "WordPressCapabilityRepository",
     "WordPressSyncRepository",
     "ensure_tenant",

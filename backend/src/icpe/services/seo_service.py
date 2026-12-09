@@ -764,10 +764,10 @@ class SeoEnrichmentService:
         project = await self._projects.get_project_for_update(
             db, tenant_id=tenant_id, project_id=project_id
         )
-        article = await self._articles.get_article(
+        article = await self._articles.get_article_for_update(
             db, tenant_id=tenant_id, project_id=project.id, article_id=article_id
         )
-        source = await self._seo.get_enrichment(
+        source = await self._seo.get_enrichment_for_update(
             db, tenant_id=tenant_id, project_id=project.id, article_id=article.id, seo_id=seo_id
         )
         trusted_sources = await self._sources.list_sources(
@@ -889,10 +889,10 @@ class SeoEnrichmentService:
         project = await self._projects.get_project_for_update(
             db, tenant_id=tenant_id, project_id=project_id
         )
-        article = await self._articles.get_article(
+        article = await self._articles.get_article_for_update(
             db, tenant_id=tenant_id, project_id=project.id, article_id=article_id
         )
-        source = await self._seo.get_enrichment(
+        source = await self._seo.get_enrichment_for_update(
             db, tenant_id=tenant_id, project_id=project.id, article_id=article.id, seo_id=seo_id
         )
         internal_links = _INTERNAL_LINKS_ADAPTER.validate_python(source.internal_links_json)
@@ -1030,10 +1030,10 @@ class SeoEnrichmentService:
         project = await self._projects.get_project_for_update(
             db, tenant_id=tenant_id, project_id=project_id
         )
-        article = await self._articles.get_article(
+        article = await self._articles.get_article_for_update(
             db, tenant_id=tenant_id, project_id=project.id, article_id=article_id
         )
-        item = await self._seo.get_enrichment(
+        item = await self._seo.get_enrichment_for_update(
             db, tenant_id=tenant_id, project_id=project.id, article_id=article.id, seo_id=seo_id
         )
         if item.status != "pending_approval":
