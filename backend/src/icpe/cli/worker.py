@@ -14,6 +14,7 @@ WORKER_NAMES: tuple[str, ...] = (
     "wp-media-sync",
     "media-process",
     "media-retention",
+    "workflow-coordinator",
     "all",
 )
 DEFAULT_DRAIN_TIMEOUT_SECONDS = 30.0
