@@ -198,6 +198,8 @@ def test_production_valid_config_and_vault_succeed(monkeypatch: pytest.MonkeyPat
         _env_file=None,
         icpe_env="production",
         icpe_auth_mode="bearer_jwt",
+        icpe_cors_origins="https://app.example.com",
+        redis_url="rediss://redis.internal:6380/0",
         icpe_credential_encryption_key=fernet_key,
         icpe_auth_database_url=auth_db_url,
         database_url=runtime_db_url,
@@ -217,6 +219,8 @@ def test_production_valid_config_and_vault_succeed(monkeypatch: pytest.MonkeyPat
 
     monkeypatch.setenv("ICPE_ENV", "production")
     monkeypatch.setenv("ICPE_AUTH_MODE", "bearer_jwt")
+    monkeypatch.setenv("ICPE_CORS_ORIGINS", "https://app.example.com")
+    monkeypatch.setenv("REDIS_URL", "rediss://redis.internal:6380/0")
     monkeypatch.setenv("ICPE_CREDENTIAL_ENCRYPTION_KEY", fernet_key)
     monkeypatch.setenv("ICPE_AUTH_DATABASE_URL", auth_db_url)
     monkeypatch.setenv("DATABASE_URL", runtime_db_url)
@@ -235,6 +239,8 @@ def test_production_valid_config_and_vault_succeed(monkeypatch: pytest.MonkeyPat
         monkeypatch.setenv("ICPE_ENV", "test")
         monkeypatch.setenv("ICPE_AUTH_MODE", "dev_header")
         for var in (
+            "ICPE_CORS_ORIGINS",
+            "REDIS_URL",
             "ICPE_CREDENTIAL_ENCRYPTION_KEY",
             "ICPE_AUTH_DATABASE_URL",
             "DATABASE_URL",
@@ -426,6 +432,122 @@ def test_production_config_rejects_missing_or_mismatched_ed25519_keys() -> None:
             icpe_jwt_verification_keys=mismatched_vkeys,
         )
     assert "PRIVATE KEY" not in str(exc_info.value)
+
+
+def _make_valid_prod_kwargs() -> dict[str, object]:
+    fernet_key = Fernet.generate_key().decode("utf-8")
+    kid, priv_pem, vkeys_json = _generate_ed25519_env()
+    return {
+        "_env_file": None,
+        "icpe_env": "production",
+        "icpe_auth_mode": "bearer_jwt",
+        "icpe_cors_origins": "https://app.example.com",
+        "redis_url": "rediss://redis.internal:6380/0",
+        "icpe_credential_encryption_key": fernet_key,
+        "icpe_auth_database_url": (
+            "postgresql+asyncpg://icpe_auth_login:strong-prod-pass-123@db:5432/icpe_prod"
+        ),
+        "database_url": (
+            "postgresql+asyncpg://icpe_app_runtime:strong-runtime-pass-456@db:5432/icpe_prod"
+        ),
+        "icpe_jwt_active_kid": kid,
+        "icpe_jwt_private_key_pem": priv_pem,
+        "icpe_jwt_verification_keys": vkeys_json,
+        "minio_endpoint": "minio.internal:9000",
+        "minio_use_ssl": True,
+        "minio_access_key": "prod-minio-access-key",
+        "minio_secret_key": "prod-minio-secret-key-123",
+    }
+
+
+@pytest.mark.parametrize(
+    "bad_cors",
+    [
+        "",
+        "   ",
+        "*",
+        "https://*.example.com",
+        "http://app.example.com",
+        "https://app.example.com,http://other.example.com",
+        "https://app.example.com/subpath",
+        "https://app.example.com?q=1",
+        "https://user@app.example.com",
+        "https://user:pass@app.example.com",
+        "https://@app.example.com",
+    ],
+)
+def test_production_config_rejects_invalid_or_insecure_cors(bad_cors: str) -> None:
+    kwargs = _make_valid_prod_kwargs()
+    kwargs["icpe_cors_origins"] = bad_cors
+    with pytest.raises(ValidationError, match="ICPE_CORS_ORIGINS"):
+        Settings(**kwargs)  # type: ignore[arg-type]
+
+
+def test_production_config_accepts_explicit_https_cors_origins() -> None:
+    kwargs = _make_valid_prod_kwargs()
+    kwargs["icpe_cors_origins"] = "https://app.example.com, https://admin.example.com:8443"
+    s = Settings(**kwargs)  # type: ignore[arg-type]
+    assert s.cors_origins_list == [
+        "https://app.example.com",
+        "https://admin.example.com:8443",
+    ]
+
+
+@pytest.mark.parametrize(
+    "bad_redis",
+    [
+        "",
+        "redis://localhost:6380/0",
+        "redis://127.0.0.1:6379/0",
+        "redis://10.0.0.15:6379/0",
+        "redis://redis.internal:6380/0",
+        "http://redis.internal:6380",
+        "rediss://",
+        "rediss://redis.internal:/0",
+        "rediss://redis.internal:0/0",
+        "rediss://redis.internal:-1/0",
+        "rediss://redis.internal:65536/0",
+        "rediss://redis.internal:abc/0",
+    ],
+)
+def test_production_config_rejects_plaintext_or_invalid_redis_url(bad_redis: str) -> None:
+    kwargs = _make_valid_prod_kwargs()
+    kwargs["redis_url"] = bad_redis
+    with pytest.raises(ValidationError, match="REDIS_URL"):
+        Settings(**kwargs)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    "valid_redis",
+    [
+        "rediss://redis.internal/0",
+        "rediss://redis.internal:6380/0",
+        "rediss://:prod-redis-pass@redis.internal:6380/0",
+    ],
+)
+def test_production_config_accepts_valid_rediss_url(valid_redis: str) -> None:
+    kwargs = _make_valid_prod_kwargs()
+    kwargs["redis_url"] = valid_redis
+    s = Settings(**kwargs)  # type: ignore[arg-type]
+    assert s.redis_url == valid_redis
+
+
+def test_dev_and_test_preserve_plaintext_redis_and_local_cors_defaults() -> None:
+    dev_settings = Settings(
+        _env_file=None,
+        icpe_env="development",
+        icpe_cors_origins="",
+        redis_url="redis://localhost:6380/0",
+    )
+    assert dev_settings.redis_url == "redis://localhost:6380/0"
+
+    test_settings = Settings(
+        _env_file=None,
+        icpe_env="test",
+        icpe_cors_origins="http://localhost:3000",
+        redis_url="redis://localhost:6380/0",
+    )
+    assert test_settings.cors_origins_list == ["http://localhost:3000"]
 
 
 # ---------------------------------------------------------------------------
