@@ -55,6 +55,24 @@ class ArticleRepository:
             raise EntityNotFoundError(f"Article '{article_id}' not found in project '{project_id}'")
         return article
 
+    async def get_article_for_update(
+        self, session: AsyncSession, *, tenant_id: str, project_id: str, article_id: str
+    ) -> Article:
+        res = await session.execute(
+            select(Article)
+            .where(
+                Article.id == article_id,
+                Article.project_id == project_id,
+                Article.tenant_id == tenant_id,
+            )
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        article = res.scalar_one_or_none()
+        if article is None:
+            raise EntityNotFoundError(f"Article '{article_id}' not found in project '{project_id}'")
+        return article
+
     async def create_article(
         self,
         session: AsyncSession,

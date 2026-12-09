@@ -154,6 +154,33 @@ class SeoEnrichmentRepository:
             )
         return item
 
+    async def get_enrichment_for_update(
+        self,
+        session: AsyncSession,
+        *,
+        tenant_id: str,
+        project_id: str,
+        article_id: str,
+        seo_id: str,
+    ) -> ArticleSeoEnrichment:
+        res = await session.execute(
+            select(ArticleSeoEnrichment)
+            .where(
+                ArticleSeoEnrichment.id == seo_id,
+                ArticleSeoEnrichment.article_id == article_id,
+                ArticleSeoEnrichment.project_id == project_id,
+                ArticleSeoEnrichment.tenant_id == tenant_id,
+            )
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        item = res.scalar_one_or_none()
+        if item is None:
+            raise EntityNotFoundError(
+                f"ArticleSeoEnrichment '{seo_id}' not found for article '{article_id}'"
+            )
+        return item
+
     async def get_ready_enrichment(
         self, session: AsyncSession, *, tenant_id: str, article_id: str
     ) -> ArticleSeoEnrichment | None:

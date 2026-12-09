@@ -7,7 +7,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from icpe.db.base import utcnow
 from icpe.db.models import Recommendation
-from icpe.repositories.base import EntityNotFoundError
+from icpe.repositories.base import EntityNotFoundError, ValidationConflictError
 
 
 class ApprovalService:
@@ -23,15 +23,23 @@ class ApprovalService:
         actor: str,
     ) -> Recommendation:
         res = await session.execute(
-            select(Recommendation).where(
+            select(Recommendation)
+            .where(
                 Recommendation.id == recommendation_id,
                 Recommendation.tenant_id == tenant_id,
                 Recommendation.site_id == site_id,
             )
+            .with_for_update()
+            .execution_options(populate_existing=True)
         )
         rec = res.scalar_one_or_none()
         if rec is None:
             raise EntityNotFoundError(f"Recommendation '{recommendation_id}' not found")
+        if rec.approval_status != "pending":
+            raise ValidationConflictError(
+                "Recommendation must be in 'pending' before decision "
+                f"(current: '{rec.approval_status}')"
+            )
 
         rec.approval_status = decision
         rec.approved_by = actor

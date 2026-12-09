@@ -7,6 +7,8 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from icpe.schemas.seo import LinkDecisionItem
+
 WorkflowRunStatus = Literal[
     "queued",
     "running",
@@ -178,6 +180,7 @@ class WorkflowApprovalDecisionRequest(BaseModel):
     decision: Literal["approved", "rejected"]
     expected_version: int = Field(ge=1)
     reason: str | None = Field(default=None, max_length=500)
+    link_decisions: list[LinkDecisionItem] | None = None
 
 
 class WorkflowRunRecoverRequest(BaseModel):

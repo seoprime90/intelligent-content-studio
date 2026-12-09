@@ -323,8 +323,10 @@ class ContentProjectService:
         note: str | None,
         actor: str,
     ) -> ContentBrief:
-        project = await self._projects.get_project(db, tenant_id=tenant_id, project_id=project_id)
-        brief = await self._projects.get_brief(
+        project = await self._projects.get_project_for_update(
+            db, tenant_id=tenant_id, project_id=project_id
+        )
+        brief = await self._projects.get_brief_for_update(
             db, tenant_id=tenant_id, project_id=project.id, brief_id=brief_id
         )
         if brief.status != "pending_approval":

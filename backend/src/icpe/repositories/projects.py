@@ -185,6 +185,26 @@ class ContentProjectRepository:
             )
         return brief
 
+    async def get_brief_for_update(
+        self, session: AsyncSession, *, tenant_id: str, project_id: str, brief_id: str
+    ) -> ContentBrief:
+        res = await session.execute(
+            select(ContentBrief)
+            .where(
+                ContentBrief.id == brief_id,
+                ContentBrief.project_id == project_id,
+                ContentBrief.tenant_id == tenant_id,
+            )
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        brief = res.scalar_one_or_none()
+        if brief is None:
+            raise EntityNotFoundError(
+                f"ContentBrief '{brief_id}' not found in project '{project_id}'"
+            )
+        return brief
+
     async def create_brief(
         self,
         session: AsyncSession,

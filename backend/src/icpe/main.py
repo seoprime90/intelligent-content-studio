@@ -11,6 +11,7 @@ from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from sqlalchemy.exc import DBAPIError
 
 from icpe.api.router import api_v1_router
 from icpe.config import get_settings
@@ -125,6 +126,19 @@ def create_app() -> FastAPI:
     @app.exception_handler(ValidationConflictError)
     async def conflict_handler(_req: Request, exc: ValidationConflictError) -> JSONResponse:
         return JSONResponse(status_code=status.HTTP_409_CONFLICT, content={"detail": str(exc)})
+
+    @app.exception_handler(DBAPIError)
+    async def dbapi_lock_conflict_handler(_req: Request, exc: DBAPIError) -> JSONResponse:
+        sqlstate = getattr(exc.orig, "sqlstate", None) or getattr(exc.orig, "pgcode", None)
+        if sqlstate in ("55P03", "40P01"):
+            return JSONResponse(
+                status_code=status.HTTP_409_CONFLICT,
+                content={
+                    "detail": "Concurrent workflow or domain lock conflict; please retry.",
+                    "code": "lock_conflict" if sqlstate == "55P03" else "deadlock_conflict",
+                },
+            )
+        raise exc
 
     @app.exception_handler(PasswordChangeRequiredError)
     async def password_change_required_handler(
