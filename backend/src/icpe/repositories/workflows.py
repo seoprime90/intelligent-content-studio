@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 
-from sqlalchemy import select, text
+from sqlalchemy import and_, or_, select, text, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -563,3 +563,311 @@ class WorkflowRepository:
             .order_by(WorkflowApprovalRequest.requested_at.asc(), WorkflowApprovalRequest.id.asc())
         )
         return list(res.scalars().all())
+
+    async def fetch_due_dispatch_candidates(
+        self,
+        session: AsyncSession,
+        *,
+        now: datetime | None = None,
+        limit: int = 25,
+    ) -> list[tuple[str, str]]:
+        """Read global non-sensitive `workflow_dispatch` for due `(run_id, tenant_id)` pairs."""
+        current = now or utcnow()
+        res = await session.execute(
+            select(WorkflowDispatch.run_id, WorkflowDispatch.tenant_id)
+            .where(
+                or_(
+                    and_(
+                        WorkflowDispatch.status == "queued",
+                        WorkflowDispatch.available_at <= current,
+                    ),
+                    and_(
+                        WorkflowDispatch.status == "claimed",
+                        WorkflowDispatch.lease_expires_at.is_not(None),
+                        WorkflowDispatch.lease_expires_at <= current,
+                    ),
+                )
+            )
+            .order_by(WorkflowDispatch.available_at.asc(), WorkflowDispatch.run_id.asc())
+            .limit(limit)
+        )
+        return [(str(r[0]), str(r[1])) for r in res.all()]
+
+    async def list_active_dispatch_tenants(
+        self,
+        session: AsyncSession,
+        *,
+        limit: int = 100,
+    ) -> list[str]:
+        """List distinct tenant IDs present in global `workflow_dispatch` for reconciliation."""
+        res = await session.execute(
+            select(WorkflowDispatch.tenant_id)
+            .where(WorkflowDispatch.status.in_(("queued", "claimed", "parked")))
+            .distinct()
+            .limit(limit)
+        )
+        return [str(row[0]) for row in res.all()]
+
+    async def fetch_stale_dispatch_candidates(
+        self,
+        session: AsyncSession,
+        *,
+        now: datetime | None = None,
+        limit: int = 25,
+    ) -> list[tuple[str, str]]:
+        current = now or utcnow()
+        res = await session.execute(
+            select(WorkflowDispatch.run_id, WorkflowDispatch.tenant_id)
+            .where(
+                WorkflowDispatch.status == "claimed",
+                WorkflowDispatch.lease_expires_at.is_not(None),
+                WorkflowDispatch.lease_expires_at <= current,
+            )
+            .order_by(WorkflowDispatch.lease_expires_at.asc())
+            .limit(limit)
+        )
+        return [(str(r[0]), str(r[1])) for r in res.all()]
+
+    async def claim_run_for_tenant(
+        self,
+        session: AsyncSession,
+        *,
+        tenant_id: str,
+        run_id: str,
+        worker_id: str,
+        lease_seconds: int = 120,
+        now: datetime | None = None,
+    ) -> WorkflowRun | None:
+        """Atomically claim a due workflow run with `FOR UPDATE SKIP LOCKED` and fencing."""
+        current = now or utcnow()
+        lease_until = current + timedelta(seconds=lease_seconds)
+
+        res = await session.execute(
+            select(WorkflowRun)
+            .where(
+                WorkflowRun.id == run_id,
+                WorkflowRun.tenant_id == tenant_id,
+                or_(
+                    WorkflowRun.status.in_(("queued", "retry_scheduled")),
+                    and_(
+                        WorkflowRun.status == "running",
+                        WorkflowRun.lease_expires_at.is_not(None),
+                        WorkflowRun.lease_expires_at <= current,
+                    ),
+                ),
+            )
+            .with_for_update(skip_locked=True)
+            .execution_options(populate_existing=True)
+        )
+        run = res.scalar_one_or_none()
+        if run is None:
+            return None
+
+        run.status = "running"
+        run.worker_id = worker_id
+        run.fencing_token += 1
+        run.lease_expires_at = lease_until
+        run.version += 1
+        if run.started_at is None:
+            run.started_at = current
+
+        dispatch = await self.get_dispatch_for_update(session, tenant_id=tenant_id, run_id=run.id)
+        if dispatch is not None:
+            dispatch.status = "claimed"
+            dispatch.lease_expires_at = lease_until
+
+        await session.flush()
+        return run
+
+    async def renew_lease(
+        self,
+        session: AsyncSession,
+        *,
+        tenant_id: str,
+        run_id: str,
+        worker_id: str,
+        fencing_token: int,
+        lease_seconds: int = 120,
+        now: datetime | None = None,
+    ) -> bool:
+        """Renew lease only if `worker_id` and `fencing_token` still own the run."""
+        current = now or utcnow()
+        lease_until = current + timedelta(seconds=lease_seconds)
+
+        res = await session.execute(
+            update(WorkflowRun)
+            .where(
+                WorkflowRun.id == run_id,
+                WorkflowRun.tenant_id == tenant_id,
+                WorkflowRun.worker_id == worker_id,
+                WorkflowRun.fencing_token == fencing_token,
+                WorkflowRun.status == "running",
+            )
+            .values(lease_expires_at=lease_until)
+        )
+        if (res.rowcount or 0) == 0:  # type: ignore[attr-defined]
+            return False
+
+        await session.execute(
+            update(WorkflowDispatch)
+            .where(
+                WorkflowDispatch.run_id == run_id,
+                WorkflowDispatch.tenant_id == tenant_id,
+                WorkflowDispatch.status == "claimed",
+            )
+            .values(lease_expires_at=lease_until)
+        )
+        await session.flush()
+        return True
+
+    async def fenced_update_run(
+        self,
+        session: AsyncSession,
+        *,
+        tenant_id: str,
+        run_id: str,
+        worker_id: str,
+        fencing_token: int,
+        status: str,
+        current_step_key: str | None = None,
+        error_code: str | None = None,
+        error_message: str | None = None,
+        attempt_count: int | None = None,
+        next_retry_at: datetime | None = None,
+        finished_at: datetime | None = None,
+        release_lease: bool = False,
+        dispatch_status: str | None = None,
+        dispatch_available_at: datetime | None = None,
+    ) -> bool:
+        """Update canonical `workflow_runs` row iff `(worker_id, fencing_token)` still match."""
+        values: dict[str, Any] = {
+            "status": status,
+            "version": WorkflowRun.version + 1,
+        }
+        if current_step_key is not None:
+            values["current_step_key"] = current_step_key
+        if error_code is not None:
+            values["error_code"] = error_code
+        if error_message is not None:
+            values["error_message"] = error_message
+        if attempt_count is not None:
+            values["attempt_count"] = attempt_count
+        if next_retry_at is not None:
+            values["next_retry_at"] = next_retry_at
+        if finished_at is not None:
+            values["finished_at"] = finished_at
+        if release_lease:
+            values["worker_id"] = None
+            values["lease_expires_at"] = None
+
+        res = await session.execute(
+            update(WorkflowRun)
+            .where(
+                WorkflowRun.id == run_id,
+                WorkflowRun.tenant_id == tenant_id,
+                WorkflowRun.worker_id == worker_id,
+                WorkflowRun.fencing_token == fencing_token,
+            )
+            .values(**values)
+        )
+        if (res.rowcount or 0) == 0:  # type: ignore[attr-defined]
+            return False
+
+        if dispatch_status is not None:
+            dispatch_vals: dict[str, Any] = {
+                "status": dispatch_status,
+                "lease_expires_at": None if release_lease else WorkflowDispatch.lease_expires_at,
+            }
+            if dispatch_available_at is not None:
+                dispatch_vals["available_at"] = dispatch_available_at
+            await session.execute(
+                update(WorkflowDispatch)
+                .where(
+                    WorkflowDispatch.run_id == run_id,
+                    WorkflowDispatch.tenant_id == tenant_id,
+                )
+                .values(**dispatch_vals)
+            )
+        await session.flush()
+        return True
+
+    async def reconcile_expired_lease_for_tenant(
+        self,
+        session: AsyncSession,
+        *,
+        tenant_id: str,
+        run_id: str,
+        max_retries: int = 3,
+        now: datetime | None = None,
+    ) -> str | None:
+        """Reconcile an expired worker lease in tenant scope.
+
+        Ambiguous external writes (`wp_draft_create`) transition to `requires_attention`
+        rather than blindly retrying.
+        """
+        current = now or utcnow()
+        res = await session.execute(
+            select(WorkflowRun)
+            .where(
+                WorkflowRun.id == run_id,
+                WorkflowRun.tenant_id == tenant_id,
+                WorkflowRun.status == "running",
+                WorkflowRun.lease_expires_at.is_not(None),
+                WorkflowRun.lease_expires_at <= current,
+            )
+            .with_for_update(skip_locked=True)
+            .execution_options(populate_existing=True)
+        )
+        run = res.scalar_one_or_none()
+        if run is None:
+            return None
+
+        dispatch = await self.get_dispatch_for_update(session, tenant_id=tenant_id, run_id=run.id)
+
+        if run.current_step_key == "wp_draft_create":
+            run.status = "requires_attention"
+            run.error_code = "ambiguous_external_write"
+            run.error_message = "Worker lease expired during external WordPress draft creation."
+            run.worker_id = None
+            run.lease_expires_at = None
+            run.version += 1
+            if dispatch is not None:
+                dispatch.status = "parked"
+                dispatch.lease_expires_at = None
+        elif run.attempt_count < max_retries:
+            run.attempt_count += 1
+            backoff_s = min(300, 5 * (2 ** (run.attempt_count - 1)))
+            retry_at = current + timedelta(seconds=backoff_s)
+            run.status = "retry_scheduled"
+            run.error_code = "lease_expired"
+            run.next_retry_at = retry_at
+            run.worker_id = None
+            run.lease_expires_at = None
+            run.version += 1
+            if dispatch is not None:
+                dispatch.status = "queued"
+                dispatch.available_at = retry_at
+                dispatch.lease_expires_at = None
+        else:
+            run.status = "failed"
+            run.error_code = "max_retries_exceeded"
+            run.finished_at = current
+            run.worker_id = None
+            run.lease_expires_at = None
+            run.version += 1
+            if dispatch is not None:
+                dispatch.status = "failed"
+                dispatch.lease_expires_at = None
+
+        await self.append_event(
+            session,
+            tenant_id=tenant_id,
+            run_id=run.id,
+            step_key=run.current_step_key,
+            event_type="workflow.lease.reconciled",
+            actor_type="system",
+            actor_id=None,
+            details_json={"new_status": run.status, "attempt_count": run.attempt_count},
+        )
+        await session.flush()
+        return run.status

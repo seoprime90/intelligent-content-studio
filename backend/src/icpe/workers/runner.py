@@ -20,17 +20,26 @@ from icpe.workers.health import (
     check_postgres_ready,
     check_storage_ready,
 )
+from icpe.workers.workflow_coordinator import WorkflowCoordinatorWorker
 from icpe.workers.wp_media_sync_worker import WordPressMediaSyncWorker
 from icpe.workers.wp_sync_worker import WordPressSyncWorker
 
 logger = logging.getLogger(__name__)
 
-WorkerName = Literal["wp-sync", "wp-media-sync", "media-process", "media-retention", "all"]
+WorkerName = Literal[
+    "wp-sync",
+    "wp-media-sync",
+    "media-process",
+    "media-retention",
+    "workflow-coordinator",
+    "all",
+]
 WORKER_NAMES: tuple[WorkerName, ...] = (
     "wp-sync",
     "wp-media-sync",
     "media-process",
     "media-retention",
+    "workflow-coordinator",
     "all",
 )
 MEDIA_WORKERS: frozenset[str] = frozenset(
@@ -123,7 +132,13 @@ class WorkerRunner:
     def _build_workers(self) -> list[tuple[str, _ManagedWorker, Callable[[], None]]]:
         names: list[str]
         if self.worker_name == "all":
-            names = ["wp-sync", "wp-media-sync", "media-process", "media-retention"]
+            names = [
+                "wp-sync",
+                "wp-media-sync",
+                "media-process",
+                "media-retention",
+                "workflow-coordinator",
+            ]
         else:
             names = [self.worker_name]
 
@@ -221,6 +236,32 @@ class WorkerRunner:
                     else 300.0
                 )
                 built.append((name, _SweeperAdapter(sweeper, poll_s), sweeper.stop))
+            elif name == "workflow-coordinator":
+                coord = WorkflowCoordinatorWorker(
+                    settings=self._settings,
+                    session_factory=self._session_factory,
+                    poll_interval_seconds=(
+                        self._poll_interval_seconds
+                        if self._poll_interval_seconds is not None
+                        else 15.0
+                    ),
+                )
+
+                class _WorkflowCoordAdapter:
+                    def __init__(self, worker: WorkflowCoordinatorWorker, drain_s: float) -> None:
+                        self._worker = worker
+                        self._drain_s = drain_s
+
+                    async def run_forever(self) -> None:
+                        await self._worker.run_forever(drain_timeout_seconds=self._drain_s)
+
+                built.append(
+                    (
+                        name,
+                        _WorkflowCoordAdapter(coord, worker_drain_timeout),
+                        coord.request_shutdown,
+                    )
+                )
         return built
 
     def request_shutdown(self) -> None:
