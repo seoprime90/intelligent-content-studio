@@ -16,6 +16,8 @@ from icpe.api.deps import (
     get_workflow_approval_service,
     get_workflow_wakeup_bus,
 )
+from icpe.api.v1.workflows import execute_with_optional_workflow_sync
+from icpe.config import Settings, get_settings
 from icpe.db.models import Article
 from icpe.repositories import ArticleRepository, ContentProjectRepository
 from icpe.schemas.articles import (
@@ -189,45 +191,32 @@ async def decide_article(
     body: ArticleDecisionRequest,
     ctx: Annotated[TenantContext, Depends(require_roles(*EDITOR_ROLES))],
     db: Annotated[AsyncSession, Depends(get_tenant_db)],
+    settings: Annotated[Settings, Depends(get_settings)],
     svc: Annotated[ArticleService, Depends(get_article_service)],
     wf_approval_svc: Annotated[WorkflowApprovalService, Depends(get_workflow_approval_service)],
     wakeup_bus: Annotated[WordPressWakeupBus, Depends(get_workflow_wakeup_bus)],
 ) -> ArticleRead:
-    prep = await wf_approval_svc.prepare_domain_decision_sync(
-        db,
+    article = await execute_with_optional_workflow_sync(
+        db=db,
+        settings=settings,
+        wf_approval_svc=wf_approval_svc,
+        wakeup_bus=wakeup_bus,
         tenant_id=ctx.tenant_id,
         target_type="article",
         target_id=article_id,
         project_id=project_id,
-        actor_role=ctx.role,
-    )
-    if prep.mode == "expired":
-        await db.commit()
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail={
-                "code": "approval_expired",
-                "message": "Correlated workflow approval has expired.",
-            },
-        )
-    article = await svc.decide_article(
-        db,
-        tenant_id=ctx.tenant_id,
-        project_id=project_id,
-        article_id=article_id,
-        decision=body.decision,
-        note=body.note,
         actor=ctx.actor,
-    )
-    sync_res = await wf_approval_svc.apply_domain_decision_sync(
-        db,
-        prep,
-        tenant_id=ctx.tenant_id,
+        actor_role=ctx.role,
         decision=body.decision,
         reason=body.note,
-        actor=ctx.actor,
+        domain_call=lambda: svc.decide_article(
+            db,
+            tenant_id=ctx.tenant_id,
+            project_id=project_id,
+            article_id=article_id,
+            decision=body.decision,
+            note=body.note,
+            actor=ctx.actor,
+        ),
     )
-    await db.commit()
-    if sync_res is not None and sync_res.should_wakeup:
-        await wakeup_bus.publish_wakeup(job_id=sync_res.run.id, tenant_id=ctx.tenant_id)
     return _to_article_read(article)

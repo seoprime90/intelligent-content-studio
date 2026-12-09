@@ -19,6 +19,8 @@ from icpe.api.deps import (
     get_workflow_approval_service,
     get_workflow_wakeup_bus,
 )
+from icpe.api.v1.workflows import execute_with_optional_workflow_sync
+from icpe.config import Settings, get_settings
 from icpe.db.models import ArticleSeoEnrichment, TrustedExternalSource
 from icpe.repositories import (
     ArticleRepository,
@@ -332,49 +334,36 @@ async def decide_seo_links(
     body: SeoLinkDecisionsRequest,
     ctx: Annotated[TenantContext, Depends(require_roles(*EDITOR_ROLES))],
     db: Annotated[AsyncSession, Depends(get_tenant_db)],
+    settings: Annotated[Settings, Depends(get_settings)],
     svc: Annotated[SeoEnrichmentService, Depends(get_seo_enrichment_service)],
     wf_approval_svc: Annotated[WorkflowApprovalService, Depends(get_workflow_approval_service)],
     wakeup_bus: Annotated[WordPressWakeupBus, Depends(get_workflow_wakeup_bus)],
 ) -> ArticleSeoEnrichmentRead:
-    prep = await wf_approval_svc.prepare_domain_decision_sync(
-        db,
+    item = await execute_with_optional_workflow_sync(
+        db=db,
+        settings=settings,
+        wf_approval_svc=wf_approval_svc,
+        wakeup_bus=wakeup_bus,
         tenant_id=ctx.tenant_id,
         target_type="seo_links",
         target_id=seo_id,
         project_id=project_id,
         article_id=article_id,
-        actor_role=ctx.role,
-    )
-    if prep.mode == "expired":
-        await db.commit()
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail={
-                "code": "approval_expired",
-                "message": "Correlated workflow approval has expired.",
-            },
-        )
-    item = await svc.decide_links(
-        db,
-        tenant_id=ctx.tenant_id,
-        project_id=project_id,
-        article_id=article_id,
-        seo_id=seo_id,
-        decisions=body.decisions,
         actor=ctx.actor,
-    )
-    sync_res = await wf_approval_svc.apply_domain_decision_sync(
-        db,
-        prep,
-        tenant_id=ctx.tenant_id,
+        actor_role=ctx.role,
         decision="approved",
         reason=None,
-        actor=ctx.actor,
-        output_ref_json={"seo_enrichment_id": item.id, "seo_version": item.version},
+        domain_call=lambda: svc.decide_links(
+            db,
+            tenant_id=ctx.tenant_id,
+            project_id=project_id,
+            article_id=article_id,
+            seo_id=seo_id,
+            decisions=body.decisions,
+            actor=ctx.actor,
+        ),
+        output_ref_fn=lambda res: {"seo_enrichment_id": res.id, "seo_version": res.version},
     )
-    await db.commit()
-    if sync_res is not None and sync_res.should_wakeup:
-        await wakeup_bus.publish_wakeup(job_id=sync_res.run.id, tenant_id=ctx.tenant_id)
     return _to_seo_read(item)
 
 
@@ -425,49 +414,36 @@ async def decide_seo_enrichment(
     body: SeoDecisionRequest,
     ctx: Annotated[TenantContext, Depends(require_roles(*EDITOR_ROLES))],
     db: Annotated[AsyncSession, Depends(get_tenant_db)],
+    settings: Annotated[Settings, Depends(get_settings)],
     svc: Annotated[SeoEnrichmentService, Depends(get_seo_enrichment_service)],
     wf_approval_svc: Annotated[WorkflowApprovalService, Depends(get_workflow_approval_service)],
     wakeup_bus: Annotated[WordPressWakeupBus, Depends(get_workflow_wakeup_bus)],
 ) -> ArticleSeoEnrichmentRead:
-    prep = await wf_approval_svc.prepare_domain_decision_sync(
-        db,
+    item = await execute_with_optional_workflow_sync(
+        db=db,
+        settings=settings,
+        wf_approval_svc=wf_approval_svc,
+        wakeup_bus=wakeup_bus,
         tenant_id=ctx.tenant_id,
         target_type="seo_enrichment",
         target_id=seo_id,
         project_id=project_id,
         article_id=article_id,
-        actor_role=ctx.role,
-    )
-    if prep.mode == "expired":
-        await db.commit()
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail={
-                "code": "approval_expired",
-                "message": "Correlated workflow approval has expired.",
-            },
-        )
-    item = await svc.decide_enrichment(
-        db,
-        tenant_id=ctx.tenant_id,
-        project_id=project_id,
-        article_id=article_id,
-        seo_id=seo_id,
-        decision=body.decision,
-        note=body.note,
         actor=ctx.actor,
-    )
-    sync_res = await wf_approval_svc.apply_domain_decision_sync(
-        db,
-        prep,
-        tenant_id=ctx.tenant_id,
+        actor_role=ctx.role,
         decision=body.decision,
         reason=body.note,
-        actor=ctx.actor,
+        domain_call=lambda: svc.decide_enrichment(
+            db,
+            tenant_id=ctx.tenant_id,
+            project_id=project_id,
+            article_id=article_id,
+            seo_id=seo_id,
+            decision=body.decision,
+            note=body.note,
+            actor=ctx.actor,
+        ),
     )
-    await db.commit()
-    if sync_res is not None and sync_res.should_wakeup:
-        await wakeup_bus.publish_wakeup(job_id=sync_res.run.id, tenant_id=ctx.tenant_id)
     return _to_seo_read(item)
 
 

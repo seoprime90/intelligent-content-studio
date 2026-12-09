@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from typing import Annotated
+from collections.abc import Awaitable, Callable
+from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -296,3 +297,62 @@ async def decide_workflow_approval(
     if res.should_wakeup:
         await wakeup_bus.publish_wakeup(job_id=res.run.id, tenant_id=ctx.tenant_id)
     return WorkflowApprovalRequestRead.model_validate(res.approval)
+
+
+async def execute_with_optional_workflow_sync[T](
+    *,
+    db: AsyncSession,
+    settings: Settings,
+    wf_approval_svc: WorkflowApprovalService,
+    wakeup_bus: WordPressWakeupBus,
+    tenant_id: str,
+    target_type: str,
+    target_id: str,
+    actor: str,
+    actor_role: str,
+    decision: Literal["approved", "rejected"],
+    reason: str | None,
+    domain_call: Callable[[], Awaitable[T]],
+    project_id: str | None = None,
+    article_id: str | None = None,
+    output_ref_fn: Callable[[T], dict[str, Any]] | None = None,
+) -> T:
+    """Execute a domain decision with optional two-phase workflow sync when enabled."""
+    if not settings.cp07_workflows_enabled:
+        result = await domain_call()
+        await db.commit()
+        return result
+
+    prep = await wf_approval_svc.prepare_domain_decision_sync(
+        db,
+        tenant_id=tenant_id,
+        target_type=target_type,
+        target_id=target_id,
+        project_id=project_id,
+        article_id=article_id,
+        actor_role=actor_role,
+    )
+    if prep.mode == "expired":
+        await db.commit()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={
+                "code": "approval_expired",
+                "message": "Correlated workflow approval has expired.",
+            },
+        )
+    result = await domain_call()
+    output_ref = output_ref_fn(result) if output_ref_fn is not None else None
+    sync_res = await wf_approval_svc.apply_domain_decision_sync(
+        db,
+        prep,
+        tenant_id=tenant_id,
+        decision=decision,
+        reason=reason,
+        actor=actor,
+        output_ref_json=output_ref,
+    )
+    await db.commit()
+    if sync_res is not None and sync_res.should_wakeup:
+        await wakeup_bus.publish_wakeup(job_id=sync_res.run.id, tenant_id=tenant_id)
+    return result

@@ -13,8 +13,7 @@ from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from icpe.api.deps import get_workflow_wakeup_bus
-from icpe.api.v1.workflows import require_workflows_enabled
-from icpe.config import get_settings
+from icpe.config import Settings, get_settings
 from icpe.db.models import (
     Article,
     ArticleSeoEnrichment,
@@ -35,7 +34,7 @@ from icpe.security import TenantContext
 from icpe.security.auth import get_authoritative_tenant_context, get_tenant_context
 
 
-def _install_role_headers(api_client: AsyncClient) -> None:
+def _install_role_headers(api_client: AsyncClient, *, workflows_enabled: bool = True) -> None:
     app = api_client._transport.app  # type: ignore[attr-defined]
 
     async def _role_ctx(
@@ -50,9 +49,12 @@ def _install_role_headers(api_client: AsyncClient) -> None:
             user_id=x_dev_user,
         )
 
+    def _override_settings() -> Settings:
+        return get_settings().model_copy(update={"cp07_workflows_enabled": workflows_enabled})
+
     app.dependency_overrides[get_tenant_context] = _role_ctx
     app.dependency_overrides[get_authoritative_tenant_context] = _role_ctx
-    app.dependency_overrides[require_workflows_enabled] = lambda: None
+    app.dependency_overrides[get_settings] = _override_settings
 
 
 class _SpyWakeupBus:
@@ -287,10 +289,7 @@ async def test_feature_flag_disabled_by_default_and_unauthenticated_rejected(
     resp = await api_client.get("/api/v1/workflows")
     assert resp.status_code in (401, 403, 404)
 
-    _install_role_headers(api_client)
-    # Restore default flag check to verify 404 when disabled
-    app = api_client._transport.app  # type: ignore[attr-defined]
-    app.dependency_overrides.pop(require_workflows_enabled, None)
+    _install_role_headers(api_client, workflows_enabled=False)
     resp_disabled = await api_client.get(
         "/api/v1/workflows",
         headers={"X-Tenant-Id": "ten_a", "X-Role": "owner"},
@@ -626,3 +625,65 @@ async def test_pause_resume_cancel_recover_and_lock_conflict_409(
     )
     assert r_lock.status_code == 409
     assert r_lock.json()["code"] == "lock_conflict"
+
+
+@pytest.mark.asyncio
+async def test_legacy_domain_decide_ignores_workflow_sync_and_wakeup_when_flag_disabled(
+    api_client: AsyncClient, db_session: AsyncSession
+) -> None:
+    await _seed_workflow_fixtures(db_session, with_second_approval=False)
+    db_session.add(
+        ContentBrief(
+            id="brf_standalone_off",
+            tenant_id="ten_a",
+            project_id="proj_1",
+            site_id="site_1",
+            version=2,
+            status="pending_approval",
+            brief_json=_VALID_BRIEF_JSON,
+        )
+    )
+    await db_session.commit()
+
+    _install_role_headers(api_client, workflows_enabled=False)
+    app = api_client._transport.app  # type: ignore[attr-defined]
+    spy = _SpyWakeupBus()
+    app.dependency_overrides[get_workflow_wakeup_bus] = lambda: spy
+
+    # 1. Correlated legacy brief /decide succeeds on domain but does NOT touch workflow or wakeup
+    r_corr = await api_client.post(
+        "/api/v1/projects/proj_1/briefs/brf_1/decide",
+        json={"decision": "approved", "note": "flag off"},
+        headers={"X-Tenant-Id": "ten_a", "X-Role": "editor"},
+    )
+    assert r_corr.status_code == 200
+    assert r_corr.json()["status"] == "approved"
+    assert spy.calls == []
+
+    # 2. Standalone legacy brief /decide also succeeds with flag disabled
+    r_stand = await api_client.post(
+        "/api/v1/projects/proj_1/briefs/brf_standalone_off/decide",
+        json={"decision": "approved", "note": "standalone flag off"},
+        headers={"X-Tenant-Id": "ten_a", "X-Role": "editor"},
+    )
+    assert r_stand.status_code == 200
+    assert r_stand.json()["status"] == "approved"
+    assert spy.calls == []
+
+    # Verify workflow run, approval, and step remain untouched in DB
+    db_session.expire_all()
+    run = (
+        await db_session.execute(select(WorkflowRun).where(WorkflowRun.id == "wfr_1"))
+    ).scalar_one()
+    wfa = (
+        await db_session.execute(
+            select(WorkflowApprovalRequest).where(WorkflowApprovalRequest.id == "wfa_wfr_1_1")
+        )
+    ).scalar_one()
+    step = (
+        await db_session.execute(select(WorkflowStepRun).where(WorkflowStepRun.id == "wfs_wfr_1_1"))
+    ).scalar_one()
+    assert run.status == "waiting_approval"
+    assert run.version == 1
+    assert wfa.status == "pending"
+    assert step.status == "waiting_approval"
