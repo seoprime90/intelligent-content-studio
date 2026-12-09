@@ -1,6 +1,6 @@
 # CP-07 Workflow Operations & Incident Runbooks
 
-- **Baseline:** `origin/main` (`678269d`, `CP07-PR0` through `CP07-PR6b` merged)
+- **Implementation Baseline:** `678269d` (`CP07-PR0` through `CP07-PR6b` merged)
 - **Feature Flag Invariant:** `CP07_WORKFLOWS_ENABLED=false` by default (`backend/src/icpe/config.py`); `CP07_N8N_ENABLED` is not defined/enabled; public WordPress publishing remains disabled.
 - **Related Docs:** [worker-runtime.md](worker-runtime.md), [content-production-cp07.md](../architecture/content-production-cp07.md), [ADR-011](../adr/ADR-011-cp07-workflow-state-and-execution.md), [ADR-013](../adr/ADR-013-cp07-human-approval-and-recovery.md)
 
