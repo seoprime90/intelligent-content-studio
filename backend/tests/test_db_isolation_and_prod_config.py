@@ -471,6 +471,9 @@ def _make_valid_prod_kwargs() -> dict[str, object]:
         "https://app.example.com,http://other.example.com",
         "https://app.example.com/subpath",
         "https://app.example.com?q=1",
+        "https://user@app.example.com",
+        "https://user:pass@app.example.com",
+        "https://@app.example.com",
     ],
 )
 def test_production_config_rejects_invalid_or_insecure_cors(bad_cors: str) -> None:
@@ -500,6 +503,11 @@ def test_production_config_accepts_explicit_https_cors_origins() -> None:
         "redis://redis.internal:6380/0",
         "http://redis.internal:6380",
         "rediss://",
+        "rediss://redis.internal:/0",
+        "rediss://redis.internal:0/0",
+        "rediss://redis.internal:-1/0",
+        "rediss://redis.internal:65536/0",
+        "rediss://redis.internal:abc/0",
     ],
 )
 def test_production_config_rejects_plaintext_or_invalid_redis_url(bad_redis: str) -> None:
@@ -507,6 +515,21 @@ def test_production_config_rejects_plaintext_or_invalid_redis_url(bad_redis: str
     kwargs["redis_url"] = bad_redis
     with pytest.raises(ValidationError, match="REDIS_URL"):
         Settings(**kwargs)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    "valid_redis",
+    [
+        "rediss://redis.internal/0",
+        "rediss://redis.internal:6380/0",
+        "rediss://:prod-redis-pass@redis.internal:6380/0",
+    ],
+)
+def test_production_config_accepts_valid_rediss_url(valid_redis: str) -> None:
+    kwargs = _make_valid_prod_kwargs()
+    kwargs["redis_url"] = valid_redis
+    s = Settings(**kwargs)  # type: ignore[arg-type]
+    assert s.redis_url == valid_redis
 
 
 def test_dev_and_test_preserve_plaintext_redis_and_local_cors_defaults() -> None:

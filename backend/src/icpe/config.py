@@ -313,27 +313,37 @@ class Settings(BaseSettings):
                     parsed_origin.scheme.lower() != "https"
                     or not parsed_origin.netloc
                     or not parsed_origin.hostname
+                    or parsed_origin.username is not None
+                    or parsed_origin.password is not None
+                    or "@" in parsed_origin.netloc
                     or parsed_origin.path
                     or parsed_origin.query
                     or parsed_origin.fragment
                 ):
                     errors.append(
                         "ICPE_CORS_ORIGINS entries must be explicit https:// origins "
-                        "without path/query/fragment when ICPE_ENV=production."
+                        "without userinfo/path/query/fragment when ICPE_ENV=production."
                     )
 
         raw_redis = self.redis_url.strip()
+        redis_valid = False
         try:
             parsed_redis = urlsplit(raw_redis)
+            redis_port = parsed_redis.port
+            redis_hostport = parsed_redis.netloc.rsplit("@", 1)[-1]
+            has_empty_port = redis_hostport.endswith(":")
+            redis_valid = (
+                parsed_redis.scheme.lower() == "rediss"
+                and bool(parsed_redis.hostname)
+                and not has_empty_port
+                and (redis_port is None or 1 <= redis_port <= 65535)
+            )
         except ValueError:
-            parsed_redis = None
-        if (
-            parsed_redis is None
-            or parsed_redis.scheme.lower() != "rediss"
-            or not parsed_redis.hostname
-        ):
+            redis_valid = False
+        if not redis_valid:
             errors.append(
-                "REDIS_URL must use rediss:// (TLS) with a valid hostname when ICPE_ENV=production."
+                "REDIS_URL must use rediss:// (TLS) with a valid hostname and port "
+                "when ICPE_ENV=production."
             )
 
         enc_key = self.icpe_credential_encryption_key.strip()
