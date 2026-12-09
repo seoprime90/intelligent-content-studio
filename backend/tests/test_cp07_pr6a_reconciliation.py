@@ -296,6 +296,7 @@ async def test_media_readiness_waiting_reconcile_and_authoritative_resume() -> N
                     project_id=project_id,
                     site_id="site_1",
                     tenant_id=tenant_id,
+                    article_id="art_1",
                     language="fa",
                     blocking_errors=[
                         WordPressPreflightIssue(
@@ -309,6 +310,7 @@ async def test_media_readiness_waiting_reconcile_and_authoritative_resume() -> N
                 project_id=project_id,
                 site_id="site_1",
                 tenant_id=tenant_id,
+                article_id="art_1",
                 language="fa",
             )
 
@@ -943,3 +945,96 @@ async def test_media_reconciliation_fails_closed_on_preflight_article_mismatch()
                 await db.execute(select(WorkflowRun).where(WorkflowRun.id == "wfr_mismatch"))
             ).scalar_one()
             assert run.status == "waiting_external"
+
+
+async def test_media_reconciliation_fails_closed_when_article_absent_or_report_none() -> None:
+    """Fail closed when approved_article_id is None or preflight returns article_id=None."""
+    base_url = _require_pg17_url()
+    async with _isolated_pr6a_db(base_url, "pr6a_null_art") as sm:
+        await _seed_approved_project_run(sm, tenant_id="ten_null", run_id="wfr_null")
+        async with open_tenant_session("ten_null", session_factory=sm) as db:
+            run = (
+                await db.execute(select(WorkflowRun).where(WorkflowRun.id == "wfr_null"))
+            ).scalar_one()
+            run.status = "waiting_external"
+            run.current_step_key = "media_readiness"
+            disp = (
+                await db.execute(
+                    select(WorkflowDispatch).where(WorkflowDispatch.run_id == "wfr_null")
+                )
+            ).scalar_one()
+            disp.status = "parked"
+            db.add(
+                WorkflowStepRun(
+                    id="wfs_null",
+                    tenant_id="ten_null",
+                    run_id="wfr_null",
+                    step_key="media_readiness",
+                    attempt=1,
+                    status="waiting_external",
+                )
+            )
+            await db.commit()
+
+        async def _none_article_preflight(db: AsyncSession, *, tenant_id: str, project_id: str):
+            del db
+            return WordPressPreflightReport(
+                ok=True,
+                project_id=project_id,
+                site_id="site_1",
+                tenant_id=tenant_id,
+                article_id=None,
+                language="fa",
+            )
+
+        preflight_svc = AsyncMock()
+        preflight_svc.run_preflight = _none_article_preflight
+
+        def _deps_factory(sf: async_sessionmaker[AsyncSession]) -> V1GraphDeps:
+            return V1GraphDeps(
+                session_factory=sf,
+                wf_repo=WorkflowRepository(),
+                wf_approval_svc=WorkflowApprovalService(),
+                project_repo=ContentProjectRepository(),
+                article_repo=ArticleRepository(),
+                seo_repo=SeoEnrichmentRepository(),
+                preflight_svc=preflight_svc,
+                wp_publish_svc=AsyncMock(),
+            )
+
+        wakeup_bus = AsyncMock()
+        worker = WorkflowCoordinatorWorker(
+            settings=Settings(cp07_workflows_enabled=True),
+            session_factory=sm,
+            worker_id="coord-null-art",
+            wakeup_bus=wakeup_bus,
+            graph_deps_factory=_deps_factory,
+        )
+
+        # Case 1: project has approved_article_id, but preflight returns article_id=None
+        assert await worker.reconcile_external_jobs() == 0
+        wakeup_bus.publish_wakeup.assert_not_called()
+
+        # Case 2: project has approved_article_id=None
+        async with open_tenant_session("ten_null", session_factory=sm) as db:
+            proj = (
+                await db.execute(select(ContentProject).where(ContentProject.id == "proj_1"))
+            ).scalar_one()
+            proj.approved_article_id = None
+            proj.approved_seo_enrichment_id = None
+            await db.commit()
+
+        assert await worker.reconcile_external_jobs() == 0
+        wakeup_bus.publish_wakeup.assert_not_called()
+
+        async with open_tenant_session("ten_null", session_factory=sm) as db:
+            run = (
+                await db.execute(select(WorkflowRun).where(WorkflowRun.id == "wfr_null"))
+            ).scalar_one()
+            disp = (
+                await db.execute(
+                    select(WorkflowDispatch).where(WorkflowDispatch.run_id == "wfr_null")
+                )
+            ).scalar_one()
+            assert run.status == "waiting_external"
+            assert disp.status == "parked"

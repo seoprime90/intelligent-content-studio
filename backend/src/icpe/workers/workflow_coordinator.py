@@ -733,31 +733,30 @@ class WorkflowCoordinatorWorker:
                     .execution_options(populate_existing=True)
                 )
             ).scalar_one_or_none()
-            if locked_proj is None:
+            if locked_proj is None or not locked_proj.approved_article_id:
                 await db.rollback()
                 return False
 
             media_ids: list[str] = []
-            if locked_proj.approved_article_id:
-                locked_article = (
-                    await db.execute(
-                        select(Article)
-                        .where(
-                            Article.id == locked_proj.approved_article_id,
-                            Article.project_id == project_id,
-                            Article.tenant_id == tenant_id,
-                        )
-                        .with_for_update()
-                        .execution_options(populate_existing=True)
+            locked_article = (
+                await db.execute(
+                    select(Article)
+                    .where(
+                        Article.id == locked_proj.approved_article_id,
+                        Article.project_id == project_id,
+                        Article.tenant_id == tenant_id,
                     )
-                ).scalar_one_or_none()
-                if locked_article is None:
-                    await db.rollback()
-                    return False
-                if isinstance(locked_article.blocks_json, list):
-                    media_ids = sorted(
-                        {mid for _, mid in extract_media_asset_usages(locked_article.blocks_json)}
-                    )
+                    .with_for_update()
+                    .execution_options(populate_existing=True)
+                )
+            ).scalar_one_or_none()
+            if locked_article is None:
+                await db.rollback()
+                return False
+            if isinstance(locked_article.blocks_json, list):
+                media_ids = sorted(
+                    {mid for _, mid in extract_media_asset_usages(locked_article.blocks_json)}
+                )
 
             locked_assets: list[MediaAsset] = []
             locked_mappings: list[WordPressMediaMapping] = []
@@ -818,8 +817,9 @@ class WorkflowCoordinatorWorker:
                 db, tenant_id=tenant_id, project_id=project_id
             )
             if (
-                report.article_id is not None
-                and report.article_id != locked_proj.approved_article_id
+                not locked_proj.approved_article_id
+                or report.article_id is None
+                or report.article_id != locked_proj.approved_article_id
             ):
                 await db.rollback()
                 return False
