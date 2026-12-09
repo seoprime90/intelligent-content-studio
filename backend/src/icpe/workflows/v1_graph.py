@@ -53,6 +53,10 @@ class AmbiguousExternalWriteError(RuntimeError):
     """Raised when an external write outcome is ambiguous and requires operator attention."""
 
 
+class ApprovalTargetConflictError(RuntimeError):
+    """Raised when another workflow run already owns a pending approval for the target."""
+
+
 class ContentWorkflowState(TypedDict, total=False):
     """Minimal LangGraph state: IDs, versions, cursors, and bounded error codes only."""
 
@@ -223,7 +227,21 @@ async def _ensure_approval_or_interrupt(
         existing = await deps.wf_repo.list_pending_approvals_for_target(
             db, tenant_id=tenant_id, target_type=target_type, target_id=target_id
         )
-        if not existing:
+        other_run_approvals = [a for a in existing if a.run_id != run_id]
+        if other_run_approvals:
+            raise ApprovalTargetConflictError(
+                f"Target ({target_type}, {target_id}) already has a pending approval "
+                f"owned by WorkflowRun '{other_run_approvals[0].run_id}'"
+            )
+
+        own_approvals = [a for a in existing if a.run_id == run_id]
+        if own_approvals:
+            if own_approvals[0].approval_context_hash != context_hash:
+                raise ApprovalTargetConflictError(
+                    f"Pending approval '{own_approvals[0].id}' for WorkflowRun '{run_id}' "
+                    "has mismatched context hash"
+                )
+        else:
             await deps.wf_approval_svc.create_approval(
                 db,
                 tenant_id=tenant_id,
@@ -450,6 +468,35 @@ def compile_v1_content_graph(
                     )
                 ).scalar_one_or_none()
                 if approved_gate is not None:
+                    proj = await deps.project_repo.get_project(
+                        db, tenant_id=state["tenant_id"], project_id=state["project_id"]
+                    )
+                    art = await deps.article_repo.get_article(
+                        db,
+                        tenant_id=state["tenant_id"],
+                        project_id=proj.id,
+                        article_id=proj.approved_article_id or "",
+                    )
+                    seo = await deps.seo_repo.get_enrichment(
+                        db,
+                        tenant_id=state["tenant_id"],
+                        project_id=proj.id,
+                        article_id=art.id,
+                        seo_id=proj.approved_seo_enrichment_id or "",
+                    )
+                    expected_ctx = json.dumps(
+                        {
+                            "article_id": art.id,
+                            "article_version": art.version,
+                            "seo_enrichment_id": seo.id,
+                            "seo_version": seo.version,
+                        },
+                        sort_keys=True,
+                    )
+                    if approved_gate.approval_context_hash not in ("{}", expected_ctx):
+                        raise ApprovalTargetConflictError(
+                            "Approved wp_draft_gate context no longer matches current project"
+                        )
                     break
                 proj = await deps.project_repo.get_project(
                     db, tenant_id=state["tenant_id"], project_id=state["project_id"]

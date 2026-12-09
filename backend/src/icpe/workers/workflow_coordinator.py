@@ -16,12 +16,14 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from icpe.config import Settings, get_settings
 from icpe.db.session import get_session_factory, open_tenant_session
+from icpe.repositories.base import ValidationConflictError
 from icpe.repositories.workflows import WorkflowRepository
 from icpe.services.workflow_service import WorkflowService
 from icpe.services.wp_wakeup import WordPressWakeupBus
 from icpe.workflows.checkpointer import TenantPostgresCheckpointSaver
 from icpe.workflows.v1_graph import (
     AmbiguousExternalWriteError,
+    ApprovalTargetConflictError,
     ContentWorkflowState,
     StaleFencingTokenError,
     V1GraphDeps,
@@ -150,20 +152,12 @@ class WorkflowCoordinatorWorker:
             }
 
             existing_tuple = await checkpointer.aget_tuple(config)
-            if existing_tuple is not None and existing_tuple.pending_writes:
-                graph_input: Any = Command(
-                    resume={
-                        "resumed_at": datetime.now(UTC).isoformat(),
-                        "worker_id": self.worker_id,
-                        "fencing_token": fencing_token,
-                    }
+            if existing_tuple is not None:
+                await graph.aupdate_state(
+                    config,
+                    {"worker_id": self.worker_id, "fencing_token": fencing_token},
                 )
-            elif existing_tuple is not None:
-                # Interrupted or parked checkpoint: resume with updated worker/fencing context
-                graph_input = Command(
-                    resume={"resumed_at": datetime.now(UTC).isoformat()},
-                    update={"worker_id": self.worker_id, "fencing_token": fencing_token},
-                )
+                graph_input: Any = Command(resume={"resumed_at": datetime.now(UTC).isoformat()})
             else:
                 graph_input = ContentWorkflowState(
                     tenant_id=tenant_id,
@@ -258,6 +252,41 @@ class WorkflowCoordinatorWorker:
                         actor_id=self.worker_id,
                         details_json={"external_job_id": exc.external_job_id},
                     )
+                await db.commit()
+            return True
+
+        except (ApprovalTargetConflictError, ValidationConflictError) as exc:
+            async with open_tenant_session(tenant_id, session_factory=self._session_factory) as db:
+                await self._wf_repo.fenced_update_run(
+                    db,
+                    tenant_id=tenant_id,
+                    run_id=run_id,
+                    worker_id=self.worker_id,
+                    fencing_token=fencing_token,
+                    status="requires_attention",
+                    error_code="approval_target_conflict",
+                    error_message=str(exc)[:500],
+                    release_lease=True,
+                    dispatch_status="parked",
+                )
+                steps = await self._wf_repo.list_step_runs_for_run(
+                    db, tenant_id=tenant_id, run_id=run_id
+                )
+                active_steps = [s for s in steps if s.status in ("running", "pending")]
+                if active_steps:
+                    active_steps[-1].status = "requires_attention"
+                    active_steps[-1].error_code = "approval_target_conflict"
+                    active_steps[-1].finished_at = datetime.now(UTC)
+                await self._wf_repo.append_event(
+                    db,
+                    tenant_id=tenant_id,
+                    run_id=run_id,
+                    step_key=current_step,
+                    event_type="workflow.run.approval_conflict",
+                    actor_type="system",
+                    actor_id=self.worker_id,
+                    details_json={"error_code": "approval_target_conflict"},
+                )
                 await db.commit()
             return True
 

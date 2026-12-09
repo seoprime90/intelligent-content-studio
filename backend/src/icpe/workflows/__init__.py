@@ -3,6 +3,7 @@
 from icpe.workflows.checkpointer import MAX_CHECKPOINT_BYTES, TenantPostgresCheckpointSaver
 from icpe.workflows.v1_graph import (
     AmbiguousExternalWriteError,
+    ApprovalTargetConflictError,
     ContentWorkflowState,
     StaleFencingTokenError,
     V1GraphDeps,
@@ -13,6 +14,7 @@ from icpe.workflows.v1_graph import (
 
 __all__ = [
     "AmbiguousExternalWriteError",
+    "ApprovalTargetConflictError",
     "ContentWorkflowState",
     "MAX_CHECKPOINT_BYTES",
     "StaleFencingTokenError",

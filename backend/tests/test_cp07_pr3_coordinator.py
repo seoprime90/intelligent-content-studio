@@ -597,3 +597,137 @@ async def test_fencing_stale_worker_and_lease_reconciliation_requires_attention_
             ).scalar_one()
             assert run2.status == "requires_attention"
             assert run2.error_code == "ambiguous_external_write"
+
+
+@pytest.mark.asyncio
+async def test_two_runs_same_target_approval_conflict_and_single_run_resume() -> None:
+    from icpe.repositories.content import ContentPageRepository
+    from icpe.repositories.seo import TrustedSourceRepository
+    from icpe.repositories.sites import SiteRepository
+    from icpe.security.secrets import CredentialVault
+    from icpe.services.approval_service import ApprovalService
+    from icpe.services.article_service import ArticleService
+    from icpe.services.content_project_service import ContentProjectService
+    from icpe.services.seo_service import SeoEnrichmentService
+
+    url = _require_pg17_url()
+    async with _isolated_pr3_db(url, "pr3_two_runs") as sm:
+        await _seed_v1_run(sm, run_id="wfr_a", approved_all=False)
+        now = datetime.now(UTC)
+        async with open_tenant_session("ten_a", session_factory=sm) as db:
+            db.add(
+                WorkflowRun(
+                    id="wfr_b",
+                    tenant_id="ten_a",
+                    definition_version_id="wfdv_1",
+                    project_id="proj_1",
+                    site_id="site_1",
+                    status="queued",
+                    version=1,
+                    idempotency_key="idem_wfr_b",
+                )
+            )
+            await db.flush()
+            db.add(
+                WorkflowDispatch(
+                    run_id="wfr_b",
+                    tenant_id="ten_a",
+                    status="queued",
+                    available_at=now,
+                )
+            )
+            await db.commit()
+
+        coord = WorkflowCoordinatorWorker(settings=_enabled_settings(), session_factory=sm)
+        # 1. Run A executes first -> creates brief approval owned by wfr_a and waits
+        assert await coord.execute_run(tenant_id="ten_a", run_id="wfr_a") is True
+        # 2. Run B targets the same entity -> MUST NOT reuse wfr_a's approval or stay waiting
+        assert await coord.execute_run(tenant_id="ten_a", run_id="wfr_b") is True
+
+        async with open_tenant_session("ten_a", session_factory=sm) as db:
+            run_a = (
+                await db.execute(select(WorkflowRun).where(WorkflowRun.id == "wfr_a"))
+            ).scalar_one()
+            run_b = (
+                await db.execute(select(WorkflowRun).where(WorkflowRun.id == "wfr_b"))
+            ).scalar_one()
+            approvals = list((await db.execute(select(WorkflowApprovalRequest))).scalars().all())
+            assert run_a.status == "waiting_approval"
+            assert run_b.status == "requires_attention"
+            assert run_b.error_code == "approval_target_conflict"
+            assert len(approvals) == 1
+            assert approvals[0].run_id == "wfr_a"
+            wfa_a_id = approvals[0].id
+
+        # 3. Approving wfr_a's approval resumes wfr_a cleanly; wfr_b remains requires_attention
+        project_repo = ContentProjectRepository()
+        article_repo = ArticleRepository()
+        seo_repo = SeoEnrichmentRepository()
+        wf_repo = WorkflowRepository()
+        vault = CredentialVault(fallback_seed="test-seed", allow_ephemeral=True)
+        wf_approval_svc = WorkflowApprovalService(
+            workflow_repo=wf_repo,
+            project_repo=project_repo,
+            article_repo=article_repo,
+            seo_repo=seo_repo,
+            project_svc=ContentProjectService(
+                project_repo=project_repo,
+                content_repo=ContentPageRepository(),
+                task_router=AsyncMock(),
+            ),
+            article_svc=ArticleService(
+                project_repo=project_repo,
+                article_repo=article_repo,
+                task_router=AsyncMock(),
+            ),
+            seo_svc=SeoEnrichmentService(
+                project_repo=project_repo,
+                article_repo=article_repo,
+                seo_repo=seo_repo,
+                trusted_source_repo=TrustedSourceRepository(),
+                content_page_repo=ContentPageRepository(),
+                site_repo=SiteRepository(vault),
+                task_router=AsyncMock(),
+            ),
+            approval_svc=ApprovalService(),
+        )
+        async with open_tenant_session("ten_a", session_factory=sm) as db:
+            dec = await wf_approval_svc.decide_approval(
+                db,
+                tenant_id="ten_a",
+                approval_id=wfa_a_id,
+                decision="approved",
+                expected_version=1,
+                reason="approve run A",
+                actor="usr_1",
+                actor_role="editor",
+            )
+            await db.commit()
+            assert dec.should_wakeup is True
+            assert dec.run.status == "queued"
+
+        # Run A resumes from checkpoint to article approval; Run B is unaffected
+        assert await coord.execute_run(tenant_id="ten_a", run_id="wfr_a") is True
+        async with open_tenant_session("ten_a", session_factory=sm) as db:
+            run_a = (
+                await db.execute(select(WorkflowRun).where(WorkflowRun.id == "wfr_a"))
+            ).scalar_one()
+            run_b = (
+                await db.execute(select(WorkflowRun).where(WorkflowRun.id == "wfr_b"))
+            ).scalar_one()
+            approvals_a = list(
+                (
+                    await db.execute(
+                        select(WorkflowApprovalRequest).where(
+                            WorkflowApprovalRequest.run_id == "wfr_a",
+                            WorkflowApprovalRequest.status == "pending",
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            assert run_a.status == "waiting_approval"
+            assert len(approvals_a) == 1
+            assert approvals_a[0].target_type == "article"
+            assert run_b.status == "requires_attention"
