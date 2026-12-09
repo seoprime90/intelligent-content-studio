@@ -14,7 +14,7 @@ Every procedure below strictly separates **Read-Only Diagnostics** from **State-
 | :--- | :--- | :--- | :--- |
 | **Read-Only Diagnostics** | On-call engineer / `ALL_ROLES` | Worker `/livez`, `/readyz`, `GET /api/v1/workflow-runs*`, `icpe_mcp_readonly` SQL `SELECT` | None |
 | **API Control Actions** | `EDITOR_ROLES` (`owner`, `admin`, `editor`) | `POST /api/v1/workflow-runs/{id}/pause\|resume\|cancel` (`expected_version`) | Standard incident ticket; RBAC-enforced |
-| **API Operator Recovery** | `ADMIN_ROLES` (`owner`, `admin`) | `POST /api/v1/workflow-runs/{id}/recover` (`reopen_approval` \| `cancel`, `expected_version`), `POST /api/v1/wordpress/jobs/{id}/resolve` | Explicit operator verification |
+| **API Operator Recovery** | `ADMIN_ROLES` (`owner`, `admin`) / `EDITOR_ROLES` (WP resolve) | `POST /api/v1/workflow-runs/{id}/recover` (`ADMIN_ROLES`, `expected_version`), `POST /api/v1/wordpress/jobs/{id}/resolve` (`EDITOR_ROLES`) | Explicit operator verification |
 | **High-Risk / Destructive** | Infrastructure / DB Admin | Feature-flag toggles (`CP07_WORKFLOWS_ENABLED`), direct SQL on `workflow_dispatch` / `workflow_checkpoints`, DB restore | **Explicit Product Owner approval required** |
 
 > [!CAUTION]
@@ -86,8 +86,8 @@ Every procedure below strictly separates **Read-Only Diagnostics** from **State-
    - **Read-Only Diagnostics:** Read `domain_job_id` from `GET /api/v1/workflow-runs/{run_id}`, then inspect `GET /api/v1/wordpress/jobs/{job_id}`.
    - Verify `wp-sync` worker is healthy (`/readyz` `200`).
    - Terminal job mapping: `completed` -> run `completed`; `partial_failure` / `requires_attention` / `preflight_failed` -> run `requires_attention`; `failed` -> run `failed`; `cancelled` -> run `cancelled`.
-- **State-Changing Action (`ADMIN_ROLES` / `EDITOR_ROLES`):**
-  - If the underlying `WordPressSyncJob` is in `requires_attention` or `partial_failure`, resolve the WP job via `POST /api/v1/wordpress/jobs/{job_id}/resolve` (`ADMIN_ROLES`) or `POST /api/v1/wordpress/jobs/{job_id}/retry` (`EDITOR_ROLES` for `failed`), or cancel the workflow via `POST /api/v1/workflow-runs/{run_id}/cancel` (`EDITOR_ROLES`, `expected_version`).
+- **State-Changing Action (`EDITOR_ROLES`):**
+  - If the underlying `WordPressSyncJob` is in `requires_attention`, resolve it via `POST /api/v1/wordpress/jobs/{job_id}/resolve` (`EDITOR_ROLES`); if `failed`, retry via `POST /api/v1/wordpress/jobs/{job_id}/retry` (`EDITOR_ROLES`; note `partial_failure` cannot be retried via `/retry` and returns `409 Conflict`), or cancel the workflow via `POST /api/v1/workflow-runs/{run_id}/cancel` (`EDITOR_ROLES`, `expected_version`).
 
 ---
 
@@ -138,12 +138,16 @@ Every procedure below strictly separates **Read-Only Diagnostics** from **State-
 ### 3.8 Safe Workflow Shutdown & Feature-Flag Disablement
 
 - **Preconditions:** **Explicit Product Owner approval** is required before changing `CP07_WORKFLOWS_ENABLED` in staging or production.
+- **Configuration & Process Behavior (Verified in Code):**
+  - `get_settings()` (`backend/src/icpe/config.py`) uses `@lru_cache`; there is **no** hot-reload of `CP07_WORKFLOWS_ENABLED`. A process restart is required for the new value to take effect.
+  - Sending `SIGTERM` to `workflow-coordinator` triggers `WorkerRunner` graceful shutdown: `/readyz` returns `503` (`"status": "stopping"`), `process_once()` stops claiming new runs (`self._stopping = True`), and in-flight tasks drain up to `--drain-timeout` (`30.0s`) before stragglers are cancelled.
 - **Read-Only Diagnostics:**
-  - Check active runs via `GET /api/v1/workflow-runs?status=running` and `status=waiting_approval` / `waiting_external`.
-- **State-Changing Procedure:**
-  1. Set `CP07_WORKFLOWS_ENABLED=false` and reload API/worker configuration.
-     - API `/api/v1/workflows*`, `/api/v1/workflow-runs*`, `/api/v1/workflow-approvals*` fail closed with `404`.
+  - Check active runs via `GET /api/v1/workflow-runs?status=running`, `status=waiting_approval`, and `status=waiting_external`.
+- **Safe Shutdown Sequence (Verified Order):**
+  1. **Gracefully drain and stop `workflow-coordinator` first** via `SIGTERM` so in-flight steps finish within the `30.0s` drain window without claiming new runs.
+  2. **Restart the API (and keep `workflow-coordinator` stopped or restart it) with `CP07_WORKFLOWS_ENABLED=false`.**
+     - API `/api/v1/workflows*`, `/api/v1/workflow-runs*`, and `/api/v1/workflow-approvals*` fail closed with `404`.
      - Domain `/decide` routes skip workflow sync (`execute_with_optional_workflow_sync` becomes pass-through).
      - `WorkflowCoordinatorWorker` no-ops on `process_once()`, `reconcile_once()`, and wakeup messages.
-  2. Gracefully stop `workflow-coordinator` via `SIGTERM` (Section 3.1).
-  3. **Never** run `alembic downgrade` to disable CP-07.
+  3. **Limitation / Escalation:** If an in-flight run exceeds the `30.0s` drain and is cancelled by `WorkerRunner`, its `120s` lease remains until expiry, and any `waiting_approval` / `waiting_external` runs remain parked in PostgreSQL. Escalate to the Engineering Manager / Product Owner before re-enabling or running manual recovery.
+  4. **Never** run destructive `alembic downgrade` on live workflow data; use forward-fix migrations instead.

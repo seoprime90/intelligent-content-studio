@@ -102,7 +102,7 @@ To keep operational ownership unambiguous, each control is categorized by what i
   3. Run `uv run alembic upgrade head` using the migration role and verify `uv run alembic current` outputs the expected `(head)`.
 - **Rollback Procedure:**
   - If an application regression occurs without incompatible schema drops, roll back the application container first.
-  - Only run `uv run alembic downgrade <prev_revision>` if no destructive data drop occurred, or restore from the pre-migration `pg_dump` snapshot when reverting data-bearing migrations.
+  - For live workflow data, destructive `alembic downgrade` is **prohibited**; disable workflows (`CP07_WORKFLOWS_ENABLED=false` with explicit Product Owner authorization), gracefully drain workers, and apply forward-fix migrations (or restore from a pre-migration `pg_dump` snapshot only with explicit Product Owner authorization).
 
 ---
 
@@ -133,7 +133,7 @@ To keep operational ownership unambiguous, each control is categorized by what i
 4. Run `uv run alembic upgrade head` under the migration role, and seed the `ai_capabilities` catalog table under the migration/owner role before enabling `icpe_app_runtime` traffic (`icpe_app_runtime` intentionally holds `SELECT`-only access on `ai_capabilities`).
 5. Start FastAPI (`uvicorn icpe.main:app`) and TanStack Start / Nitro server (`node .output/server/index.mjs`).
 6. Verify `GET /api/v1/health/live` and `GET /api/v1/health/ready` return `200 OK`, Bearer auth rejects unauthenticated `/api/v1/sites` calls (`401`), and authenticated UI smoke checks succeed with zero console errors.
-7. **Recovery:** On failed rollout, halt traffic, restore application build (and DB backup or targeted `alembic downgrade` if needed), and re-verify `/api/v1/health/ready` and RLS enforcement.
+7. **Recovery:** On failed rollout, halt traffic, restore application build, disable workflows (`CP07_WORKFLOWS_ENABLED=false` with explicit Product Owner authorization) and gracefully drain workers rather than running `alembic downgrade` on live workflow data, and re-verify `/api/v1/health/ready` and RLS enforcement.
 
 ---
 
