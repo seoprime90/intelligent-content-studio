@@ -46,6 +46,17 @@ import type {
   TenantSettingsDto,
   TenantSettingsUpdateRequestDto,
 } from "@/types/settings";
+import type {
+  WorkflowApprovalDecisionRequestDto,
+  WorkflowApprovalRequestDto,
+  WorkflowDefinitionDto,
+  WorkflowEventDto,
+  WorkflowRunControlRequestDto,
+  WorkflowRunDto,
+  WorkflowRunRecoverRequestDto,
+  WorkflowRunStartRequestDto,
+  WorkflowRunStatus,
+} from "@/types/workflows";
 
 export const API_BASE_URL =
   (typeof import.meta !== "undefined" &&
@@ -2189,6 +2200,100 @@ export const icpeClient = {
     return request<TenantInvitationCreateResponseDto>(
       `/tenants/invitations/${encodeURIComponent(invitationId)}/resend`,
       { method: "POST" },
+    );
+  },
+
+  /* ---------- CP-07 Multi-Step Workflows & Approvals ---------- */
+  async listWorkflowDefinitions(): Promise<WorkflowDefinitionDto[]> {
+    return request<WorkflowDefinitionDto[]>("/workflows");
+  },
+
+  async getWorkflowDefinition(definitionId: string): Promise<WorkflowDefinitionDto> {
+    return request<WorkflowDefinitionDto>(`/workflows/${encodeURIComponent(definitionId)}`);
+  },
+
+  async listWorkflowRuns(params?: {
+    status?: WorkflowRunStatus | undefined;
+    project_id?: string | undefined;
+    site_id?: string | undefined;
+    limit?: number | undefined;
+    offset?: number | undefined;
+  }): Promise<WorkflowRunDto[]> {
+    const query = buildQuery(params);
+    return request<WorkflowRunDto[]>(`/workflow-runs${query}`);
+  },
+
+  async startWorkflowRun(body: WorkflowRunStartRequestDto): Promise<WorkflowRunDto> {
+    return request<WorkflowRunDto>("/workflow-runs", {
+      method: "POST",
+      body: JSON.stringify(body),
+    });
+  },
+
+  async getWorkflowRun(runId: string): Promise<WorkflowRunDto> {
+    return request<WorkflowRunDto>(`/workflow-runs/${encodeURIComponent(runId)}`);
+  },
+
+  async listWorkflowRunEvents(
+    runId: string,
+    params?: { limit?: number | undefined; offset?: number | undefined },
+  ): Promise<WorkflowEventDto[]> {
+    const query = buildQuery(params);
+    return request<WorkflowEventDto[]>(
+      `/workflow-runs/${encodeURIComponent(runId)}/events${query}`,
+    );
+  },
+
+  async pauseWorkflowRun(
+    runId: string,
+    body: WorkflowRunControlRequestDto,
+  ): Promise<WorkflowRunDto> {
+    return request<WorkflowRunDto>(`/workflow-runs/${encodeURIComponent(runId)}/pause`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    });
+  },
+
+  async resumeWorkflowRun(
+    runId: string,
+    body: WorkflowRunControlRequestDto,
+  ): Promise<WorkflowRunDto> {
+    return request<WorkflowRunDto>(`/workflow-runs/${encodeURIComponent(runId)}/resume`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    });
+  },
+
+  async cancelWorkflowRun(
+    runId: string,
+    body: WorkflowRunControlRequestDto,
+  ): Promise<WorkflowRunDto> {
+    return request<WorkflowRunDto>(`/workflow-runs/${encodeURIComponent(runId)}/cancel`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    });
+  },
+
+  async recoverWorkflowRun(
+    runId: string,
+    body: WorkflowRunRecoverRequestDto,
+  ): Promise<WorkflowRunDto> {
+    return request<WorkflowRunDto>(`/workflow-runs/${encodeURIComponent(runId)}/recover`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    });
+  },
+
+  async decideWorkflowApproval(
+    approvalId: string,
+    body: WorkflowApprovalDecisionRequestDto,
+  ): Promise<WorkflowApprovalRequestDto> {
+    return request<WorkflowApprovalRequestDto>(
+      `/workflow-approvals/${encodeURIComponent(approvalId)}/decision`,
+      {
+        method: "POST",
+        body: JSON.stringify(body),
+      },
     );
   },
 };
