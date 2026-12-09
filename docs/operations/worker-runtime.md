@@ -10,9 +10,10 @@ uv run icpe worker run wp-sync
 uv run icpe worker run wp-media-sync
 uv run icpe worker run media-process
 uv run icpe worker run media-retention --poll-interval 300
+uv run icpe worker run workflow-coordinator
 ```
 
-For **local development and testing only** (`ICPE_ENV` in `development` or `test`), all four workers can run under one supervisor:
+For **local development and testing only** (`ICPE_ENV` in `development` or `test`), all five workers can run under one supervisor:
 
 ```bash
 uv run icpe worker run all
@@ -26,8 +27,10 @@ Each worker exposes a loopback HTTP probe server (`127.0.0.1:8081` by default, c
 
 - `GET /livez` — `200 OK` while the event loop is healthy; `503 Service Unavailable` on fatal worker failure.
 - `GET /readyz` — `503` during graceful shutdown (`stopping`); otherwise checks worker-specific required dependencies:
-  - `wp-sync`: PostgreSQL (`SELECT 1`). Redis is **not** required for readiness because `WordPressSyncWorker` falls back to PostgreSQL dispatch polling.
+  - `wp-sync`, `workflow-coordinator`: PostgreSQL (`SELECT 1`). Redis is **not** required for readiness because `WordPressSyncWorker` and `WorkflowCoordinatorWorker` fall back to PostgreSQL dispatch polling.
   - `wp-media-sync`, `media-process`, `media-retention`, `all`: PostgreSQL (`SELECT 1`) **and** MinIO bucket availability (`check_health`).
+
+For `WorkflowCoordinatorWorker` lease, fencing, checkpoint, and incident recovery procedures, see [cp07-workflow-runbooks.md](cp07-workflow-runbooks.md).
 
 Container healthcheck helper:
 
