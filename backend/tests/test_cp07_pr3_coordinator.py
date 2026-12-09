@@ -731,3 +731,96 @@ async def test_two_runs_same_target_approval_conflict_and_single_run_resume() ->
             assert len(approvals_a) == 1
             assert approvals_a[0].target_type == "article"
             assert run_b.status == "requires_attention"
+
+
+@pytest.mark.asyncio
+async def test_stale_fencing_on_approval_conflict_and_unrelated_validation_conflict(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from icpe.db.workflow_models import WorkflowEvent
+    from icpe.repositories.base import ValidationConflictError
+    from icpe.workflows.v1_graph import ApprovalTargetConflictError
+
+    url = _require_pg17_url()
+    async with _isolated_pr3_db(url, "pr3_fence_conf") as sm:
+        await _seed_v1_run(sm, run_id="wfr_fence", approved_all=False)
+
+        # 1. Simulate worker losing fencing_token right before ApprovalTargetConflictError handling
+        class _FakeGraphLostFence:
+            async def ainvoke(self, *_args: object, **_kwargs: object) -> object:
+                # Another worker steals the lease (fencing_token incremented in DB)
+                async with open_tenant_session("ten_a", session_factory=sm) as db:
+                    await db.execute(
+                        text(
+                            "UPDATE workflow_runs SET fencing_token = 99, worker_id = 'other_w' "
+                            "WHERE id = 'wfr_fence'"
+                        )
+                    )
+                    await db.commit()
+                raise ApprovalTargetConflictError("simulated conflict after fence loss")
+
+            async def aupdate_state(self, *_args: object, **_kwargs: object) -> None:
+                return None
+
+        monkeypatch.setattr(
+            "icpe.workers.workflow_coordinator.compile_v1_content_graph",
+            lambda **_kw: _FakeGraphLostFence(),
+        )
+        coord = WorkflowCoordinatorWorker(
+            settings=_enabled_settings(), session_factory=sm, worker_id="stale_w"
+        )
+        # Must return False and NOT mutate steps or append approval_conflict event
+        assert await coord.execute_run(tenant_id="ten_a", run_id="wfr_fence") is False
+
+        async with open_tenant_session("ten_a", session_factory=sm) as db:
+            run = (
+                await db.execute(select(WorkflowRun).where(WorkflowRun.id == "wfr_fence"))
+            ).scalar_one()
+            events = list(
+                (await db.execute(select(WorkflowEvent).where(WorkflowEvent.run_id == "wfr_fence")))
+                .scalars()
+                .all()
+            )
+            steps = list(
+                (
+                    await db.execute(
+                        select(WorkflowStepRun).where(WorkflowStepRun.run_id == "wfr_fence")
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            assert run.fencing_token == 99
+            assert run.worker_id == "other_w"
+            assert all(e.event_type != "workflow.run.approval_conflict" for e in events)
+            assert all(s.status != "requires_attention" for s in steps)
+
+            # Reset run to queued for unrelated ValidationConflictError check
+            await db.execute(
+                text(
+                    "UPDATE workflow_runs SET status = 'queued', worker_id = NULL, "
+                    "lease_expires_at = NULL WHERE id = 'wfr_fence'"
+                )
+            )
+            await db.commit()
+
+        # 2. Unrelated ValidationConflictError is NOT mislabeled as approval_target_conflict
+        class _FakeGraphValidationErr:
+            async def ainvoke(self, *_args: object, **_kwargs: object) -> object:
+                raise ValidationConflictError("unrelated domain validation error")
+
+            async def aupdate_state(self, *_args: object, **_kwargs: object) -> None:
+                return None
+
+        monkeypatch.setattr(
+            "icpe.workers.workflow_coordinator.compile_v1_content_graph",
+            lambda **_kw: _FakeGraphValidationErr(),
+        )
+        assert await coord.execute_run(tenant_id="ten_a", run_id="wfr_fence") is True
+
+        async with open_tenant_session("ten_a", session_factory=sm) as db:
+            run2 = (
+                await db.execute(select(WorkflowRun).where(WorkflowRun.id == "wfr_fence"))
+            ).scalar_one()
+            assert run2.status == "retry_scheduled"
+            assert run2.error_code != "approval_target_conflict"

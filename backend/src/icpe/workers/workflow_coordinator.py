@@ -16,7 +16,6 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from icpe.config import Settings, get_settings
 from icpe.db.session import get_session_factory, open_tenant_session
-from icpe.repositories.base import ValidationConflictError
 from icpe.repositories.workflows import WorkflowRepository
 from icpe.services.workflow_service import WorkflowService
 from icpe.services.wp_wakeup import WordPressWakeupBus
@@ -255,9 +254,9 @@ class WorkflowCoordinatorWorker:
                 await db.commit()
             return True
 
-        except (ApprovalTargetConflictError, ValidationConflictError) as exc:
+        except ApprovalTargetConflictError as exc:
             async with open_tenant_session(tenant_id, session_factory=self._session_factory) as db:
-                await self._wf_repo.fenced_update_run(
+                updated = await self._wf_repo.fenced_update_run(
                     db,
                     tenant_id=tenant_id,
                     run_id=run_id,
@@ -269,6 +268,16 @@ class WorkflowCoordinatorWorker:
                     release_lease=True,
                     dispatch_status="parked",
                 )
+                if not updated:
+                    logger.warning(
+                        "Lost fencing before recording approval conflict "
+                        "for run=%s worker=%s token=%s",
+                        run_id,
+                        self.worker_id,
+                        fencing_token,
+                    )
+                    await db.rollback()
+                    return False
                 steps = await self._wf_repo.list_step_runs_for_run(
                     db, tenant_id=tenant_id, run_id=run_id
                 )

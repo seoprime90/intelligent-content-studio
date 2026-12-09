@@ -19,6 +19,7 @@ from icpe.db.models import (
 from icpe.db.session import open_tenant_session
 from icpe.db.workflow_models import WorkflowApprovalRequest
 from icpe.repositories.articles import ArticleRepository
+from icpe.repositories.base import ValidationConflictError
 from icpe.repositories.media import MediaRepository
 from icpe.repositories.projects import ContentProjectRepository
 from icpe.repositories.seo import SeoEnrichmentRepository, TrustedSourceRepository
@@ -242,18 +243,21 @@ async def _ensure_approval_or_interrupt(
                     "has mismatched context hash"
                 )
         else:
-            await deps.wf_approval_svc.create_approval(
-                db,
-                tenant_id=tenant_id,
-                run_id=run_id,
-                step_key=step_key,
-                target_type=target_type,
-                target_id=target_id,
-                required_role="editor",
-                approval_context_hash=context_hash,
-                project_id=state["project_id"],
-                fencing_token=fencing_token,
-            )
+            try:
+                await deps.wf_approval_svc.create_approval(
+                    db,
+                    tenant_id=tenant_id,
+                    run_id=run_id,
+                    step_key=step_key,
+                    target_type=target_type,
+                    target_id=target_id,
+                    required_role="editor",
+                    approval_context_hash=context_hash,
+                    project_id=state["project_id"],
+                    fencing_token=fencing_token,
+                )
+            except ValidationConflictError as exc:
+                raise ApprovalTargetConflictError(str(exc)) from exc
             await db.commit()
     interrupt({"step_key": step_key, "target_type": target_type, "target_id": target_id})
 
