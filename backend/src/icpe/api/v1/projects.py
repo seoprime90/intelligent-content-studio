@@ -8,7 +8,14 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from icpe.ai.exceptions import AIProviderError, BudgetExceededError, NoCompatibleProviderError
-from icpe.api.deps import get_content_project_repo, get_content_project_service
+from icpe.api.deps import (
+    get_content_project_repo,
+    get_content_project_service,
+    get_workflow_approval_service,
+    get_workflow_wakeup_bus,
+)
+from icpe.api.v1.workflows import execute_with_optional_workflow_sync
+from icpe.config import Settings, get_settings
 from icpe.db.models import ContentBrief, ContentProject, ContentProjectKeyword, Keyword
 from icpe.repositories import ContentProjectRepository
 from icpe.schemas.projects import (
@@ -29,7 +36,8 @@ from icpe.security import (
     get_tenant_db,
     require_roles,
 )
-from icpe.services import BriefGenerationError, ContentProjectService
+from icpe.services import BriefGenerationError, ContentProjectService, WorkflowApprovalService
+from icpe.services.wp_wakeup import WordPressWakeupBus
 
 router = APIRouter(prefix="/projects", tags=["projects"])
 
@@ -262,16 +270,32 @@ async def decide_brief(
     body: BriefDecisionRequest,
     ctx: Annotated[TenantContext, Depends(require_roles(*EDITOR_ROLES))],
     db: Annotated[AsyncSession, Depends(get_tenant_db)],
+    settings: Annotated[Settings, Depends(get_settings)],
     svc: Annotated[ContentProjectService, Depends(get_content_project_service)],
+    wf_approval_svc: Annotated[WorkflowApprovalService, Depends(get_workflow_approval_service)],
+    wakeup_bus: Annotated[WordPressWakeupBus, Depends(get_workflow_wakeup_bus)],
 ) -> ContentBriefRead:
-    brief = await svc.decide_brief(
-        db,
+    brief = await execute_with_optional_workflow_sync(
+        db=db,
+        settings=settings,
+        wf_approval_svc=wf_approval_svc,
+        wakeup_bus=wakeup_bus,
         tenant_id=ctx.tenant_id,
+        target_type="brief",
+        target_id=brief_id,
         project_id=project_id,
-        brief_id=brief_id,
-        decision=body.decision,
-        note=body.note,
         actor=ctx.actor,
+        actor_role=ctx.role,
+        decision=body.decision,
+        reason=body.note,
+        domain_call=lambda: svc.decide_brief(
+            db,
+            tenant_id=ctx.tenant_id,
+            project_id=project_id,
+            brief_id=brief_id,
+            decision=body.decision,
+            note=body.note,
+            actor=ctx.actor,
+        ),
     )
-    await db.commit()
     return _to_brief_read(brief)

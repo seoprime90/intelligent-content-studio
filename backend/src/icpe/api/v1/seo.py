@@ -16,7 +16,11 @@ from icpe.api.deps import (
     get_seo_repo,
     get_site_repo,
     get_trusted_source_repo,
+    get_workflow_approval_service,
+    get_workflow_wakeup_bus,
 )
+from icpe.api.v1.workflows import execute_with_optional_workflow_sync
+from icpe.config import Settings, get_settings
 from icpe.db.models import ArticleSeoEnrichment, TrustedExternalSource
 from icpe.repositories import (
     ArticleRepository,
@@ -49,7 +53,8 @@ from icpe.security import (
     get_tenant_db,
     require_roles,
 )
-from icpe.services import SeoEnrichmentService, SeoGenerationError
+from icpe.services import SeoEnrichmentService, SeoGenerationError, WorkflowApprovalService
+from icpe.services.wp_wakeup import WordPressWakeupBus
 
 seo_router = APIRouter(
     prefix="/projects/{project_id}/articles/{article_id}/seo",
@@ -329,18 +334,36 @@ async def decide_seo_links(
     body: SeoLinkDecisionsRequest,
     ctx: Annotated[TenantContext, Depends(require_roles(*EDITOR_ROLES))],
     db: Annotated[AsyncSession, Depends(get_tenant_db)],
+    settings: Annotated[Settings, Depends(get_settings)],
     svc: Annotated[SeoEnrichmentService, Depends(get_seo_enrichment_service)],
+    wf_approval_svc: Annotated[WorkflowApprovalService, Depends(get_workflow_approval_service)],
+    wakeup_bus: Annotated[WordPressWakeupBus, Depends(get_workflow_wakeup_bus)],
 ) -> ArticleSeoEnrichmentRead:
-    item = await svc.decide_links(
-        db,
+    item = await execute_with_optional_workflow_sync(
+        db=db,
+        settings=settings,
+        wf_approval_svc=wf_approval_svc,
+        wakeup_bus=wakeup_bus,
         tenant_id=ctx.tenant_id,
+        target_type="seo_links",
+        target_id=seo_id,
         project_id=project_id,
         article_id=article_id,
-        seo_id=seo_id,
-        decisions=body.decisions,
         actor=ctx.actor,
+        actor_role=ctx.role,
+        decision="approved",
+        reason=None,
+        domain_call=lambda: svc.decide_links(
+            db,
+            tenant_id=ctx.tenant_id,
+            project_id=project_id,
+            article_id=article_id,
+            seo_id=seo_id,
+            decisions=body.decisions,
+            actor=ctx.actor,
+        ),
+        output_ref_fn=lambda res: {"seo_enrichment_id": res.id, "seo_version": res.version},
     )
-    await db.commit()
     return _to_seo_read(item)
 
 
@@ -391,19 +414,36 @@ async def decide_seo_enrichment(
     body: SeoDecisionRequest,
     ctx: Annotated[TenantContext, Depends(require_roles(*EDITOR_ROLES))],
     db: Annotated[AsyncSession, Depends(get_tenant_db)],
+    settings: Annotated[Settings, Depends(get_settings)],
     svc: Annotated[SeoEnrichmentService, Depends(get_seo_enrichment_service)],
+    wf_approval_svc: Annotated[WorkflowApprovalService, Depends(get_workflow_approval_service)],
+    wakeup_bus: Annotated[WordPressWakeupBus, Depends(get_workflow_wakeup_bus)],
 ) -> ArticleSeoEnrichmentRead:
-    item = await svc.decide_enrichment(
-        db,
+    item = await execute_with_optional_workflow_sync(
+        db=db,
+        settings=settings,
+        wf_approval_svc=wf_approval_svc,
+        wakeup_bus=wakeup_bus,
         tenant_id=ctx.tenant_id,
+        target_type="seo_enrichment",
+        target_id=seo_id,
         project_id=project_id,
         article_id=article_id,
-        seo_id=seo_id,
-        decision=body.decision,
-        note=body.note,
         actor=ctx.actor,
+        actor_role=ctx.role,
+        decision=body.decision,
+        reason=body.note,
+        domain_call=lambda: svc.decide_enrichment(
+            db,
+            tenant_id=ctx.tenant_id,
+            project_id=project_id,
+            article_id=article_id,
+            seo_id=seo_id,
+            decision=body.decision,
+            note=body.note,
+            actor=ctx.actor,
+        ),
     )
-    await db.commit()
     return _to_seo_read(item)
 
 

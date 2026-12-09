@@ -9,7 +9,15 @@ from pydantic import TypeAdapter
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from icpe.ai.exceptions import AIProviderError, BudgetExceededError, NoCompatibleProviderError
-from icpe.api.deps import get_article_repo, get_article_service, get_content_project_repo
+from icpe.api.deps import (
+    get_article_repo,
+    get_article_service,
+    get_content_project_repo,
+    get_workflow_approval_service,
+    get_workflow_wakeup_bus,
+)
+from icpe.api.v1.workflows import execute_with_optional_workflow_sync
+from icpe.config import Settings, get_settings
 from icpe.db.models import Article
 from icpe.repositories import ArticleRepository, ContentProjectRepository
 from icpe.schemas.articles import (
@@ -27,7 +35,8 @@ from icpe.security import (
     get_tenant_db,
     require_roles,
 )
-from icpe.services import ArticleGenerationError, ArticleService
+from icpe.services import ArticleGenerationError, ArticleService, WorkflowApprovalService
+from icpe.services.wp_wakeup import WordPressWakeupBus
 
 router = APIRouter(prefix="/projects/{project_id}/articles", tags=["articles"])
 
@@ -182,16 +191,32 @@ async def decide_article(
     body: ArticleDecisionRequest,
     ctx: Annotated[TenantContext, Depends(require_roles(*EDITOR_ROLES))],
     db: Annotated[AsyncSession, Depends(get_tenant_db)],
+    settings: Annotated[Settings, Depends(get_settings)],
     svc: Annotated[ArticleService, Depends(get_article_service)],
+    wf_approval_svc: Annotated[WorkflowApprovalService, Depends(get_workflow_approval_service)],
+    wakeup_bus: Annotated[WordPressWakeupBus, Depends(get_workflow_wakeup_bus)],
 ) -> ArticleRead:
-    article = await svc.decide_article(
-        db,
+    article = await execute_with_optional_workflow_sync(
+        db=db,
+        settings=settings,
+        wf_approval_svc=wf_approval_svc,
+        wakeup_bus=wakeup_bus,
         tenant_id=ctx.tenant_id,
+        target_type="article",
+        target_id=article_id,
         project_id=project_id,
-        article_id=article_id,
-        decision=body.decision,
-        note=body.note,
         actor=ctx.actor,
+        actor_role=ctx.role,
+        decision=body.decision,
+        reason=body.note,
+        domain_call=lambda: svc.decide_article(
+            db,
+            tenant_id=ctx.tenant_id,
+            project_id=project_id,
+            article_id=article_id,
+            decision=body.decision,
+            note=body.note,
+            actor=ctx.actor,
+        ),
     )
-    await db.commit()
     return _to_article_read(article)

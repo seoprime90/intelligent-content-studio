@@ -21,6 +21,7 @@ from icpe.api.v1 import (
     sync,
     tenants,
     wordpress,
+    workflows,
     wp_media,
 )
 
@@ -48,3 +49,6 @@ api_v1_router.include_router(media.router)
 api_v1_router.include_router(wp_media.site_router)
 api_v1_router.include_router(wp_media.router)
 api_v1_router.include_router(reports.router)
+api_v1_router.include_router(workflows.workflows_router)
+api_v1_router.include_router(workflows.workflow_runs_router)
+api_v1_router.include_router(workflows.workflow_approvals_router)
