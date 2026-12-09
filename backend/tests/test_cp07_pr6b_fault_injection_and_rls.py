@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import os
+import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
@@ -73,15 +74,17 @@ async def _isolated_pr6b_db(
 ) -> AsyncIterator[async_sessionmaker[AsyncSession]]:
     parsed = make_url(base_url)
     base_db = parsed.database or "icpe_test"
-    isolated_db = f"{base_db}_{db_suffix}_test"
+    isolated_db = f"{base_db}_{db_suffix}_{uuid.uuid4().hex[:8]}_test"
     admin_sync_url = parsed.set(drivername="postgresql").render_as_string(hide_password=False)
     mig_async_url = parsed.set(database=isolated_db).render_as_string(hide_password=False)
     mig_sync_url = derive_sync_database_url(mig_async_url)
+    created_db = False
 
     def _create_and_migrate() -> None:
+        nonlocal created_db
         with psycopg.connect(admin_sync_url, autocommit=True) as conn:
-            conn.execute(f'DROP DATABASE IF EXISTS "{isolated_db}" WITH (FORCE)')
             conn.execute(f'CREATE DATABASE "{isolated_db}"')
+            created_db = True
             conn.execute(
                 """
                 DO $$
@@ -119,14 +122,17 @@ async def _isolated_pr6b_db(
         with psycopg.connect(admin_sync_url, autocommit=True) as conn:
             conn.execute(f'DROP DATABASE IF EXISTS "{isolated_db}" WITH (FORCE)')
 
-    await asyncio.to_thread(_create_and_migrate)
-    engine = create_async_engine(mig_async_url, pool_size=10, max_overflow=10)
-    sm = async_sessionmaker(engine, expire_on_commit=False, autoflush=False)
+    engine = None
     try:
+        await asyncio.to_thread(_create_and_migrate)
+        engine = create_async_engine(mig_async_url, pool_size=10, max_overflow=10)
+        sm = async_sessionmaker(engine, expire_on_commit=False, autoflush=False)
         yield sm
     finally:
-        await engine.dispose()
-        await asyncio.to_thread(_drop)
+        if engine is not None:
+            await engine.dispose()
+        if created_db:
+            await asyncio.to_thread(_drop)
 
 
 async def _seed_project_and_run(
