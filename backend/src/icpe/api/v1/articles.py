@@ -9,7 +9,13 @@ from pydantic import TypeAdapter
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from icpe.ai.exceptions import AIProviderError, BudgetExceededError, NoCompatibleProviderError
-from icpe.api.deps import get_article_repo, get_article_service, get_content_project_repo
+from icpe.api.deps import (
+    get_article_repo,
+    get_article_service,
+    get_content_project_repo,
+    get_workflow_approval_service,
+    get_workflow_wakeup_bus,
+)
 from icpe.db.models import Article
 from icpe.repositories import ArticleRepository, ContentProjectRepository
 from icpe.schemas.articles import (
@@ -27,7 +33,8 @@ from icpe.security import (
     get_tenant_db,
     require_roles,
 )
-from icpe.services import ArticleGenerationError, ArticleService
+from icpe.services import ArticleGenerationError, ArticleService, WorkflowApprovalService
+from icpe.services.wp_wakeup import WordPressWakeupBus
 
 router = APIRouter(prefix="/projects/{project_id}/articles", tags=["articles"])
 
@@ -183,7 +190,26 @@ async def decide_article(
     ctx: Annotated[TenantContext, Depends(require_roles(*EDITOR_ROLES))],
     db: Annotated[AsyncSession, Depends(get_tenant_db)],
     svc: Annotated[ArticleService, Depends(get_article_service)],
+    wf_approval_svc: Annotated[WorkflowApprovalService, Depends(get_workflow_approval_service)],
+    wakeup_bus: Annotated[WordPressWakeupBus, Depends(get_workflow_wakeup_bus)],
 ) -> ArticleRead:
+    prep = await wf_approval_svc.prepare_domain_decision_sync(
+        db,
+        tenant_id=ctx.tenant_id,
+        target_type="article",
+        target_id=article_id,
+        project_id=project_id,
+        actor_role=ctx.role,
+    )
+    if prep.mode == "expired":
+        await db.commit()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={
+                "code": "approval_expired",
+                "message": "Correlated workflow approval has expired.",
+            },
+        )
     article = await svc.decide_article(
         db,
         tenant_id=ctx.tenant_id,
@@ -193,5 +219,15 @@ async def decide_article(
         note=body.note,
         actor=ctx.actor,
     )
+    sync_res = await wf_approval_svc.apply_domain_decision_sync(
+        db,
+        prep,
+        tenant_id=ctx.tenant_id,
+        decision=body.decision,
+        reason=body.note,
+        actor=ctx.actor,
+    )
     await db.commit()
+    if sync_res is not None and sync_res.should_wakeup:
+        await wakeup_bus.publish_wakeup(job_id=sync_res.run.id, tenant_id=ctx.tenant_id)
     return _to_article_read(article)

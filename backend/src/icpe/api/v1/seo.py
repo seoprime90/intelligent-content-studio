@@ -16,6 +16,8 @@ from icpe.api.deps import (
     get_seo_repo,
     get_site_repo,
     get_trusted_source_repo,
+    get_workflow_approval_service,
+    get_workflow_wakeup_bus,
 )
 from icpe.db.models import ArticleSeoEnrichment, TrustedExternalSource
 from icpe.repositories import (
@@ -49,7 +51,8 @@ from icpe.security import (
     get_tenant_db,
     require_roles,
 )
-from icpe.services import SeoEnrichmentService, SeoGenerationError
+from icpe.services import SeoEnrichmentService, SeoGenerationError, WorkflowApprovalService
+from icpe.services.wp_wakeup import WordPressWakeupBus
 
 seo_router = APIRouter(
     prefix="/projects/{project_id}/articles/{article_id}/seo",
@@ -330,7 +333,27 @@ async def decide_seo_links(
     ctx: Annotated[TenantContext, Depends(require_roles(*EDITOR_ROLES))],
     db: Annotated[AsyncSession, Depends(get_tenant_db)],
     svc: Annotated[SeoEnrichmentService, Depends(get_seo_enrichment_service)],
+    wf_approval_svc: Annotated[WorkflowApprovalService, Depends(get_workflow_approval_service)],
+    wakeup_bus: Annotated[WordPressWakeupBus, Depends(get_workflow_wakeup_bus)],
 ) -> ArticleSeoEnrichmentRead:
+    prep = await wf_approval_svc.prepare_domain_decision_sync(
+        db,
+        tenant_id=ctx.tenant_id,
+        target_type="seo_links",
+        target_id=seo_id,
+        project_id=project_id,
+        article_id=article_id,
+        actor_role=ctx.role,
+    )
+    if prep.mode == "expired":
+        await db.commit()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={
+                "code": "approval_expired",
+                "message": "Correlated workflow approval has expired.",
+            },
+        )
     item = await svc.decide_links(
         db,
         tenant_id=ctx.tenant_id,
@@ -340,7 +363,18 @@ async def decide_seo_links(
         decisions=body.decisions,
         actor=ctx.actor,
     )
+    sync_res = await wf_approval_svc.apply_domain_decision_sync(
+        db,
+        prep,
+        tenant_id=ctx.tenant_id,
+        decision="approved",
+        reason=None,
+        actor=ctx.actor,
+        output_ref_json={"seo_enrichment_id": item.id, "seo_version": item.version},
+    )
     await db.commit()
+    if sync_res is not None and sync_res.should_wakeup:
+        await wakeup_bus.publish_wakeup(job_id=sync_res.run.id, tenant_id=ctx.tenant_id)
     return _to_seo_read(item)
 
 
@@ -392,7 +426,27 @@ async def decide_seo_enrichment(
     ctx: Annotated[TenantContext, Depends(require_roles(*EDITOR_ROLES))],
     db: Annotated[AsyncSession, Depends(get_tenant_db)],
     svc: Annotated[SeoEnrichmentService, Depends(get_seo_enrichment_service)],
+    wf_approval_svc: Annotated[WorkflowApprovalService, Depends(get_workflow_approval_service)],
+    wakeup_bus: Annotated[WordPressWakeupBus, Depends(get_workflow_wakeup_bus)],
 ) -> ArticleSeoEnrichmentRead:
+    prep = await wf_approval_svc.prepare_domain_decision_sync(
+        db,
+        tenant_id=ctx.tenant_id,
+        target_type="seo_enrichment",
+        target_id=seo_id,
+        project_id=project_id,
+        article_id=article_id,
+        actor_role=ctx.role,
+    )
+    if prep.mode == "expired":
+        await db.commit()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={
+                "code": "approval_expired",
+                "message": "Correlated workflow approval has expired.",
+            },
+        )
     item = await svc.decide_enrichment(
         db,
         tenant_id=ctx.tenant_id,
@@ -403,7 +457,17 @@ async def decide_seo_enrichment(
         note=body.note,
         actor=ctx.actor,
     )
+    sync_res = await wf_approval_svc.apply_domain_decision_sync(
+        db,
+        prep,
+        tenant_id=ctx.tenant_id,
+        decision=body.decision,
+        reason=body.note,
+        actor=ctx.actor,
+    )
     await db.commit()
+    if sync_res is not None and sync_res.should_wakeup:
+        await wakeup_bus.publish_wakeup(job_id=sync_res.run.id, tenant_id=ctx.tenant_id)
     return _to_seo_read(item)
 
 

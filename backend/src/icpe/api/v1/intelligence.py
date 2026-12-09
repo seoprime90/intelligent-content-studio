@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections import defaultdict
 from typing import Annotated
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from icpe.api.deps import (
@@ -15,6 +15,8 @@ from icpe.api.deps import (
     get_intel_repo,
     get_keyword_repo,
     get_site_repo,
+    get_workflow_approval_service,
+    get_workflow_wakeup_bus,
 )
 from icpe.api.v1.sync import to_sync_job_read
 from icpe.repositories import (
@@ -37,7 +39,12 @@ from icpe.security import (
     get_tenant_db,
     require_roles,
 )
-from icpe.services import AnalysisService, ApprovalService
+from icpe.services import (
+    AnalysisService,
+    ApprovalService,
+    WorkflowApprovalService,
+)
+from icpe.services.wp_wakeup import WordPressWakeupBus
 
 router = APIRouter(prefix="/sites/{site_id}/intelligence", tags=["intelligence"])
 
@@ -216,8 +223,26 @@ async def decide_recommendation(
     db: Annotated[AsyncSession, Depends(get_tenant_db)],
     site_repo: Annotated[SiteRepository, Depends(get_site_repo)],
     approval_svc: Annotated[ApprovalService, Depends(get_approval_service)],
+    wf_approval_svc: Annotated[WorkflowApprovalService, Depends(get_workflow_approval_service)],
+    wakeup_bus: Annotated[WordPressWakeupBus, Depends(get_workflow_wakeup_bus)],
 ) -> RecommendationRead:
     await site_repo.get_site(db, ctx.tenant_id, site_id)
+    prep = await wf_approval_svc.prepare_domain_decision_sync(
+        db,
+        tenant_id=ctx.tenant_id,
+        target_type="recommendation",
+        target_id=recommendation_id,
+        actor_role=ctx.role,
+    )
+    if prep.mode == "expired":
+        await db.commit()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={
+                "code": "approval_expired",
+                "message": "Correlated workflow approval has expired.",
+            },
+        )
     r = await approval_svc.decide_recommendation(
         db,
         tenant_id=ctx.tenant_id,
@@ -227,7 +252,17 @@ async def decide_recommendation(
         note=body.note,
         actor=ctx.actor,
     )
+    sync_res = await wf_approval_svc.apply_domain_decision_sync(
+        db,
+        prep,
+        tenant_id=ctx.tenant_id,
+        decision=body.decision,
+        reason=body.note,
+        actor=ctx.actor,
+    )
     await db.commit()
+    if sync_res is not None and sync_res.should_wakeup:
+        await wakeup_bus.publish_wakeup(job_id=sync_res.run.id, tenant_id=ctx.tenant_id)
     return RecommendationRead(
         id=r.id,
         site_id=r.site_id,

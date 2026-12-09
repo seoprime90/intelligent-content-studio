@@ -33,6 +33,7 @@ from icpe.repositories import (
     TrustedSourceRepository,
     WordPressCapabilityRepository,
     WordPressSyncRepository,
+    WorkflowRepository,
 )
 from icpe.repositories.media import MediaRepository
 from icpe.repositories.wp_media import WordPressMediaRepository
@@ -65,6 +66,8 @@ from icpe.services import (
     MappingService,
     SeoEnrichmentService,
     SyncService,
+    WorkflowApprovalService,
+    WorkflowService,
 )
 from icpe.services.tenant_governance_service import TenantGovernanceService
 from icpe.services.tenant_settings_service import TenantSettingsService
@@ -450,3 +453,48 @@ def get_tenant_settings_service(
     settings: Annotated[Settings, Depends(get_settings)],
 ) -> TenantSettingsService:
     return TenantSettingsService(settings=settings)
+
+
+WORKFLOW_WAKEUP_CHANNEL = "icpe:workflow:wakeup"
+
+
+def get_workflow_repo() -> WorkflowRepository:
+    return WorkflowRepository()
+
+
+def get_workflow_wakeup_bus() -> WordPressWakeupBus:
+    return WordPressWakeupBus(channel=WORKFLOW_WAKEUP_CHANNEL)
+
+
+def get_workflow_service(
+    workflow_repo: Annotated[WorkflowRepository, Depends(get_workflow_repo)],
+    project_repo: Annotated[ContentProjectRepository, Depends(get_content_project_repo)],
+) -> WorkflowService:
+    return WorkflowService(
+        workflow_repo=workflow_repo,
+        project_repo=project_repo,
+    )
+
+
+def get_workflow_approval_service(
+    workflow_repo: Annotated[WorkflowRepository, Depends(get_workflow_repo)],
+    project_repo: Annotated[ContentProjectRepository, Depends(get_content_project_repo)],
+    article_repo: Annotated[ArticleRepository, Depends(get_article_repo)],
+    seo_repo: Annotated[SeoEnrichmentRepository, Depends(get_seo_repo)],
+    project_svc: Annotated[ContentProjectService, Depends(get_content_project_service)],
+    article_svc: Annotated[ArticleService, Depends(get_article_service)],
+    seo_svc: Annotated[SeoEnrichmentService, Depends(get_seo_enrichment_service)],
+    approval_svc: Annotated[ApprovalService, Depends(get_approval_service)],
+    preflight_svc: Annotated[WpPreflightService, Depends(get_wp_preflight_service)],
+) -> WorkflowApprovalService:
+    return WorkflowApprovalService(
+        workflow_repo=workflow_repo,
+        project_repo=project_repo,
+        article_repo=article_repo,
+        seo_repo=seo_repo,
+        project_svc=project_svc,
+        article_svc=article_svc,
+        seo_svc=seo_svc,
+        approval_svc=approval_svc,
+        preflight_svc=preflight_svc,
+    )

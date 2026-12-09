@@ -481,3 +481,85 @@ class WorkflowRepository:
             .offset(offset)
         )
         return list(res.scalars().all())
+
+    async def list_definitions(
+        self,
+        session: AsyncSession,
+        *,
+        tenant_id: str,
+        enabled_only: bool = True,
+    ) -> list[WorkflowDefinition]:
+        stmt = select(WorkflowDefinition).where(WorkflowDefinition.tenant_id == tenant_id)
+        if enabled_only:
+            stmt = stmt.where(WorkflowDefinition.enabled.is_(True))
+        stmt = stmt.order_by(WorkflowDefinition.name.asc(), WorkflowDefinition.id.asc())
+        res = await session.execute(stmt)
+        return list(res.scalars().all())
+
+    async def get_definition(
+        self, session: AsyncSession, *, tenant_id: str, definition_id: str
+    ) -> WorkflowDefinition:
+        res = await session.execute(
+            select(WorkflowDefinition).where(
+                WorkflowDefinition.id == definition_id,
+                WorkflowDefinition.tenant_id == tenant_id,
+            )
+        )
+        definition = res.scalar_one_or_none()
+        if definition is None:
+            raise EntityNotFoundError(
+                f"WorkflowDefinition '{definition_id}' not found in tenant scope"
+            )
+        return definition
+
+    async def list_runs(
+        self,
+        session: AsyncSession,
+        *,
+        tenant_id: str,
+        status: str | None = None,
+        project_id: str | None = None,
+        site_id: str | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> list[WorkflowRun]:
+        stmt = select(WorkflowRun).where(WorkflowRun.tenant_id == tenant_id)
+        if status is not None:
+            stmt = stmt.where(WorkflowRun.status == status)
+        if project_id is not None:
+            stmt = stmt.where(WorkflowRun.project_id == project_id)
+        if site_id is not None:
+            stmt = stmt.where(WorkflowRun.site_id == site_id)
+        stmt = (
+            stmt.order_by(WorkflowRun.created_at.desc(), WorkflowRun.id.desc())
+            .limit(limit)
+            .offset(offset)
+        )
+        res = await session.execute(stmt)
+        return list(res.scalars().all())
+
+    async def list_step_runs_for_run(
+        self, session: AsyncSession, *, tenant_id: str, run_id: str
+    ) -> list[WorkflowStepRun]:
+        res = await session.execute(
+            select(WorkflowStepRun)
+            .where(
+                WorkflowStepRun.tenant_id == tenant_id,
+                WorkflowStepRun.run_id == run_id,
+            )
+            .order_by(WorkflowStepRun.created_at.asc(), WorkflowStepRun.id.asc())
+        )
+        return list(res.scalars().all())
+
+    async def list_approvals_for_run(
+        self, session: AsyncSession, *, tenant_id: str, run_id: str
+    ) -> list[WorkflowApprovalRequest]:
+        res = await session.execute(
+            select(WorkflowApprovalRequest)
+            .where(
+                WorkflowApprovalRequest.tenant_id == tenant_id,
+                WorkflowApprovalRequest.run_id == run_id,
+            )
+            .order_by(WorkflowApprovalRequest.requested_at.asc(), WorkflowApprovalRequest.id.asc())
+        )
+        return list(res.scalars().all())
