@@ -276,6 +276,76 @@ describe("CP-07 Workflow helpers", () => {
     expect(timelineEntries[0]?.[1]).toContain("x-ok");
   });
 
+  it("redacts hyphenated and underscored sensitive keys at top-level, nested objects, and arrays", () => {
+    const input = {
+      "x-api-key": "raw-x-api-key",
+      "api-key": "raw-api-key",
+      "private-key": "raw-private-key-hyphen",
+      private_key: "raw-private-key-under",
+      access_token: "raw-access-token",
+      "client-secret": "raw-client-secret",
+      authorization: "Bearer raw-auth",
+      safe_top: "visible-top",
+      nested: {
+        "x-api-key": "nested-x-api-key",
+        "client-secret": "nested-client-secret",
+        "private-key": "nested-private-key",
+        safeNested: "visible-nested",
+      },
+      arr: [
+        { "api-key": "arr-api-key", label: "visible-item-1" },
+        { private_key: "arr-private-key", access_token: "arr-token", label: "visible-item-2" },
+      ],
+    };
+
+    const redacted = redactSensitiveValue(input) as Record<string, unknown>;
+    const serialized = JSON.stringify(redacted);
+
+    expect(redacted["x-api-key"]).toBe("[REDACTED]");
+    expect(redacted["api-key"]).toBe("[REDACTED]");
+    expect(redacted["private-key"]).toBe("[REDACTED]");
+    expect(redacted["private_key"]).toBe("[REDACTED]");
+    expect(redacted["access_token"]).toBe("[REDACTED]");
+    expect(redacted["client-secret"]).toBe("[REDACTED]");
+    expect(redacted["authorization"]).toBe("[REDACTED]");
+    expect(redacted["safe_top"]).toBe("visible-top");
+
+    for (const raw of [
+      "raw-x-api-key",
+      "raw-api-key",
+      "raw-private-key-hyphen",
+      "raw-private-key-under",
+      "raw-access-token",
+      "raw-client-secret",
+      "Bearer raw-auth",
+      "nested-x-api-key",
+      "nested-client-secret",
+      "nested-private-key",
+      "arr-api-key",
+      "arr-private-key",
+      "arr-token",
+    ]) {
+      expect(serialized).not.toContain(raw);
+    }
+
+    expect(serialized).toContain("visible-top");
+    expect(serialized).toContain("visible-nested");
+    expect(serialized).toContain("visible-item-1");
+    expect(serialized).toContain("visible-item-2");
+
+    const sanitizedEntries = sanitizeEventDetails(input);
+    const entryMap = Object.fromEntries(sanitizedEntries);
+    expect(entryMap["x-api-key"]).toBe("[REDACTED]");
+    expect(entryMap["api-key"]).toBe("[REDACTED]");
+    expect(entryMap["private-key"]).toBe("[REDACTED]");
+    expect(entryMap["client-secret"]).toBe("[REDACTED]");
+    expect(entryMap["safe_top"]).toBe("visible-top");
+    expect(entryMap["nested"]).not.toContain("nested-x-api-key");
+    expect(entryMap["nested"]).toContain("visible-nested");
+    expect(entryMap["arr"]).not.toContain("arr-api-key");
+    expect(entryMap["arr"]).toContain("visible-item-1");
+  });
+
   it("paginates waiting_approval runs beyond first page and bounds detail hydration concurrency", async () => {
     const allRuns: WorkflowRunDto[] = Array.from({ length: 7 }, (_, i) => ({
       ...SAMPLE_RUN,

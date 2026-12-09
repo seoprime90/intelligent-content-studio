@@ -173,6 +173,14 @@ export function formatStepLabel(stepKey: string | null | undefined): string {
 const SENSITIVE_KEY_PATTERN =
   /token|secret|password|passwd|api_key|apikey|authorization|cookie|credential|private_key|session/i;
 
+function normalizeSensitiveKey(key: string): string {
+  return key.replace(/[-\s.]+/g, "_").toLowerCase();
+}
+
+export function isSensitiveKey(key: string): boolean {
+  return SENSITIVE_KEY_PATTERN.test(normalizeSensitiveKey(key));
+}
+
 /**
  * Recursively redacts sensitive keys inside nested objects and arrays,
  * guarding against circular references and non-JSON-safe values.
@@ -214,7 +222,7 @@ export function redactSensitiveValue(
 
     const result: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(value)) {
-      if (SENSITIVE_KEY_PATTERN.test(k)) {
+      if (isSensitiveKey(k)) {
         result[k] = "[REDACTED]";
       } else {
         const sanitized = redactSensitiveValue(v, seen);
@@ -240,7 +248,7 @@ export function sanitizeEventDetails(
   if (!details || typeof details !== "object" || Array.isArray(details)) return [];
   const entries: Array<[string, string]> = [];
   for (const [key, value] of Object.entries(details)) {
-    if (SENSITIVE_KEY_PATTERN.test(key)) {
+    if (isSensitiveKey(key)) {
       entries.push([key, "[REDACTED]"]);
       continue;
     }
