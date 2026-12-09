@@ -212,6 +212,9 @@ class Settings(BaseSettings):
     media_tenant_quota_bytes: int = 1_073_741_824  # 1 GiB approved V1 default
     media_tenant_quota_count: int = 500  # 500 active assets approved V1 default
 
+    # CP-07 Multi-Step Content Workflows (disabled by default until PR3+ ready)
+    cp07_workflows_enabled: bool = False
+
     @model_validator(mode="after")
     def validate_production_security(self) -> Self:
         if not (0 <= self.icpe_jwt_leeway_seconds <= 15):
