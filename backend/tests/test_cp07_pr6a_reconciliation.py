@@ -21,6 +21,7 @@ from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from icpe.config import Settings, derive_sync_database_url, get_settings
+from icpe.db.media_models import MediaAsset
 from icpe.db.models import (
     Article,
     ArticleSeoEnrichment,
@@ -663,3 +664,282 @@ async def test_checkpoint_metadata_and_pending_writes_corruption_quarantines_run
             assert run.error_code == "checkpoint_corrupted"
             assert disp.status == "cancelled"
             assert any(e.event_type == "workflow.run.checkpoint_corrupted" for e in events)
+
+
+async def test_media_reconciliation_derives_media_under_project_lock_no_stale_read() -> None:
+    """Approved article swap before project lock uses new article and its media locks."""
+    base_url = _require_pg17_url()
+    async with _isolated_pr6a_db(base_url, "pr6a_stale_media") as sm:
+        await _seed_approved_project_run(sm, tenant_id="ten_stale", run_id="wfr_stale")
+        async with open_tenant_session("ten_stale", session_factory=sm) as db:
+            db.add_all(
+                [
+                    MediaAsset(
+                        id="med_old",
+                        tenant_id="ten_stale",
+                        site_id="site_1",
+                        sha256_original="a" * 64,
+                        original_filename="old.png",
+                        mime_type="image/png",
+                        byte_size=1024,
+                        storage_bucket="icpe-test",
+                        original_object_key="ten_stale/old.png",
+                        status="ready",
+                    ),
+                    MediaAsset(
+                        id="med_new",
+                        tenant_id="ten_stale",
+                        site_id="site_1",
+                        sha256_original="b" * 64,
+                        original_filename="new.png",
+                        mime_type="image/png",
+                        byte_size=1024,
+                        storage_bucket="icpe-test",
+                        original_object_key="ten_stale/new.png",
+                        status="failed",
+                    ),
+                ]
+            )
+            art_old = (await db.execute(select(Article).where(Article.id == "art_1"))).scalar_one()
+            art_old.blocks_json = [
+                {
+                    "type": "core/image",
+                    "media_asset_id": "med_old",
+                    "alt": "old",
+                }
+            ]
+            art_new = Article(
+                id="art_2",
+                tenant_id="ten_stale",
+                site_id="site_1",
+                project_id="proj_1",
+                brief_id="brief_1",
+                version=2,
+                title="New Approved Article",
+                blocks_json=[
+                    {
+                        "type": "core/image",
+                        "media_asset_id": "med_new",
+                        "alt": "new",
+                    }
+                ],
+                status="approved",
+                ready_for_handoff=False,
+            )
+            db.add(art_new)
+            await db.flush()
+            db.add(
+                ArticleSeoEnrichment(
+                    id="seo_2",
+                    tenant_id="ten_stale",
+                    site_id="site_1",
+                    project_id="proj_1",
+                    article_id="art_2",
+                    version=1,
+                    status="approved",
+                    ready_for_handoff=False,
+                    seo_title="Title 2",
+                    meta_description="Desc 2",
+                    slug="article-2",
+                    focus_keyword="seo workflow",
+                    validation_passed=True,
+                )
+            )
+
+            run = (
+                await db.execute(select(WorkflowRun).where(WorkflowRun.id == "wfr_stale"))
+            ).scalar_one()
+            run.status = "waiting_external"
+            run.current_step_key = "media_readiness"
+            disp = (
+                await db.execute(
+                    select(WorkflowDispatch).where(WorkflowDispatch.run_id == "wfr_stale")
+                )
+            ).scalar_one()
+            disp.status = "parked"
+            db.add(
+                WorkflowStepRun(
+                    id="wfs_stale_media",
+                    tenant_id="ten_stale",
+                    run_id="wfr_stale",
+                    step_key="media_readiness",
+                    attempt=1,
+                    status="waiting_external",
+                )
+            )
+            await db.commit()
+
+        observed_article_ids: list[str | None] = []
+
+        async def _run_preflight(db: AsyncSession, *, tenant_id: str, project_id: str):
+            proj = (
+                await db.execute(
+                    select(ContentProject).where(
+                        ContentProject.id == project_id,
+                        ContentProject.tenant_id == tenant_id,
+                    )
+                )
+            ).scalar_one()
+            observed_article_ids.append(proj.approved_article_id)
+            return WordPressPreflightReport(
+                ok=True,
+                project_id=project_id,
+                site_id="site_1",
+                tenant_id=tenant_id,
+                article_id=proj.approved_article_id,
+                language="fa",
+            )
+
+        preflight_svc = AsyncMock()
+        preflight_svc.run_preflight = _run_preflight
+
+        def _deps_factory(sf: async_sessionmaker[AsyncSession]) -> V1GraphDeps:
+            return V1GraphDeps(
+                session_factory=sf,
+                wf_repo=WorkflowRepository(),
+                wf_approval_svc=WorkflowApprovalService(),
+                project_repo=ContentProjectRepository(),
+                article_repo=ArticleRepository(),
+                seo_repo=SeoEnrichmentRepository(),
+                preflight_svc=preflight_svc,
+                wp_publish_svc=AsyncMock(),
+            )
+
+        worker = WorkflowCoordinatorWorker(
+            settings=Settings(cp07_workflows_enabled=True),
+            session_factory=sm,
+            worker_id="coord-stale-media",
+            wakeup_bus=AsyncMock(),
+            graph_deps_factory=_deps_factory,
+        )
+
+        lock_acquired = asyncio.Event()
+
+        async def _swap_article_under_lock() -> None:
+            async with open_tenant_session("ten_stale", session_factory=sm) as db:
+                proj = (
+                    await db.execute(
+                        select(ContentProject)
+                        .where(ContentProject.id == "proj_1")
+                        .with_for_update()
+                    )
+                ).scalar_one()
+                lock_acquired.set()
+                await asyncio.sleep(0.15)
+                art_1 = (
+                    await db.execute(select(Article).where(Article.id == "art_1"))
+                ).scalar_one()
+                art_2 = (
+                    await db.execute(select(Article).where(Article.id == "art_2"))
+                ).scalar_one()
+                art_1.ready_for_handoff = False
+                seo_1 = (
+                    await db.execute(
+                        select(ArticleSeoEnrichment).where(ArticleSeoEnrichment.id == "seo_1")
+                    )
+                ).scalar_one()
+                seo_1.ready_for_handoff = False
+                await db.flush()
+                art_2.ready_for_handoff = True
+                seo_2 = (
+                    await db.execute(
+                        select(ArticleSeoEnrichment).where(ArticleSeoEnrichment.id == "seo_2")
+                    )
+                ).scalar_one()
+                seo_2.ready_for_handoff = True
+                proj.approved_article_id = "art_2"
+                proj.approved_seo_enrichment_id = "seo_2"
+                await db.commit()
+
+        swap_task = asyncio.create_task(_swap_article_under_lock())
+        await lock_acquired.wait()
+        reconcile_task = asyncio.create_task(worker.reconcile_external_jobs())
+        await swap_task
+        reconciled = await reconcile_task
+
+        assert reconciled == 1
+        assert observed_article_ids == ["art_2"]
+
+        async with open_tenant_session("ten_stale", session_factory=sm) as db:
+            run = (
+                await db.execute(select(WorkflowRun).where(WorkflowRun.id == "wfr_stale"))
+            ).scalar_one()
+            step = (
+                await db.execute(
+                    select(WorkflowStepRun).where(WorkflowStepRun.id == "wfs_stale_media")
+                )
+            ).scalar_one()
+            assert run.status == "requires_attention"
+            assert run.error_code == "media_readiness_failed"
+            assert step.status == "requires_attention"
+
+
+async def test_media_reconciliation_fails_closed_on_preflight_article_mismatch() -> None:
+    """Reconciliation rolls back if preflight evaluates a different article_id."""
+    base_url = _require_pg17_url()
+    async with _isolated_pr6a_db(base_url, "pr6a_mismatch") as sm:
+        await _seed_approved_project_run(sm, tenant_id="ten_mismatch", run_id="wfr_mismatch")
+        async with open_tenant_session("ten_mismatch", session_factory=sm) as db:
+            run = (
+                await db.execute(select(WorkflowRun).where(WorkflowRun.id == "wfr_mismatch"))
+            ).scalar_one()
+            run.status = "waiting_external"
+            run.current_step_key = "media_readiness"
+            disp = (
+                await db.execute(
+                    select(WorkflowDispatch).where(WorkflowDispatch.run_id == "wfr_mismatch")
+                )
+            ).scalar_one()
+            disp.status = "parked"
+            db.add(
+                WorkflowStepRun(
+                    id="wfs_mismatch",
+                    tenant_id="ten_mismatch",
+                    run_id="wfr_mismatch",
+                    step_key="media_readiness",
+                    attempt=1,
+                    status="waiting_external",
+                )
+            )
+            await db.commit()
+
+        async def _stale_preflight(db: AsyncSession, *, tenant_id: str, project_id: str):
+            del db
+            return WordPressPreflightReport(
+                ok=True,
+                project_id=project_id,
+                site_id="site_1",
+                tenant_id=tenant_id,
+                article_id="art_stale_other",
+                language="fa",
+            )
+
+        preflight_svc = AsyncMock()
+        preflight_svc.run_preflight = _stale_preflight
+
+        def _deps_factory(sf: async_sessionmaker[AsyncSession]) -> V1GraphDeps:
+            return V1GraphDeps(
+                session_factory=sf,
+                wf_repo=WorkflowRepository(),
+                wf_approval_svc=WorkflowApprovalService(),
+                project_repo=ContentProjectRepository(),
+                article_repo=ArticleRepository(),
+                seo_repo=SeoEnrichmentRepository(),
+                preflight_svc=preflight_svc,
+                wp_publish_svc=AsyncMock(),
+            )
+
+        worker = WorkflowCoordinatorWorker(
+            settings=Settings(cp07_workflows_enabled=True),
+            session_factory=sm,
+            worker_id="coord-mismatch",
+            wakeup_bus=AsyncMock(),
+            graph_deps_factory=_deps_factory,
+        )
+
+        assert await worker.reconcile_external_jobs() == 0
+        async with open_tenant_session("ten_mismatch", session_factory=sm) as db:
+            run = (
+                await db.execute(select(WorkflowRun).where(WorkflowRun.id == "wfr_mismatch"))
+            ).scalar_one()
+            assert run.status == "waiting_external"

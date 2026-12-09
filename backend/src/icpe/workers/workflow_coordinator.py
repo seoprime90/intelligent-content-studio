@@ -718,38 +718,47 @@ class WorkflowCoordinatorWorker:
         project_id: str,
         site_id: str,
     ) -> bool:
-        async with open_tenant_session(tenant_id, session_factory=self._session_factory) as db:
-            proj = await deps.project_repo.get_project(
-                db, tenant_id=tenant_id, project_id=project_id
-            )
-            media_ids: list[str] = []
-            if proj.approved_article_id:
-                art = (
-                    await db.execute(
-                        select(Article).where(
-                            Article.id == proj.approved_article_id,
-                            Article.tenant_id == tenant_id,
-                        )
-                    )
-                ).scalar_one_or_none()
-                if art is not None and isinstance(art.blocks_json, list):
-                    media_ids = sorted(
-                        {mid for _, mid in extract_media_asset_usages(art.blocks_json)}
-                    )
-
         now = datetime.now(UTC)
         should_wakeup = False
         async with open_tenant_session(tenant_id, session_factory=self._session_factory) as db:
             await self._wf_repo.set_lock_timeout(db, timeout_ms=5000)
-            # Canonical lock order: ContentProject -> MediaAsset (id ASC)
+            # Canonical lock order: ContentProject -> Article -> MediaAsset (id ASC)
             # -> WordPressMediaMapping (id ASC) -> WorkflowRun -> WorkflowStepRun (id ASC)
             # -> WorkflowDispatch
-            await db.execute(
-                select(ContentProject)
-                .where(ContentProject.id == project_id, ContentProject.tenant_id == tenant_id)
-                .with_for_update()
-                .execution_options(populate_existing=True)
-            )
+            locked_proj = (
+                await db.execute(
+                    select(ContentProject)
+                    .where(ContentProject.id == project_id, ContentProject.tenant_id == tenant_id)
+                    .with_for_update()
+                    .execution_options(populate_existing=True)
+                )
+            ).scalar_one_or_none()
+            if locked_proj is None:
+                await db.rollback()
+                return False
+
+            media_ids: list[str] = []
+            if locked_proj.approved_article_id:
+                locked_article = (
+                    await db.execute(
+                        select(Article)
+                        .where(
+                            Article.id == locked_proj.approved_article_id,
+                            Article.project_id == project_id,
+                            Article.tenant_id == tenant_id,
+                        )
+                        .with_for_update()
+                        .execution_options(populate_existing=True)
+                    )
+                ).scalar_one_or_none()
+                if locked_article is None:
+                    await db.rollback()
+                    return False
+                if isinstance(locked_article.blocks_json, list):
+                    media_ids = sorted(
+                        {mid for _, mid in extract_media_asset_usages(locked_article.blocks_json)}
+                    )
+
             locked_assets: list[MediaAsset] = []
             locked_mappings: list[WordPressMediaMapping] = []
             if media_ids:
@@ -788,7 +797,9 @@ class WorkflowCoordinatorWorker:
             locked_steps = await self._wf_repo.list_step_runs_for_update(
                 db, tenant_id=tenant_id, run_id=run_id
             )
-            await self._wf_repo.get_dispatch_for_update(db, tenant_id=tenant_id, run_id=run_id)
+            dispatch = await self._wf_repo.get_dispatch_for_update(
+                db, tenant_id=tenant_id, run_id=run_id
+            )
 
             step = next(
                 (s for s in reversed(locked_steps) if s.step_key == "media_readiness"), None
@@ -806,6 +817,13 @@ class WorkflowCoordinatorWorker:
             report = await deps.preflight_svc.run_preflight(
                 db, tenant_id=tenant_id, project_id=project_id
             )
+            if (
+                report.article_id is not None
+                and report.article_id != locked_proj.approved_article_id
+            ):
+                await db.rollback()
+                return False
+
             terminal_codes = {
                 "wp_media_requires_attention",
                 "media_asset_not_found",
@@ -831,9 +849,6 @@ class WorkflowCoordinatorWorker:
                     else "Media processing or WordPress media sync failed."
                 )[:500]
                 run.version += 1
-                dispatch = await self._wf_repo.get_dispatch_for_update(
-                    db, tenant_id=tenant_id, run_id=run_id
-                )
                 if dispatch is not None:
                     dispatch.status = "cancelled"
                 await self._wf_repo.append_event(
