@@ -22,6 +22,11 @@ from icpe.db.session import open_tenant_session
 
 MAX_CHECKPOINT_BYTES = 65_536
 
+
+class CheckpointCorruptionError(RuntimeError):
+    """Raised when checkpoint, metadata, or pending-write deserialization fails."""
+
+
 _FORBIDDEN_CHECKPOINT_KEYS: frozenset[str] = frozenset(
     {
         "access_token",
@@ -154,12 +159,30 @@ class TenantPostgresCheckpointSaver(BaseCheckpointSaver[str]):
                 )
             ).all()
 
-        checkpoint: Checkpoint = self.serde.loads_typed((ck_type, bytes(ck_blob)))
-        metadata: CheckpointMetadata = self.serde.loads_typed((meta_type, bytes(meta_blob)))
-        pending_writes = [
-            (str(task_id), str(channel), self.serde.loads_typed((w_type, bytes(w_blob))))
-            for task_id, channel, w_type, w_blob in writes_rows
-        ]
+        try:
+            checkpoint: Checkpoint = self.serde.loads_typed((ck_type, bytes(ck_blob)))
+        except Exception as exc:
+            raise CheckpointCorruptionError(
+                f"Corrupted checkpoint payload for thread='{thread_id}' checkpoint='{cid}'."
+            ) from exc
+
+        try:
+            metadata: CheckpointMetadata = self.serde.loads_typed((meta_type, bytes(meta_blob)))
+        except Exception as exc:
+            raise CheckpointCorruptionError(
+                f"Corrupted checkpoint metadata for thread='{thread_id}' checkpoint='{cid}'."
+            ) from exc
+
+        pending_writes: list[tuple[str, str, Any]] = []
+        for task_id, channel, w_type, w_blob in writes_rows:
+            try:
+                decoded_write = self.serde.loads_typed((w_type, bytes(w_blob)))
+            except Exception as exc:
+                raise CheckpointCorruptionError(
+                    f"Corrupted pending write for thread='{thread_id}' "
+                    f"checkpoint='{cid}' task='{task_id}'."
+                ) from exc
+            pending_writes.append((str(task_id), str(channel), decoded_write))
         parent_cfg: RunnableConfig | None = (
             {
                 "configurable": {
