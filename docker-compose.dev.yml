@@ -32,7 +32,7 @@ services:
     mem_limit: 128m
 
   minio:
-    image: cgr.dev/chainguard/minio@sha256:83122beb6ea4e23e8c7d7f8732bb3a8eacbf5c3e929c6f2baa5b4dcdf17dd237
+    image: cgr.dev/chainguard/minio@sha256:a297e7c5e7f9f28dc7915cccf952f9a0acda26a1e22f667a502b1c751eee7096
     container_name: icpe-dev-minio
     command: server /data --console-address ":9001"
     environment:
