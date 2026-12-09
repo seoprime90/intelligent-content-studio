@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from datetime import datetime
 from typing import Any
 
@@ -23,32 +24,49 @@ from icpe.repositories.base import EntityNotFoundError, ValidationConflictError
 
 _SENSITIVE_EVENT_KEYS: frozenset[str] = frozenset(
     {
-        "password",
-        "secret",
-        "token",
+        "access_token",
         "api_key",
         "apikey",
+        "app_password",
+        "auth_token",
         "authorization",
+        "bearer",
+        "client_secret",
         "cookie",
         "credential",
+        "credentials",
+        "password",
         "private_key",
+        "proxy-authorization",
         "raw_html",
+        "refresh_token",
+        "secret",
+        "secret_key",
         "serialized_html",
+        "set-cookie",
+        "token",
+        "x-wp-nonce",
     }
 )
 
 
-def _redact_event_details(details: dict[str, Any] | None) -> dict[str, Any]:
+def _redact_value(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        return _redact_event_details(value)
+    if isinstance(value, (list, tuple)):
+        return [_redact_value(item) for item in value]
+    return value
+
+
+def _redact_event_details(details: Mapping[str, Any] | None) -> dict[str, Any]:
     if not details:
         return {}
     redacted: dict[str, Any] = {}
     for key, value in details.items():
-        if key.lower() in _SENSITIVE_EVENT_KEYS:
+        if str(key).lower() in _SENSITIVE_EVENT_KEYS:
             redacted[key] = "[REDACTED]"
-        elif isinstance(value, dict):
-            redacted[key] = _redact_event_details(value)
         else:
-            redacted[key] = value
+            redacted[key] = _redact_value(value)
     return redacted
 
 

@@ -910,3 +910,58 @@ async def test_rls_isolation_append_only_events_and_wp_draft_gate_no_network_io(
             assert events[0].id == "wfe_init"
             assert events[0].event_type == "workflow.run.created"
             assert len(events) >= 3
+
+
+def test_workflow_event_recursive_redaction_for_dicts_lists_and_credentials() -> None:
+    from icpe.repositories.workflows import _redact_event_details
+
+    payload = {
+        "access_token": "tok_root",
+        "refresh_token": "ref_root",
+        "client_secret": "sec_root",
+        "reason": "approved",
+        "nested": {
+            "Authorization": "Bearer secret",
+            "app_password": "wp-app-password",
+            "step_key": "wp_draft_gate",
+        },
+        "attempts": [
+            {"attempt": 1, "api_key": "k1", "status": "failed"},
+            {"attempt": 2, "token": "t2", "status": "ok"},
+        ],
+        "mixed": [
+            [
+                {
+                    "credentials": {"secret_key": "sk_1"},
+                    "items": [{"private_key": "pk_1", "count": 42}],
+                }
+            ]
+        ],
+    }
+
+    redacted = _redact_event_details(payload)
+
+    # 1. Root sensitive keys redacted
+    assert redacted["access_token"] == "[REDACTED]"
+    assert redacted["refresh_token"] == "[REDACTED]"
+    assert redacted["client_secret"] == "[REDACTED]"
+
+    # 2. Nested dict sensitive keys redacted (case-insensitive)
+    assert redacted["nested"]["Authorization"] == "[REDACTED]"
+    assert redacted["nested"]["app_password"] == "[REDACTED]"
+
+    # 3. Lists of dicts redacted
+    assert redacted["attempts"][0]["api_key"] == "[REDACTED]"
+    assert redacted["attempts"][1]["token"] == "[REDACTED]"
+
+    # 4. Mixed nested lists/dicts fully redacted
+    assert redacted["mixed"][0][0]["credentials"] == "[REDACTED]"
+    assert redacted["mixed"][0][0]["items"][0]["private_key"] == "[REDACTED]"
+
+    # 5. Non-sensitive values remain unchanged
+    assert redacted["reason"] == "approved"
+    assert redacted["nested"]["step_key"] == "wp_draft_gate"
+    assert redacted["attempts"][0]["attempt"] == 1
+    assert redacted["attempts"][0]["status"] == "failed"
+    assert redacted["attempts"][1]["status"] == "ok"
+    assert redacted["mixed"][0][0]["items"][0]["count"] == 42
