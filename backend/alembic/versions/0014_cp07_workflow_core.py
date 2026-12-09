@@ -9,11 +9,14 @@ from __future__ import annotations
 
 import sqlalchemy as sa
 from alembic import op
+from sqlalchemy.dialects import postgresql
 
 revision = "0014_cp07_workflow_core"
 down_revision = "0013_cp06_workspace_settings"
 branch_labels = None
 depends_on = None
+
+_JSON_VARIANT = sa.JSON().with_variant(postgresql.JSONB(), "postgresql")
 
 _TENANT_RLS_TABLES: tuple[str, ...] = (
     "workflow_definitions",
@@ -77,8 +80,8 @@ def upgrade() -> None:
         sa.Column("tenant_id", sa.String(length=64), nullable=False),
         sa.Column("definition_id", sa.String(length=64), nullable=False),
         sa.Column("version", sa.Integer(), nullable=False),
-        sa.Column("graph_json", sa.JSON(), nullable=False),
-        sa.Column("config_json", sa.JSON(), nullable=False),
+        sa.Column("graph_json", _JSON_VARIANT, nullable=False),
+        sa.Column("config_json", _JSON_VARIANT, nullable=False),
         sa.Column("created_by", sa.String(length=128), nullable=False),
         sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
         sa.ForeignKeyConstraint(
@@ -169,8 +172,8 @@ def upgrade() -> None:
         sa.Column("step_key", sa.String(length=64), nullable=False),
         sa.Column("attempt", sa.Integer(), nullable=False),
         sa.Column("status", sa.String(length=32), nullable=False),
-        sa.Column("input_ref_json", sa.JSON(), nullable=False),
-        sa.Column("output_ref_json", sa.JSON(), nullable=False),
+        sa.Column("input_ref_json", _JSON_VARIANT, nullable=False),
+        sa.Column("output_ref_json", _JSON_VARIANT, nullable=False),
         sa.Column("domain_job_id", sa.String(length=64), nullable=True),
         sa.Column("error_code", sa.String(length=64), nullable=True),
         sa.Column("started_at", sa.DateTime(timezone=True), nullable=True),
@@ -256,7 +259,7 @@ def upgrade() -> None:
         sa.Column("event_type", sa.String(length=64), nullable=False),
         sa.Column("actor_type", sa.String(length=32), nullable=False),
         sa.Column("actor_id", sa.String(length=128), nullable=True),
-        sa.Column("details_json", sa.JSON(), nullable=False),
+        sa.Column("details_json", _JSON_VARIANT, nullable=False),
         sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
         sa.ForeignKeyConstraint(
             ["run_id", "tenant_id"],

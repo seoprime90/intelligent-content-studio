@@ -265,6 +265,28 @@ async def test_postgres_0014_migration_rls_grants_fks_and_checks() -> None:
                 ).scalar_one()
                 assert dispatch_rls is False
 
+                jsonb_cols = (
+                    await session.execute(
+                        text(
+                            """
+                            SELECT table_name, column_name, data_type
+                            FROM information_schema.columns
+                            WHERE table_schema = 'public'
+                              AND (
+                                (table_name = 'workflow_definition_versions'
+                                 AND column_name IN ('graph_json', 'config_json'))
+                                OR (table_name = 'workflow_step_runs'
+                                    AND column_name IN ('input_ref_json', 'output_ref_json'))
+                                OR (table_name = 'workflow_events'
+                                    AND column_name = 'details_json')
+                              )
+                            """
+                        )
+                    )
+                ).all()
+                assert len(jsonb_cols) == 5
+                assert all(col.data_type == "jsonb" for col in jsonb_cols)
+
                 seed_stmts = (
                     """
                     INSERT INTO tenants (id, name, status, created_at, updated_at)
