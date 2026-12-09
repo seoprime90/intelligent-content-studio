@@ -64,6 +64,17 @@ from icpe.db.session import (
     open_tenant_session,
     tenant_session_scope,
 )
+from icpe.db.workflow_models import (
+    WorkflowApprovalRequest,
+    WorkflowCheckpoint,
+    WorkflowCheckpointWrite,
+    WorkflowDefinition,
+    WorkflowDefinitionVersion,
+    WorkflowDispatch,
+    WorkflowEvent,
+    WorkflowRun,
+    WorkflowStepRun,
+)
 from icpe.db.wp_models import (
     WordPressPostMapping,
     WordPressSiteCapability,
@@ -122,6 +133,15 @@ __all__ = [
     "WordPressMediaObject",
     "WordPressMediaSyncDispatch",
     "WordPressMediaSyncJob",
+    "WorkflowApprovalRequest",
+    "WorkflowCheckpoint",
+    "WorkflowCheckpointWrite",
+    "WorkflowDefinition",
+    "WorkflowDefinitionVersion",
+    "WorkflowDispatch",
+    "WorkflowEvent",
+    "WorkflowRun",
+    "WorkflowStepRun",
     "dispose_engine",
     "get_auth_db",
     "get_auth_engine",

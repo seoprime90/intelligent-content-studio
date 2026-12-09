@@ -1,6 +1,6 @@
 # ADR-012: CP-07 n8n Integration and Trust Boundary
 
-- **Status:** Accepted for Contract Freeze (CP07-PR1) — Pending Principal Architect Review
+- **Status:** Accepted (PR #53 Merged)
 - **Date:** 2026-12-08
 - **Related:** [CP-07 Blueprint](../architecture/content-production-cp07.md), [ADR-006](ADR-006-wordpress-ssrf-network-isolation.md), [ADR-008](ADR-008-async-worker-and-idempotent-drafts.md)
 

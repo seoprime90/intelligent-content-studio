@@ -1,8 +1,8 @@
 # CP-07: Multi-Step Content Workflow Orchestration — Technical Architecture & Contract Freeze (v2.0)
 
-- **Status:** Contract Freeze (CP07-PR1) — Pending Principal Architect Review
-- **Date:** 2026-12-08
-- **Verified `main` Baseline:** `1b7626bdffb3fe94995300952e8a26a014eeef24` (`CP07-PR0` merged in PR #52)
+- **Status:** Accepted (PR #53 Merged; CP07-PR2-A in progress)
+- **Date:** 2026-12-08 (Synced: 2026-12-09)
+- **Verified `main` Baseline:** `a3d0edcc6c5b8bf153be42d6049ce53fe21f34ea` (`CP07-PR1` merged in PR #53)
 - **Prerequisites:** `CP-01`–`CP-06` completed; `CP07-PR0` merged (`icpe worker run`, `WorkerRunner`, `/livez` & `/readyz`, Compose worker profiles, reconciled `ADR-010`)
 - **Related ADRs:** [ADR-008](../adr/ADR-008-async-worker-and-idempotent-drafts.md), [ADR-010](../adr/ADR-010-media-processing-and-wordpress-media-sync-workers.md), [ADR-011](../adr/ADR-011-cp07-workflow-state-and-execution.md), [ADR-012](../adr/ADR-012-cp07-n8n-trust-boundary.md), [ADR-013](../adr/ADR-013-cp07-human-approval-and-recovery.md)
 - **Checkpointer PoC Evidence:** [CP07-PR1-Checkpointer-PoC-Report.md](cp-07/CP07-PR1-Checkpointer-PoC-Report.md)
@@ -41,7 +41,7 @@ Resolved `CP-07` architecture review findings:
 | Table | Key Columns & Constraints (Frozen) |
 | :--- | :--- |
 | `workflow_definitions` | `id`, `tenant_id`, `template_key`, `name`, `current_version`, `enabled`, `created_at`, `updated_at`; `UNIQUE (tenant_id, template_key)`, `UNIQUE (id, tenant_id)`. *(V1 templates are code-defined/seeded per tenant on enablement.)* |
-| `workflow_definition_versions` | `id`, `tenant_id`, `definition_id`, `version`, `graph_json` (immutable), `config_json`, `created_by`, `created_at`; `UNIQUE (tenant_id, definition_id, version)`, `FK (definition_id, tenant_id)`. |
+| `workflow_definition_versions` | `id`, `tenant_id`, `definition_id`, `version`, `graph_json` (immutable), `config_json`, `created_by`, `created_at`; `UNIQUE (id, tenant_id)` (`uq_wf_def_versions_id_tenant`), `UNIQUE (tenant_id, definition_id, version)`, `FK (definition_id, tenant_id)`. |
 | `workflow_runs` | `id`, `tenant_id`, `definition_version_id`, `project_id`, `site_id`, `status`, `current_step_key`, `version` (`INTEGER NOT NULL DEFAULT 1`, optimistic lock), `idempotency_key`, `worker_id`, `fencing_token`, `lease_expires_at`, `attempt_count`, `next_retry_at`, `error_code`, `error_message`, `started_at`, `finished_at`, `created_at`, `updated_at`; `UNIQUE (tenant_id, idempotency_key)`, `UNIQUE (id, tenant_id)`, `FK (definition_version_id, tenant_id)`, `FK (project_id, tenant_id)`, `FK (site_id, tenant_id)`. |
 | `workflow_step_runs` | `id`, `tenant_id`, `run_id`, `step_key`, `attempt`, `status`, `input_ref_json`, `output_ref_json`, `domain_job_id`, `error_code`, `started_at`, `finished_at`, `created_at`, `updated_at`; `UNIQUE (tenant_id, run_id, step_key, attempt)`, `FK (run_id, tenant_id) ON DELETE CASCADE`. |
 | `workflow_approval_requests` | `id`, `tenant_id`, `run_id`, `step_key`, `target_type` (`brief` \| `article` \| `seo_links` \| `seo_enrichment` \| `recommendation` \| `wp_draft_gate`), `target_id`, `required_role` (`editor` \| `admin` \| `owner`), `status` (`pending` \| `approved` \| `rejected` \| `cancelled` \| `expired`), `version` (`INTEGER NOT NULL DEFAULT 1`), `approval_context_hash`, `requested_at`, `expires_at` (`NOT NULL`), `decided_by`, `decided_at`, `decision_reason`; `UNIQUE (tenant_id, run_id, step_key) WHERE status = 'pending'`, `UNIQUE (tenant_id, target_type, target_id) WHERE status = 'pending'` (guarantees unambiguous domain-to-workflow correlation), `FK (run_id, tenant_id) ON DELETE CASCADE`. |
@@ -80,6 +80,9 @@ Resolved `CP-07` architecture review findings:
   - **Unambiguous Correlation:** `UNIQUE (tenant_id, target_type, target_id) WHERE status = 'pending'` guarantees at most one pending workflow approval per domain target. In `sync_from_domain_decision(...)`, querying `status = 'pending' FOR UPDATE`: `0` matches = standalone domain decision (safe no-op); `1` match = atomic sync; `>1` matches = fail closed with `409 Conflict` (`ambiguous_workflow_approval_correlation`).
   - **Role Mapping (`auth.py`):** `required_role = "editor"` → `EDITOR_ROLES` (`owner`, `admin`, `editor`); `required_role = "admin"` → `ADMIN_ROLES` (`owner`, `admin`); `required_role = "owner"` → `("owner",)` only. `viewer` is always denied (`403`).
   - **Approval Expiry (Frozen V1 Policy):** Default TTL is `72` hours (`259,200s`, configurable within `[1h, 30d]`). `WorkflowCoordinatorWorker.reconcile_expired_approvals()` (every `60s`) and lazy check on `POST /workflow-approvals/{id}/decision` transition expired approvals `pending → expired` (never auto-approve), step `waiting_approval → requires_attention` (`approval_expired`), run `waiting_approval → requires_attention` (`version += 1`), and append `workflow_events` (`approval.expired`, `actor_type = "system"`). Recovery via `POST /workflow-runs/{id}/recover` (`reopen_approval`) creates a new `pending` approval with a fresh `72h` TTL, or operator cancels the run.
+- **Lock-Order Resolution Required Before `CP07-PR2-B`:**
+  - *Identified potential inversion:* Workflow approval path (`Approval → Domain Entity`), Domain `/decide` path (`Domain Entity → Approval`), and Run cancellation (`Run → Approval`) vs Approval (`Approval → Run`).
+  - *Mandatory resolution before `PR2-B` authorization:* All `PR2-B` service paths must enforce one canonical top-down lock order (`Domain Entity → WorkflowApprovalRequest → WorkflowRun → WorkflowDispatch`).
 - **`wp_draft_gate` & WordPress Draft Sequence:**
   1. Run preflight (`WpPreflightService.run_preflight(...)`) **outside** transactions holding row locks (even though current `run_preflight` performs DB reads only, this protects against future external checks).
   2. Open short transaction (`FOR UPDATE` on `workflow_approval_requests` & `workflow_runs`), revalidate `article_version`, `seo_version`, approval state, and preflight pass, update approval + transition run to `queued` + dispatch, and commit.

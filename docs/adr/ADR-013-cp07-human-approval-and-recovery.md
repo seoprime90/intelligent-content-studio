@@ -1,6 +1,6 @@
 # ADR-013: CP-07 Human Approval Synchronization, `wp_draft_gate` and Recovery
 
-- **Status:** Accepted for Contract Freeze (CP07-PR1) — Pending Principal Architect Review
+- **Status:** Accepted (PR #53 Merged)
 - **Date:** 2026-12-08
 - **Related:** [CP-07 Blueprint](../architecture/content-production-cp07.md), [ADR-008](ADR-008-async-worker-and-idempotent-drafts.md)
 
