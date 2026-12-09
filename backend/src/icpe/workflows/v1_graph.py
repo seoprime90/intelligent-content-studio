@@ -58,6 +58,23 @@ class ApprovalTargetConflictError(RuntimeError):
     """Raised when another workflow run already owns a pending approval for the target."""
 
 
+class ExternalDependencyFailedError(RuntimeError):
+    """Raised when an external dependency reaches a terminal failure or attention state."""
+
+    def __init__(
+        self,
+        step_key: str,
+        *,
+        error_code: str,
+        message: str,
+        external_job_id: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.step_key = step_key
+        self.error_code = error_code
+        self.external_job_id = external_job_id
+
+
 class ContentWorkflowState(TypedDict, total=False):
     """Minimal LangGraph state: IDs, versions, cursors, and bounded error codes only."""
 
@@ -172,7 +189,7 @@ async def _record_step_running(
                 db, tenant_id=tenant_id, run_id=run_id, step_key=step_key, status="running"
             )
             step.started_at = datetime.now(UTC)
-        elif existing[-1].status in ("pending", "retry_scheduled"):
+        elif existing[-1].status in ("pending", "retry_scheduled", "waiting_external"):
             existing[-1].status = "running"
             existing[-1].started_at = existing[-1].started_at or datetime.now(UTC)
         await db.commit()
@@ -442,10 +459,27 @@ def compile_v1_content_graph(
             report = await deps.preflight_svc.run_preflight(
                 db, tenant_id=state["tenant_id"], project_id=state["project_id"]
             )
+        media_attention = [
+            e
+            for e in report.blocking_errors
+            if e.code
+            in (
+                "wp_media_requires_attention",
+                "media_asset_not_found",
+                "wp_media_upload_unsupported",
+            )
+        ]
+        if media_attention:
+            raise ExternalDependencyFailedError(
+                "media_readiness",
+                error_code=media_attention[0].code,
+                message=media_attention[0].message,
+            )
         media_pending = [
             e
             for e in report.blocking_errors
-            if "media" in e.code.lower() and "processing" in e.code.lower()
+            if e.code in ("media_asset_not_ready", "media_not_synced_to_wordpress")
+            or ("media" in e.code.lower() and "processing" in e.code.lower())
         ]
         if media_pending:
             raise WaitingExternalError(
@@ -560,11 +594,20 @@ def compile_v1_content_graph(
             )
             job_id = job.id
             job_status = job.status
+            job_error = job.error_message
 
         if job_status in ("queued", "running", "retry_scheduled"):
             raise WaitingExternalError(
                 "wp_draft_create",
                 f"Waiting for WordPressSyncJob '{job_id}' to finish",
+                external_job_id=job_id,
+            )
+
+        if job_status != "completed":
+            raise ExternalDependencyFailedError(
+                "wp_draft_create",
+                error_code=f"wp_sync_{job_status}",
+                message=job_error or f"WordPressSyncJob '{job_id}' ended in status '{job_status}'",
                 external_job_id=job_id,
             )
 
