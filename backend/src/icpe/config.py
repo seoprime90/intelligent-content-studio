@@ -4,6 +4,7 @@ import json
 import os
 from functools import lru_cache
 from typing import Literal, Self
+from urllib.parse import urlsplit
 
 from cryptography.fernet import Fernet
 from cryptography.hazmat.primitives.asymmetric.ed25519 import (
@@ -285,6 +286,55 @@ class Settings(BaseSettings):
 
         if self.icpe_auth_mode != "bearer_jwt":
             errors.append("ICPE_AUTH_MODE must be 'bearer_jwt' when ICPE_ENV=production.")
+
+        cors_origins = self.cors_origins_list
+        if not cors_origins:
+            errors.append(
+                "ICPE_CORS_ORIGINS must specify at least one explicit https:// origin "
+                "when ICPE_ENV=production."
+            )
+        else:
+            for origin in cors_origins:
+                if origin == "*" or "*" in origin:
+                    errors.append(
+                        "ICPE_CORS_ORIGINS must not contain wildcard '*' when ICPE_ENV=production."
+                    )
+                    continue
+                try:
+                    parsed_origin = urlsplit(origin)
+                    _ = parsed_origin.port
+                except ValueError:
+                    errors.append(
+                        "ICPE_CORS_ORIGINS entries must be valid https:// origins "
+                        "when ICPE_ENV=production."
+                    )
+                    continue
+                if (
+                    parsed_origin.scheme.lower() != "https"
+                    or not parsed_origin.netloc
+                    or not parsed_origin.hostname
+                    or parsed_origin.path
+                    or parsed_origin.query
+                    or parsed_origin.fragment
+                ):
+                    errors.append(
+                        "ICPE_CORS_ORIGINS entries must be explicit https:// origins "
+                        "without path/query/fragment when ICPE_ENV=production."
+                    )
+
+        raw_redis = self.redis_url.strip()
+        try:
+            parsed_redis = urlsplit(raw_redis)
+        except ValueError:
+            parsed_redis = None
+        if (
+            parsed_redis is None
+            or parsed_redis.scheme.lower() != "rediss"
+            or not parsed_redis.hostname
+        ):
+            errors.append(
+                "REDIS_URL must use rediss:// (TLS) with a valid hostname when ICPE_ENV=production."
+            )
 
         enc_key = self.icpe_credential_encryption_key.strip()
         if not enc_key:
