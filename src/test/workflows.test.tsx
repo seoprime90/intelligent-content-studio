@@ -6,13 +6,19 @@ import { AuthContext } from "@/features/auth/AuthContext";
 import type { AuthContextValue } from "@/features/auth/authTypes";
 import * as demoPolicyModule from "@/features/auth/demoPolicy";
 import {
+  loadPendingWorkflowApprovals,
+  mapWithConcurrency,
+} from "@/features/workflows/workflowInboxLoader";
+import {
   canCancelRun,
   canPauseRun,
   canRecoverRun,
   canResumeRun,
   hasRequiredApprovalRole,
+  redactSensitiveValue,
   sanitizeEventDetails,
 } from "@/features/workflows/workflowLabels";
+import { WorkflowEventTimeline } from "@/features/workflows/WorkflowEventTimeline";
 import { WorkflowsPage } from "@/features/workflows/WorkflowsPage";
 import * as hydratedModule from "@/hooks/use-hydrated";
 import { IcpeApiError, icpeClient } from "@/lib/api/icpeClient";
@@ -218,6 +224,163 @@ describe("CP-07 Workflow helpers", () => {
       ["access_token", "[REDACTED]"],
       ["attempt", "2"],
     ]);
+  });
+
+  it("recursively redacts nested objects, arrays, and handles circular/unexpected values", () => {
+    const circular: Record<string, unknown> = { safe: "ok", api_key: "top-secret" };
+    circular["self"] = circular;
+
+    const redacted = redactSensitiveValue({
+      nested: {
+        access_token: "raw-access-token",
+        credentials: {
+          password: "raw-password",
+          authorization: "Bearer raw-jwt",
+        },
+        okField: "visible",
+      },
+      items: [
+        { api_key: "arr-secret", step: "brief" },
+        [{ client_secret: "deep-secret", count: 3 }],
+        null,
+        undefined,
+      ],
+      fn: () => "ignored",
+      circular,
+    }) as Record<string, unknown>;
+
+    const serialized = JSON.stringify(redacted);
+    expect(serialized).not.toContain("raw-access-token");
+    expect(serialized).not.toContain("raw-password");
+    expect(serialized).not.toContain("Bearer raw-jwt");
+    expect(serialized).not.toContain("arr-secret");
+    expect(serialized).not.toContain("deep-secret");
+    expect(serialized).not.toContain("top-secret");
+    expect(serialized).toContain("visible");
+    expect(serialized).toContain("brief");
+    expect(serialized).toContain("[Circular]");
+    expect(serialized).toContain("[Unsupported]");
+
+    const timelineEntries = sanitizeEventDetails({
+      payload: {
+        auth: { access_token: "nested-tok", password: "nested-pw" },
+        headers: [{ authorization: "Bearer xyz", "x-ok": "1" }],
+      },
+    });
+    expect(timelineEntries).toHaveLength(1);
+    expect(timelineEntries[0]?.[0]).toBe("payload");
+    expect(timelineEntries[0]?.[1]).not.toContain("nested-tok");
+    expect(timelineEntries[0]?.[1]).not.toContain("nested-pw");
+    expect(timelineEntries[0]?.[1]).not.toContain("Bearer xyz");
+    expect(timelineEntries[0]?.[1]).toContain("[REDACTED]");
+    expect(timelineEntries[0]?.[1]).toContain("x-ok");
+  });
+
+  it("paginates waiting_approval runs beyond first page and bounds detail hydration concurrency", async () => {
+    const allRuns: WorkflowRunDto[] = Array.from({ length: 7 }, (_, i) => ({
+      ...SAMPLE_RUN,
+      id: `run-page-${i + 1}`,
+      approvals: [
+        {
+          ...SAMPLE_APPROVAL,
+          id: `appr-page-${i + 1}`,
+          run_id: `run-page-${i + 1}`,
+        },
+      ],
+    }));
+
+    let inFlight = 0;
+    let maxInFlight = 0;
+
+    const listSpy = vi.fn(
+      async (params?: { offset?: number | undefined; limit?: number | undefined }) => {
+        const offset = params?.offset ?? 0;
+        const limit = params?.limit ?? 50;
+        return allRuns.slice(offset, offset + limit);
+      },
+    );
+
+    const getRunSpy = vi.fn(async (runId: string) => {
+      inFlight += 1;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      await new Promise((r) => setTimeout(r, 5));
+      inFlight -= 1;
+      return allRuns.find((r) => r.id === runId)!;
+    });
+
+    const approvals = await loadPendingWorkflowApprovals(
+      { listWorkflowRuns: listSpy, getWorkflowRun: getRunSpy },
+      { pageSize: 3, concurrency: 2 },
+    );
+
+    expect(listSpy).toHaveBeenCalledTimes(3);
+    expect(listSpy).toHaveBeenNthCalledWith(1, {
+      status: "waiting_approval",
+      limit: 3,
+      offset: 0,
+    });
+    expect(listSpy).toHaveBeenNthCalledWith(2, {
+      status: "waiting_approval",
+      limit: 3,
+      offset: 3,
+    });
+    expect(listSpy).toHaveBeenNthCalledWith(3, {
+      status: "waiting_approval",
+      limit: 3,
+      offset: 6,
+    });
+    expect(getRunSpy).toHaveBeenCalledTimes(7);
+    expect(maxInFlight).toBeLessThanOrEqual(2);
+    expect(approvals.map((a) => a.id)).toEqual([
+      "appr-page-1",
+      "appr-page-2",
+      "appr-page-3",
+      "appr-page-4",
+      "appr-page-5",
+      "appr-page-6",
+      "appr-page-7",
+    ]);
+
+    const ordered = await mapWithConcurrency([1, 2, 3, 4], 2, async (n) => n * 10);
+    expect(ordered).toEqual([10, 20, 30, 40]);
+  });
+
+  it("never renders nested sensitive values in WorkflowEventTimeline", () => {
+    const events: WorkflowEventDto[] = [
+      {
+        id: "evt-nested",
+        tenant_id: "ten-1",
+        run_id: "run-1",
+        step_key: "article",
+        event_type: "step.failed",
+        actor_type: "system",
+        actor_id: null,
+        details_json: {
+          context: {
+            access_token: "secret-nested-tok",
+            password: "secret-nested-pw",
+            api_key: "secret-nested-key",
+            authorization: "Bearer secret-nested-auth",
+          },
+          steps: [{ secret: "secret-in-array", name: "safe-step" }],
+        },
+        created_at: "2026-12-09T06:05:00Z",
+      },
+    ];
+
+    const { container, unmount } = renderWithProviders(
+      <WorkflowEventTimeline events={events} isLoading={false} errorMessage={null} />,
+      makeAuthValue("editor"),
+    );
+
+    expect(container.textContent).toContain("[REDACTED]");
+    expect(container.textContent).toContain("safe-step");
+    expect(container.textContent).not.toContain("secret-nested-tok");
+    expect(container.textContent).not.toContain("secret-nested-pw");
+    expect(container.textContent).not.toContain("secret-nested-key");
+    expect(container.textContent).not.toContain("secret-nested-auth");
+    expect(container.textContent).not.toContain("secret-in-array");
+    unmount();
   });
 });
 

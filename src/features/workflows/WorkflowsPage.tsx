@@ -55,6 +55,7 @@ import type {
 } from "@/types/workflows";
 import { WorkflowApprovalDecisionDialog } from "./WorkflowApprovalDecisionDialog";
 import { WorkflowApprovalInbox } from "./WorkflowApprovalInbox";
+import { loadPendingWorkflowApprovals } from "./workflowInboxLoader";
 import {
   canUserEditWorkflows,
   formatStepLabel,
@@ -150,26 +151,7 @@ export function WorkflowsPage() {
 
   const approvalInboxQuery = useQuery({
     queryKey: ["icpe", "workflows", "approval-inbox", tenantKey],
-    queryFn: async (): Promise<WorkflowApprovalRequestDto[]> => {
-      const waitingRuns = await icpeClient.listWorkflowRuns({
-        status: "waiting_approval",
-        limit: 50,
-        offset: 0,
-      });
-      if (waitingRuns.length === 0) return [];
-      const details = await Promise.all(
-        waitingRuns.map((run) => icpeClient.getWorkflowRun(run.id)),
-      );
-      const pending: WorkflowApprovalRequestDto[] = [];
-      for (const detail of details) {
-        for (const appr of detail.approvals ?? []) {
-          if (appr.status === "pending") {
-            pending.push(appr);
-          }
-        }
-      }
-      return pending;
-    },
+    queryFn: () => loadPendingWorkflowApprovals(icpeClient),
     enabled: !useDemoMode && isAuthReady && !featureDisabled,
     staleTime: 10_000,
     retry: false,

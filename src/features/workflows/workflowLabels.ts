@@ -174,14 +174,70 @@ const SENSITIVE_KEY_PATTERN =
   /token|secret|password|passwd|api_key|apikey|authorization|cookie|credential|private_key|session/i;
 
 /**
+ * Recursively redacts sensitive keys inside nested objects and arrays,
+ * guarding against circular references and non-JSON-safe values.
+ */
+export function redactSensitiveValue(
+  value: unknown,
+  seen: WeakSet<object> = new WeakSet<object>(),
+): unknown {
+  if (value === null || value === undefined) {
+    return value;
+  }
+  if (typeof value === "string" || typeof value === "number" || typeof value === "boolean") {
+    return value;
+  }
+  if (typeof value === "bigint") {
+    return value.toString();
+  }
+  if (typeof value === "function" || typeof value === "symbol") {
+    return "[Unsupported]";
+  }
+  if (value instanceof Date) {
+    return Number.isNaN(value.getTime()) ? "[Invalid Date]" : value.toISOString();
+  }
+  if (typeof value !== "object") {
+    return String(value);
+  }
+  if (seen.has(value)) {
+    return "[Circular]";
+  }
+
+  seen.add(value);
+  try {
+    if (Array.isArray(value)) {
+      return value.map((item) => {
+        const sanitized = redactSensitiveValue(item, seen);
+        return sanitized === undefined ? null : sanitized;
+      });
+    }
+
+    const result: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value)) {
+      if (SENSITIVE_KEY_PATTERN.test(k)) {
+        result[k] = "[REDACTED]";
+      } else {
+        const sanitized = redactSensitiveValue(v, seen);
+        if (sanitized !== undefined) {
+          result[k] = sanitized;
+        }
+      }
+    }
+    return result;
+  } finally {
+    seen.delete(value);
+  }
+}
+
+/**
  * Defense-in-depth client redaction for `details_json` in the Event Timeline.
- * Backend already redacts via `_SENSITIVE_KEYS`, and the UI also strips any
- * accidentally sensitive keys before rendering.
+ * Backend already redacts via `_SENSITIVE_KEYS`, and the UI recursively strips
+ * any accidentally sensitive keys at every depth before rendering.
  */
 export function sanitizeEventDetails(
   details: Record<string, unknown> | null | undefined,
 ): Array<[string, string]> {
-  if (!details || typeof details !== "object") return [];
+  if (!details || typeof details !== "object" || Array.isArray(details)) return [];
   const entries: Array<[string, string]> = [];
   for (const [key, value] of Object.entries(details)) {
     if (SENSITIVE_KEY_PATTERN.test(key)) {
@@ -193,10 +249,13 @@ export function sanitizeEventDetails(
     }
     if (typeof value === "string" || typeof value === "number" || typeof value === "boolean") {
       entries.push([key, String(value)]);
-    } else if (Array.isArray(value)) {
-      entries.push([key, `${value.length} مورد`]);
-    } else {
-      entries.push([key, JSON.stringify(value)]);
+      continue;
+    }
+    const sanitized = redactSensitiveValue(value);
+    try {
+      entries.push([key, JSON.stringify(sanitized) ?? String(sanitized)]);
+    } catch {
+      entries.push([key, "[Unserializable]"]);
     }
   }
   return entries;
