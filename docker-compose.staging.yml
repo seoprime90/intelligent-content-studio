@@ -313,7 +313,7 @@ services:
     healthcheck:
       test: ["CMD", "uv", "run", "--no-sync", "icpe", "worker", "healthcheck", "--url", "http://127.0.0.1:8081/readyz"]
       interval: 15s
-      timeout: 5s
+      timeout: 10s
       retries: 5
     cpus: 0.25
     mem_limit: 256m
@@ -330,3 +330,5 @@ networks:
     ipam:
       config:
         - subnet: 172.28.0.0/24
+          ip_range: 172.28.0.128/25
+          gateway: 172.28.0.1

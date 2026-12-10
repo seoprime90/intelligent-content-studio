@@ -129,6 +129,25 @@ async def test_health_server_livez_readyz_and_stopping_transitions() -> None:
         await server.close()
 
 
+def test_run_healthcheck_returns_1_on_connection_reset_or_remote_disconnect(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import http.client
+    import urllib.request
+
+    def _raise_reset(*_args: object, **_kwargs: object) -> object:
+        raise ConnectionResetError(104, "Connection reset by peer")
+
+    monkeypatch.setattr(urllib.request, "urlopen", _raise_reset)
+    assert run_healthcheck(url="http://127.0.0.1:8081/readyz") == 1
+
+    def _raise_disconnect(*_args: object, **_kwargs: object) -> object:
+        raise http.client.RemoteDisconnected("Remote end closed connection without response")
+
+    monkeypatch.setattr(urllib.request, "urlopen", _raise_disconnect)
+    assert run_healthcheck(url="http://127.0.0.1:8081/readyz") == 1
+
+
 @pytest.mark.asyncio
 async def test_worker_specific_readiness_checks() -> None:
     dummy_factory = AsyncMock()

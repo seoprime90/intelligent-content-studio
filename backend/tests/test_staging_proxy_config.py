@@ -36,8 +36,14 @@ def test_staging_compose_pins_nginx_static_ip_and_restricts_uvicorn_forwarded_al
     proxy_ip = services["proxy"]["networks"]["icpe_staging_net"]["ipv4_address"]
     assert ipaddress.ip_address(proxy_ip) == ipaddress.ip_address("172.28.0.10")
 
-    subnet_cfg = compose_data["networks"]["icpe_staging_net"]["ipam"]["config"][0]["subnet"]
-    assert ipaddress.ip_address(proxy_ip) in ipaddress.ip_network(subnet_cfg, strict=False)
+    ipam_cfg = compose_data["networks"]["icpe_staging_net"]["ipam"]["config"][0]
+    subnet_net = ipaddress.ip_network(ipam_cfg["subnet"], strict=False)
+    ip_range_net = ipaddress.ip_network(ipam_cfg["ip_range"], strict=False)
+    assert ipaddress.ip_address(proxy_ip) in subnet_net
+    assert ip_range_net.subnet_of(subnet_net)
+    assert ipaddress.ip_address(proxy_ip) not in ip_range_net
+
+    assert services["worker-media-retention"]["healthcheck"]["timeout"] == "10s"
 
     api_cmd: list[str] = services["api"]["command"]
     assert "--proxy-headers" in api_cmd
