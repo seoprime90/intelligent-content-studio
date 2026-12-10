@@ -128,7 +128,7 @@ services:
       - "2"
       - --proxy-headers
       - --forwarded-allow-ips
-      - ${FORWARDED_ALLOW_IPS:-172.28.0.10}
+      - "172.28.0.10"
     healthcheck:
       test:
         [

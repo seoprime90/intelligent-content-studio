@@ -43,10 +43,11 @@ def test_staging_compose_pins_nginx_static_ip_and_restricts_uvicorn_forwarded_al
     assert "--proxy-headers" in api_cmd
     idx = api_cmd.index("--forwarded-allow-ips")
     forwarded_arg = api_cmd[idx + 1]
-    assert forwarded_arg == f"${{FORWARDED_ALLOW_IPS:-{proxy_ip}}}"
+    assert forwarded_arg == proxy_ip
+    assert "$" not in forwarded_arg
+    assert ipaddress.ip_address(forwarded_arg) == ipaddress.ip_address(proxy_ip)
 
-    assert env_values["FORWARDED_ALLOW_IPS"] == proxy_ip
-    assert ipaddress.ip_address(env_values["FORWARDED_ALLOW_IPS"]) == ipaddress.ip_address(proxy_ip)
+    assert "FORWARDED_ALLOW_IPS" not in env_values
 
     assert services["proxy"]["ports"] == ["127.0.0.1:8080:8080"]
     for internal_service in ("postgres", "redis", "minio", "api", "frontend"):
