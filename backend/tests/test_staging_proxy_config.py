@@ -18,6 +18,7 @@ from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _STAGING_COMPOSE_PATH = _REPO_ROOT / "docker-compose.staging.yml"
 _STAGING_ENV_EXAMPLE_PATH = _REPO_ROOT / ".env.staging.example"
+_STAGING_NGINX_CONF_PATH = _REPO_ROOT / "deploy" / "staging" / "nginx.conf"
 
 
 def _load_env_example(path: Path) -> dict[str, str]:
@@ -58,7 +59,13 @@ def test_staging_compose_pins_nginx_static_ip_and_restricts_uvicorn_forwarded_al
 
     assert "FORWARDED_ALLOW_IPS" not in env_values
 
-    assert services["proxy"]["ports"] == ["127.0.0.1:8080:8080"]
+    assert services["proxy"]["ports"] == ["127.0.0.1:8443:8443"]
+    assert "./certs:/etc/nginx/certs:ro" in services["proxy"]["volumes"]
+    expected_cors = "https://127.0.0.1:8443,https://localhost:8443"
+    assert env_values["ICPE_CORS_ORIGINS"] == expected_cors
+    assert services["api"]["environment"]["ICPE_CORS_ORIGINS"] == (
+        f"${{ICPE_CORS_ORIGINS:-{expected_cors}}}"
+    )
     for internal_service in ("postgres", "redis", "minio", "api", "frontend"):
         assert "ports" not in services[internal_service]
 
@@ -170,3 +177,19 @@ async def test_staging_media_retention_healthcheck_uses_lightweight_probe() -> N
         assert res_stopping.returncode != 0
     finally:
         await server.close()
+
+
+def test_staging_nginx_config_enforces_tls_and_internal_only_healthcheck() -> None:
+    nginx_conf = _STAGING_NGINX_CONF_PATH.read_text(encoding="utf-8")
+
+    assert "listen 8443 ssl;" in nginx_conf
+    assert "ssl_certificate /etc/nginx/certs/staging.crt;" in nginx_conf
+    assert "ssl_certificate_key /etc/nginx/certs/staging.key;" in nginx_conf
+    assert "ssl_protocols TLSv1.2 TLSv1.3;" in nginx_conf
+    assert "proxy_set_header X-Forwarded-Proto $scheme;" in nginx_conf
+
+    # Plain HTTP listener must be restricted to container loopback for healthcheck only.
+    assert "listen 127.0.0.1:8080;" in nginx_conf
+    assert "location = /api/v1/health/live" in nginx_conf
+    assert "return 404;" in nginx_conf
+    assert "listen 8080;" not in nginx_conf
