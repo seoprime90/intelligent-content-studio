@@ -1,0 +1,34 @@
+FROM node:22-slim AS builder
+
+COPY --from=oven/bun:1.2-slim /usr/local/bin/bun /usr/local/bin/bun
+
+WORKDIR /app
+
+COPY package.json bun.lock bunfig.toml ./
+RUN bun install --frozen-lockfile
+
+COPY components.json tsconfig.json vite.config.ts ./
+COPY public ./public
+COPY src ./src
+
+ARG VITE_ICPE_API_URL=/api/v1
+ENV VITE_ICPE_API_URL=${VITE_ICPE_API_URL} \
+    NITRO_PRESET=node-server
+
+RUN node --version && bun --version && bun run build
+
+FROM node:22-alpine AS runtime
+
+ENV NODE_ENV=production \
+    HOST=0.0.0.0 \
+    PORT=3000
+
+WORKDIR /app
+
+COPY --from=builder --chown=node:node /app/.output ./.output
+
+USER node
+
+EXPOSE 3000
+
+CMD ["node", ".output/server/index.mjs"]
