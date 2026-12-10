@@ -128,7 +128,7 @@ services:
       - "2"
       - --proxy-headers
       - --forwarded-allow-ips
-      - ${FORWARDED_ALLOW_IPS:-172.28.0.0/24}
+      - ${FORWARDED_ALLOW_IPS:-172.28.0.10}
     healthcheck:
       test:
         [
@@ -191,7 +191,8 @@ services:
       frontend:
         condition: service_healthy
     networks:
-      - icpe_staging_net
+      icpe_staging_net:
+        ipv4_address: 172.28.0.10
     healthcheck:
       test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:8080/api/v1/health/live || exit 1"]
       interval: 15s

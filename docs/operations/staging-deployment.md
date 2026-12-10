@@ -7,7 +7,7 @@ This guide documents the isolated `icpe-staging` Docker Compose deployment on a 
 - WordPress integration remains draft-only (no public publishing).
 - `postgres`, `redis`, and `minio` expose **zero** host ports and remain reachable only on `icpe_staging_net` (`172.28.0.0/24`).
 - `proxy` (Nginx) binds strictly to `127.0.0.1:8080`, routing `/api/*` to FastAPI (`api:8000`) and all other paths to Nitro (`frontend:3000`). Access the UI/API from an operator workstation via SSH local port forwarding (`ssh -L 8080:127.0.0.1:8080 ...`).
-- Uvicorn trusts proxy headers only from `FORWARDED_ALLOW_IPS=172.28.0.0/24` (never `*`).
+- Uvicorn trusts proxy headers only from Nginx's static bridge IP (`FORWARDED_ALLOW_IPS=172.28.0.10` on `icpe_staging_net`, never the whole `/24` subnet or `*`).
 
 ## 2. VPS Prerequisites (One-Time Interactive `sudo`)
 1. Install `git`, Docker Engine, and `docker-compose-plugin`.
