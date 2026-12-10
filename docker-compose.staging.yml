@@ -1,0 +1,331 @@
+name: icpe-staging
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-icpe_migrator}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
+      POSTGRES_DB: ${POSTGRES_DB:-icpe_staging}
+    volumes:
+      - icpe_staging_pg_data:/var/lib/postgresql/data
+    networks:
+      - icpe_staging_net
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-icpe_migrator} -d ${POSTGRES_DB:-icpe_staging}"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    cpus: 1.0
+    mem_limit: 1024m
+    restart: unless-stopped
+
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory", "192mb", "--maxmemory-policy", "volatile-ttl"]
+    volumes:
+      - icpe_staging_redis_data:/data
+    networks:
+      - icpe_staging_net
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    cpus: 0.25
+    mem_limit: 256m
+    restart: unless-stopped
+
+  minio:
+    image: cgr.dev/chainguard/minio@sha256:a297e7c5e7f9f28dc7915cccf952f9a0acda26a1e22f667a502b1c751eee7096
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ACCESS_KEY:?MINIO_ACCESS_KEY is required}
+      MINIO_ROOT_PASSWORD: ${MINIO_SECRET_KEY:?MINIO_SECRET_KEY is required}
+    volumes:
+      - icpe_staging_minio_data:/data
+    networks:
+      - icpe_staging_net
+    cpus: 0.5
+    mem_limit: 512m
+    restart: unless-stopped
+
+  migrate:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    profiles: ["init"]
+    environment:
+      ICPE_ENV: ${ICPE_ENV:-staging}
+      DATABASE_URL: ${DATABASE_URL_MIGRATOR:?DATABASE_URL_MIGRATOR is required}
+      DATABASE_URL_SYNC: ${DATABASE_URL_SYNC:?DATABASE_URL_SYNC is required}
+      STAGING_APP_RUNTIME_PASSWORD: ${STAGING_APP_RUNTIME_PASSWORD:?STAGING_APP_RUNTIME_PASSWORD is required}
+      STAGING_AUTH_LOGIN_PASSWORD: ${STAGING_AUTH_LOGIN_PASSWORD:?STAGING_AUTH_LOGIN_PASSWORD is required}
+      MINIO_ENDPOINT: minio:9000
+      MINIO_ACCESS_KEY: ${MINIO_ACCESS_KEY:?MINIO_ACCESS_KEY is required}
+      MINIO_SECRET_KEY: ${MINIO_SECRET_KEY:?MINIO_SECRET_KEY is required}
+      MINIO_BUCKET: ${MINIO_BUCKET:-icpe-media}
+      MINIO_USE_SSL: "false"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - icpe_staging_net
+    command:
+      - /bin/sh
+      - -c
+      - uv run --no-sync alembic upgrade head && uv run --no-sync python scripts/bootstrap_staging_db.py --init-minio
+    restart: "no"
+
+  api:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    environment:
+      ICPE_ENV: ${ICPE_ENV:-staging}
+      ICPE_AUTH_MODE: ${ICPE_AUTH_MODE:-bearer_jwt}
+      ICPE_CORS_ORIGINS: ${ICPE_CORS_ORIGINS:-http://127.0.0.1:8080}
+      ICPE_JWT_ACTIVE_KID: ${ICPE_JWT_ACTIVE_KID:?ICPE_JWT_ACTIVE_KID is required}
+      ICPE_JWT_PRIVATE_KEY_PEM: ${ICPE_JWT_PRIVATE_KEY_PEM:?ICPE_JWT_PRIVATE_KEY_PEM is required}
+      ICPE_JWT_VERIFICATION_KEYS: ${ICPE_JWT_VERIFICATION_KEYS:?ICPE_JWT_VERIFICATION_KEYS is required}
+      ICPE_CREDENTIAL_ENCRYPTION_KEY: ${ICPE_CREDENTIAL_ENCRYPTION_KEY:?ICPE_CREDENTIAL_ENCRYPTION_KEY is required}
+      DATABASE_URL: ${DATABASE_URL:?DATABASE_URL is required}
+      DATABASE_URL_SYNC: ${DATABASE_URL_SYNC:?DATABASE_URL_SYNC is required}
+      ICPE_AUTH_DATABASE_URL: ${ICPE_AUTH_DATABASE_URL:?ICPE_AUTH_DATABASE_URL is required}
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+      MINIO_ENDPOINT: minio:9000
+      MINIO_ACCESS_KEY: ${MINIO_ACCESS_KEY:?MINIO_ACCESS_KEY is required}
+      MINIO_SECRET_KEY: ${MINIO_SECRET_KEY:?MINIO_SECRET_KEY is required}
+      MINIO_BUCKET: ${MINIO_BUCKET:-icpe-media}
+      MINIO_USE_SSL: "false"
+      CP07_WORKFLOWS_ENABLED: "false"
+      NINE_ROUTER_BASE_URL: ${NINE_ROUTER_BASE_URL:-}
+      NINE_ROUTER_API_KEY: ${NINE_ROUTER_API_KEY:-}
+      NINE_ROUTER_DEFAULT_MODEL: ${NINE_ROUTER_DEFAULT_MODEL:-ContentGenerator}
+      JEV_BASE_URL: ${JEV_BASE_URL:-https://api.typesafe.ai/v1}
+      JEV_API_KEY: ${JEV_API_KEY:-}
+      JEV_DEFAULT_MODEL: ${JEV_DEFAULT_MODEL:-jev-latest}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      minio:
+        condition: service_started
+    networks:
+      - icpe_staging_net
+    command:
+      - uv
+      - run
+      - --no-sync
+      - uvicorn
+      - icpe.main:app
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8000"
+      - --workers
+      - "2"
+      - --proxy-headers
+      - --forwarded-allow-ips
+      - ${FORWARDED_ALLOW_IPS:-172.28.0.0/24}
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "uv",
+          "run",
+          "--no-sync",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/v1/health/ready', timeout=3)",
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 6
+      start_period: 15s
+    cpus: 1.5
+    mem_limit: 1024m
+    restart: unless-stopped
+
+  frontend:
+    build:
+      context: .
+      dockerfile: Dockerfile.frontend
+      args:
+        VITE_ICPE_API_URL: ${VITE_ICPE_API_URL:-/api/v1}
+    environment:
+      NODE_ENV: production
+      HOST: 0.0.0.0
+      PORT: "3000"
+    depends_on:
+      api:
+        condition: service_healthy
+    networks:
+      - icpe_staging_net
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://127.0.0.1:3000/').then((r) => process.exit(r.status < 500 ? 0 : 1)).catch(() => process.exit(1))",
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    cpus: 0.5
+    mem_limit: 512m
+    restart: unless-stopped
+
+  proxy:
+    image: nginx:1.27-alpine
+    ports:
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - ./deploy/staging/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+    depends_on:
+      api:
+        condition: service_healthy
+      frontend:
+        condition: service_healthy
+    networks:
+      - icpe_staging_net
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:8080/api/v1/health/live || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+    cpus: 0.25
+    mem_limit: 128m
+    restart: unless-stopped
+
+  worker-wp-sync:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    environment:
+      ICPE_ENV: ${ICPE_ENV:-staging}
+      ICPE_CREDENTIAL_ENCRYPTION_KEY: ${ICPE_CREDENTIAL_ENCRYPTION_KEY:?ICPE_CREDENTIAL_ENCRYPTION_KEY is required}
+      DATABASE_URL: ${DATABASE_URL:?DATABASE_URL is required}
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+      CP07_WORKFLOWS_ENABLED: "false"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - icpe_staging_net
+    command: ["uv", "run", "--no-sync", "icpe", "worker", "run", "wp-sync", "--health-port", "8081"]
+    healthcheck:
+      test: ["CMD", "uv", "run", "--no-sync", "icpe", "worker", "healthcheck", "--url", "http://127.0.0.1:8081/readyz"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+    cpus: 0.5
+    mem_limit: 384m
+    restart: unless-stopped
+
+  worker-wp-media-sync:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    environment:
+      ICPE_ENV: ${ICPE_ENV:-staging}
+      ICPE_CREDENTIAL_ENCRYPTION_KEY: ${ICPE_CREDENTIAL_ENCRYPTION_KEY:?ICPE_CREDENTIAL_ENCRYPTION_KEY is required}
+      DATABASE_URL: ${DATABASE_URL:?DATABASE_URL is required}
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+      MINIO_ENDPOINT: minio:9000
+      MINIO_ACCESS_KEY: ${MINIO_ACCESS_KEY:?MINIO_ACCESS_KEY is required}
+      MINIO_SECRET_KEY: ${MINIO_SECRET_KEY:?MINIO_SECRET_KEY is required}
+      MINIO_BUCKET: ${MINIO_BUCKET:-icpe-media}
+      MINIO_USE_SSL: "false"
+      CP07_WORKFLOWS_ENABLED: "false"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      minio:
+        condition: service_started
+    networks:
+      - icpe_staging_net
+    command: ["uv", "run", "--no-sync", "icpe", "worker", "run", "wp-media-sync", "--health-port", "8081"]
+    healthcheck:
+      test: ["CMD", "uv", "run", "--no-sync", "icpe", "worker", "healthcheck", "--url", "http://127.0.0.1:8081/readyz"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+    cpus: 0.5
+    mem_limit: 384m
+    restart: unless-stopped
+
+  worker-media-process:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    environment:
+      ICPE_ENV: ${ICPE_ENV:-staging}
+      DATABASE_URL: ${DATABASE_URL:?DATABASE_URL is required}
+      MINIO_ENDPOINT: minio:9000
+      MINIO_ACCESS_KEY: ${MINIO_ACCESS_KEY:?MINIO_ACCESS_KEY is required}
+      MINIO_SECRET_KEY: ${MINIO_SECRET_KEY:?MINIO_SECRET_KEY is required}
+      MINIO_BUCKET: ${MINIO_BUCKET:-icpe-media}
+      MINIO_USE_SSL: "false"
+      CP07_WORKFLOWS_ENABLED: "false"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      minio:
+        condition: service_started
+    networks:
+      - icpe_staging_net
+    command: ["uv", "run", "--no-sync", "icpe", "worker", "run", "media-process", "--health-port", "8081"]
+    healthcheck:
+      test: ["CMD", "uv", "run", "--no-sync", "icpe", "worker", "healthcheck", "--url", "http://127.0.0.1:8081/readyz"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+    cpus: 1.0
+    mem_limit: 768m
+    restart: unless-stopped
+
+  worker-media-retention:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    environment:
+      ICPE_ENV: ${ICPE_ENV:-staging}
+      DATABASE_URL: ${DATABASE_URL:?DATABASE_URL is required}
+      MINIO_ENDPOINT: minio:9000
+      MINIO_ACCESS_KEY: ${MINIO_ACCESS_KEY:?MINIO_ACCESS_KEY is required}
+      MINIO_SECRET_KEY: ${MINIO_SECRET_KEY:?MINIO_SECRET_KEY is required}
+      MINIO_BUCKET: ${MINIO_BUCKET:-icpe-media}
+      MINIO_USE_SSL: "false"
+      CP07_WORKFLOWS_ENABLED: "false"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      minio:
+        condition: service_started
+    networks:
+      - icpe_staging_net
+    command: ["uv", "run", "--no-sync", "icpe", "worker", "run", "media-retention", "--poll-interval", "300", "--health-port", "8081"]
+    healthcheck:
+      test: ["CMD", "uv", "run", "--no-sync", "icpe", "worker", "healthcheck", "--url", "http://127.0.0.1:8081/readyz"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+    cpus: 0.25
+    mem_limit: 256m
+    restart: unless-stopped
+
+volumes:
+  icpe_staging_pg_data:
+  icpe_staging_redis_data:
+  icpe_staging_minio_data:
+
+networks:
+  icpe_staging_net:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.28.0.0/24
