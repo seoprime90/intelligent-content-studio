@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import http.client
 import logging
 import sys
 import urllib.error
@@ -82,7 +83,13 @@ def run_healthcheck(*, url: str, timeout: float = 3.0) -> int:
     try:
         with urllib.request.urlopen(url, timeout=timeout) as resp:
             return 0 if 200 <= resp.status < 300 else 1
-    except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, ValueError):
+    except (
+        urllib.error.URLError,
+        urllib.error.HTTPError,
+        http.client.HTTPException,
+        OSError,
+        ValueError,
+    ):
         return 1
 
 
