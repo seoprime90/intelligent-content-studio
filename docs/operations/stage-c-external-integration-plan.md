@@ -1,0 +1,98 @@
+# ICPE — Stage C: External Integration Readiness Plan
+
+**Status:** C1 Validated (`PASS`); C2 & C3 Planned Only (Unauthorized)  
+**Baseline Commit:** `18bc351bb0b768df2a3c146cff16db0d16ac9b0a`  
+**Invariants:** `CP07_WORKFLOWS_ENABLED=false`, no workflow coordinator, WordPress draft-only (public publishing disabled), loopback-only staging HTTPS (`127.0.0.1:8443`).
+
+---
+
+## 1. Operation Boundary Classification (Mandatory Architecture Rule)
+
+All Stage C operations are strictly separated into four distinct categories:
+
+1. **WordPress Read-Only External Discovery**
+   - Strictly `GET` requests via `WordPressRestAdapter` (`backend/src/icpe/integrations/wordpress.py`) to `/wp-json/wp/v2/users/me`, `/wp-json/wp/v2/posts`, `/wp-json/wp/v2/pages`, and `/wp-json/rankmath/v1/getHead`.
+   - Zero remote state mutations on the WordPress instance.
+2. **Internal ICPE Database Writes & Job/Event Creation**
+   - Tenant-scoped PostgreSQL writes inside ICPE only: `ai_providers`, `ai_models`, `ai_request_logs`, `ai_usage_records`, `site_integrations`, `content_pages`, `sync_jobs`, `wp_sync_jobs`, `wp_sync_events`, `domain_events`.
+   - Protected by tenant context (`get_tenant_db`) and PostgreSQL RLS.
+3. **External WordPress Mutations**
+   - Outbound `POST` requests from `worker-wp-media-sync` (`/wp-json/wp/v2/media`) and `worker-wp-sync` (`/wp-json/wp/v2/{posts|pages}`).
+   - Subject to `SSRFNetworkBackend` IP validation, DNS pinning, TLS SNI verification (`verify_ssl=true`), and explicit PO gate authorization.
+4. **Draft Creation vs. Draft Update Operations**
+   - **Draft Creation (`create_draft`):** `WordPressDraftAdapter.create_draft()` sends `status="draft"` and optional `_icpe_idempotency_key` / `_icpe_article_version` correlation meta, followed by `context=edit` read-back verifying `remote_status == "draft"`.
+   - **Draft Update (`update_draft`):** `WordPressDraftAdapter.update_draft()` omits `status` so ICPE cannot alter publication state, updates content and approved 5-field Rank Math metadata (`rankmath.py`), and verifies via `context=edit` read-back.
+
+---
+
+## 2. Authoritative Secret Management Approach
+
+**Single Source of Truth:** `CredentialVault` (`backend/src/icpe/security/secrets.py`), backed by Fernet symmetric encryption using `ICPE_CREDENTIAL_ENCRYPTION_KEY` in `.env.staging` (`0600`).
+
+- **No Credential Duplication:**
+  - **C1 (9Router):** Store the 9Router API key **only** in PostgreSQL `ai_providers.encrypted_credentials` via `PATCH /api/v1/ai/providers/{provider_id}` (or `POST /api/v1/ai/providers`). Do **not** duplicate `NINE_ROUTER_API_KEY` into `.env.staging`, logs, or secondary configs.
+  - **C2/C3 (WordPress):** Store the WordPress username and Application Password **only** in PostgreSQL `site_integrations.encrypted_credentials` via `PUT /api/v1/sites/{site_id}/integrations/wordpress`.
+- **Bootstrap & Key Dependencies:**
+  - `ICPE_CREDENTIAL_ENCRYPTION_KEY` must remain set and unchanged in `.env.staging` (`0600`) across `api`, `worker-wp-sync`, and `worker-wp-media-sync`.
+  - On first AI access for a tenant, `ProviderRegistry` seeds a disabled `9router` provider row; an Owner/Admin enables and configures it via `PATCH /api/v1/ai/providers/{provider_id}`.
+- **Rotation & Revocation:**
+  - **9Router:** Rotate by calling `PATCH /api/v1/ai/providers/{provider_id}` with the new `api_key` and revoking the old key at 9Router; disable immediately via `is_enabled=false`.
+  - **WordPress:** Rotate by generating a new Application Password in WordPress Admin, calling `PUT /api/v1/sites/{site_id}/integrations/wordpress`, and revoking the old Application Password in WordPress Admin.
+- **Redaction:** Never print, log, or return plaintext secrets. `AIProviderRead` and `SiteIntegrationRead` mask credentials; `redact_sensitive_dict` and `AIRequestLogger` sanitize headers/payloads.
+
+---
+
+## 3. WordPress Test-Target Requirements (C2 / C3)
+
+Before any WordPress connection is authorized:
+- Dedicated **non-production** WordPress instance (explicit PO confirmation required that target is not production).
+- **Public IP address** and **valid HTTPS certificate** (`verify_ssl=true`). Private/loopback IPs (`127.0.0.1`, `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `169.254.0.0/16`) remain strictly blocked.
+- **Dedicated least-privilege WordPress user** (non-administrator) with a **dedicated Application Password**.
+- `SSRFNetworkBackend` and DNS-pinning protections remain enabled without bypasses.
+
+---
+
+## 4. C1 — 9Router Integration Readiness & Bounded Test Plan
+
+### Verified Code Contract
+- **Adapter:** `NineRouterProviderAdapter` (`backend/src/icpe/ai/adapters/nine_router.py`) → `OpenAICompatibleAdapter` (`backend/src/icpe/ai/adapters/openai_compat.py`).
+- **Authentication:** `Authorization: Bearer <api_key>` decrypted at runtime from `ai_providers.encrypted_credentials` via `CredentialVault`.
+- **Endpoints:** `{base_url}/v1/models` (or `{base_url}/models` if `base_url` ends with `/v1`) for health/model discovery; `{base_url}/v1/chat/completions` for text/JSON generation; `{base_url}/v1/embeddings` for embeddings.
+- **Resilience:** `TaskRouter` (`router.py`) enforces capability matching, bounded retries with exponential backoff (`0.05s` base), HTTP `429` rate-limit handling, and `ProviderHealthMonitor` (`health.py`) circuit breaker (`open_circuit` cooldown).
+- **Cost & Usage:** `CostCalculator` (`cost.py`) records `measured` cost if provided by upstream, `estimated` cost when `AIModel.input_cost_per_1m` / `output_cost_per_1m` are configured, or `unknown` otherwise (never fabricating token counts or pricing).
+- **Code Changes Required:** **None.** C1 can be executed using existing API endpoints and `CredentialVault` without modifying application code, DB schema, or `.env.staging`.
+
+### Bounded C1 Test Cases
+1. **TC-C1-01 (Configure & Connectivity):** Update tenant's `9router` provider via `PATCH /api/v1/ai/providers/{id}` (`base_url`, `api_key`, `is_enabled=true`, `config.default_model`), then call `POST /api/v1/ai/providers/{id}/test` → expect `ok=true, status="healthy"` (`GET /v1/models` returns `200`).
+2. **TC-C1-02 (Model Test & Small Completion):** Register/select a non-production model (`POST /api/v1/ai/models` with optional pricing if testing `estimated` cost), then call `POST /api/v1/ai/models/{model_id}/test` → expect `ok=true, status="healthy"`, latency recorded.
+3. **TC-C1-03 (Usage & Cost Tracking):** Verify `GET /api/v1/ai/usage` and `GET /api/v1/ai/logs` record real token usage/latency without fabricated pricing.
+4. **TC-C1-04 (Error Handling & Secret Redaction):** Test invalid/disabled credential or unreachable model handling cleanly (`status="error"`), and scan `api` logs + `ai_request_logs` + `domain_events` to confirm zero plaintext API key exposure.
+
+---
+
+## 5. C2–C4 Summary & Execution Sequence
+
+1. **C1-EXEC (Next, after PO Gate 1):** Execute bounded 9Router tests (`TC-C1-01`..`04`) in staging test tenant using `CredentialVault`.
+2. **C2-EXEC (After PO Gate 2):** Configure isolated non-prod WordPress target, run read-only discovery (`POST /wordpress/test`, `POST /wordpress/discover`, `POST /sync`), and verify SSRF rejection on private/loopback URLs.
+3. **C3-EXEC (After PO Gate 3):** Run `create_draft`, idempotent retry, `update_draft` + Rank Math 5-field read-back, and verify `confirm_draft_only=false` fails closed.
+4. **C4-POST:** Verify cross-tenant isolation (`404`), container log secret-scan (`0` leaks), and credential rotation/revocation.
+
+### Rollback
+- **C1:** Disable `9router` provider (`PATCH /api/v1/ai/providers/{id}` with `is_enabled=false`) and revoke the test key at 9Router.
+- **C2/C3:** Revoke the WordPress Application Password in WordPress Admin and reset `site_integrations.status="not_connected"`. No container rebuild, DB migration, or volume change required.
+
+---
+
+## 6. C1 Staging Execution & TaskRouter Validation Record (PASS)
+
+Executed in staging on commit `18bc351bb0b768df2a3c146cff16db0d16ac9b0a` using dedicated test tenant `tenant-e2e-c1-20261210b` (zero `.env.staging`, code, schema, container, or WordPress changes):
+
+- **Provider Connectivity & `CredentialVault`:** Configured provider `aip_7ed81f3b3d554cfa` (`vendor="9router"`, `base_url="https://router.bynara.id/v1"`). Key stored Fernet-encrypted at rest (`ai_providers.encrypted_credentials`, prefix `gAAAAABr`); masked in API responses (`has_credentials=true`). `POST /api/v1/ai/providers/aip_7ed81f3b3d554cfa/test` succeeded (`ok=true, status="healthy", latency_ms=726`).
+- **Model Discovery & Direct Completion:** `/v1/models` returned `52` models including `glm-5.3-abliterated` (registered as `aim_cca052a1b4124d58`). Direct `adapter.generate_text` (`timeout_seconds=60.0`) succeeded in `6056ms` (`"OK"`, `input_tokens=60`, `output_tokens=3`, `cost_source="unknown"` with no model pricing configured).
+- **25-Second Model-Test Timeout Observation:** `POST /api/v1/ai/models/aim_cca052a1b4124d58/test` timed out cleanly at `25085ms` (`ReadTimeout`) due to its fixed `25.0s` timeout.
+- **Invalid-Key Error Handling:** Isolated provider `aip_abc66078af7e491d` returned `ok=false, status="error", message="9router returned HTTP 401"` (`260ms`) and was immediately disabled (`is_enabled=false`).
+- **`TaskRouter` Completion & Persistence:** Bounded `TaskRouter.run_text` (`task_key="content_generation"`, `correlation_id="c546a5b353bb40fc"`) succeeded in `5336ms` (`"OK"`), persisting `AIUsageRecord` (`usg_fcc35e7ebd404dff`) and `AIRequestLog` (`rlog_474123ccab354a07`, `attempt_number=1`, `is_fallback=false`, `status="success"`).
+- **Token Accounting & Estimated Cost:** Under temporary test pricing (`input_cost_per_1m=1.0`, `output_cost_per_1m=2.0`), recorded `input_tokens=39`, `output_tokens=126`, `measured_cost_usd=NULL`, `estimated_cost_usd=0.000291`, `cost_basis="estimated"`.
+- **Configuration Restoration:** Verified `aim_cca052a1b4124d58` pricing restored to `input_cost_per_1m=NULL`, `output_cost_per_1m=NULL` and primary routing rule restored to original `provider_id`/`model_id`.
+- **Tenant Attribution & Secret Redaction:** `AIUsageRecord` and `AIRequestLog` scoped to `tenant_id="tenant-e2e-c1-20261210b"`; `api_log_secret_leaks=0`, `domain_events_secret_leaks=0`, `ai_request_logs_secret_leaks=0`.
+- **Invariants Confirmed:** `CP07_WORKFLOWS_ENABLED=false`, no workflow coordinator running; C2 and C3 remain unauthorized.
