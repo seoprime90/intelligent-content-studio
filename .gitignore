@@ -47,6 +47,9 @@ htmlcov/
 .env.*
 !.env.example
 
+# Staging TLS certificates and private keys (never commit)
+/certs/
+
 # Playwright MCP logs and snapshots
 .playwright-mcp/
 

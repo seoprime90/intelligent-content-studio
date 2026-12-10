@@ -84,7 +84,7 @@ services:
     environment:
       ICPE_ENV: ${ICPE_ENV:-staging}
       ICPE_AUTH_MODE: ${ICPE_AUTH_MODE:-bearer_jwt}
-      ICPE_CORS_ORIGINS: ${ICPE_CORS_ORIGINS:-http://127.0.0.1:8080}
+      ICPE_CORS_ORIGINS: ${ICPE_CORS_ORIGINS:-https://127.0.0.1:8443,https://localhost:8443}
       ICPE_JWT_ACTIVE_KID: ${ICPE_JWT_ACTIVE_KID:?ICPE_JWT_ACTIVE_KID is required}
       ICPE_JWT_PRIVATE_KEY_PEM: ${ICPE_JWT_PRIVATE_KEY_PEM:?ICPE_JWT_PRIVATE_KEY_PEM is required}
       ICPE_JWT_VERIFICATION_KEYS: ${ICPE_JWT_VERIFICATION_KEYS:?ICPE_JWT_VERIFICATION_KEYS is required}
@@ -182,9 +182,10 @@ services:
   proxy:
     image: nginx:1.27-alpine
     ports:
-      - "127.0.0.1:8080:8080"
+      - "127.0.0.1:8443:8443"
     volumes:
       - ./deploy/staging/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+      - ./certs:/etc/nginx/certs:ro
     depends_on:
       api:
         condition: service_healthy
