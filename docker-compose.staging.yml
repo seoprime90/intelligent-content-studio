@@ -311,7 +311,13 @@ services:
       - icpe_staging_net
     command: ["uv", "run", "--no-sync", "icpe", "worker", "run", "media-retention", "--poll-interval", "300", "--health-port", "8081"]
     healthcheck:
-      test: ["CMD", "uv", "run", "--no-sync", "icpe", "worker", "healthcheck", "--url", "http://127.0.0.1:8081/readyz"]
+      test:
+        [
+          "CMD",
+          "/app/backend/.venv/bin/python",
+          "-c",
+          "import sys, urllib.request; r = urllib.request.urlopen('http://127.0.0.1:8081/readyz', timeout=3); sys.exit(0 if 200 <= r.status < 300 else 1)",
+        ]
       interval: 15s
       timeout: 10s
       retries: 5

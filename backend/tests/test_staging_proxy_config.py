@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import ipaddress
+import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -98,3 +101,72 @@ async def test_staging_proxy_ip_trust_boundary_rejects_sibling_container_spoofin
         )
         assert untrusted_resp.status_code == 200
         assert untrusted_resp.json() == {"client_host": "172.28.0.20", "scheme": "http"}
+
+
+@pytest.mark.asyncio
+async def test_staging_media_retention_healthcheck_uses_lightweight_probe() -> None:
+    from icpe.workers.health import WorkerHealthServer
+
+    compose_data: dict[str, Any] = yaml.safe_load(_STAGING_COMPOSE_PATH.read_text(encoding="utf-8"))
+    svc = compose_data["services"]["worker-media-retention"]
+    hc = svc["healthcheck"]
+    assert hc["interval"] == "15s"
+    assert hc["timeout"] == "10s"
+    assert hc["retries"] == 5
+    assert svc["cpus"] == 0.25
+    assert svc["mem_limit"] == "256m"
+
+    test_cmd: list[str] = hc["test"]
+    assert test_cmd[0:3] == ["CMD", "/app/backend/.venv/bin/python", "-c"]
+    probe_code = test_cmd[3]
+    assert "http://127.0.0.1:8081/readyz" in probe_code
+    assert "uv" not in " ".join(test_cmd)
+    assert "icpe.cli" not in probe_code
+
+    ready_flag = True
+
+    async def _probe() -> tuple[bool, dict[str, str]]:
+        return ready_flag, {"postgres": "ok" if ready_flag else "error"}
+
+    server = WorkerHealthServer(
+        worker_name="media-retention",
+        readiness_probe=_probe,
+        host="127.0.0.1",
+        port=0,
+    )
+    await server.start()
+    try:
+        assert server.bound_port is not None
+        port_probe_code = probe_code.replace(":8081", f":{server.bound_port}")
+
+        res_ok = await asyncio.to_thread(
+            subprocess.run,
+            [sys.executable, "-c", port_probe_code],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        assert res_ok.returncode == 0
+
+        ready_flag = False
+        res_not_ready = await asyncio.to_thread(
+            subprocess.run,
+            [sys.executable, "-c", port_probe_code],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        assert res_not_ready.returncode != 0
+
+        ready_flag = True
+        server.mark_stopping()
+        res_stopping = await asyncio.to_thread(
+            subprocess.run,
+            [sys.executable, "-c", port_probe_code],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        assert res_stopping.returncode != 0
+    finally:
+        await server.close()
