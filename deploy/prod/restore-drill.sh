@@ -27,12 +27,22 @@ docker run -d --name "${DRILL_CONTAINER}" \
   -e "POSTGRES_DB=${PG_DB}" \
   postgres:17-alpine >/dev/null
 
-for _ in $(seq 1 30); do
-  if docker exec "${DRILL_CONTAINER}" pg_isready -U "${PG_USER}" -d "${PG_DB}" >/dev/null 2>&1; then
-    break
+READY_STREAK=0
+for _ in $(seq 1 60); do
+  if docker exec "${DRILL_CONTAINER}" psql -U "${PG_USER}" -d "${PG_DB}" -tAc "SELECT 1;" >/dev/null 2>&1; then
+    READY_STREAK=$((READY_STREAK + 1))
+    if [[ "${READY_STREAK}" -ge 2 ]]; then
+      break
+    fi
+  else
+    READY_STREAK=0
   fi
   sleep 1
 done
+if [[ "${READY_STREAK}" -lt 2 ]]; then
+  echo "ERROR: Restore-drill PostgreSQL container did not become ready in time" >&2
+  exit 1
+fi
 
 echo "Creating stub non-owner roles if absent and restoring dump..."
 docker exec "${DRILL_CONTAINER}" psql -U "${PG_USER}" -d "${PG_DB}" -v ON_ERROR_STOP=1 -c \
