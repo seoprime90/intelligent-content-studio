@@ -79,3 +79,17 @@ class CredentialVault:
             else:
                 safe[k] = v
         return safe
+
+
+def build_credential_vault(
+    *,
+    key: str,
+    icpe_env: str,
+) -> CredentialVault:
+    """Build the runtime CredentialVault matching API and worker configuration."""
+    allow_ephemeral = icpe_env != "production"
+    return CredentialVault(
+        key=key,
+        fallback_seed="icpe-dev-ephemeral-vault" if allow_ephemeral else "",
+        allow_ephemeral=allow_ephemeral,
+    )

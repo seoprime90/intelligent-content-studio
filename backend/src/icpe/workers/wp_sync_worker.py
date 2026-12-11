@@ -27,7 +27,7 @@ from icpe.repositories.wp_capabilities import WordPressCapabilityRepository
 from icpe.repositories.wp_media import WordPressMediaRepository
 from icpe.repositories.wp_sync import WordPressSyncRepository
 from icpe.security.network import SSRFError
-from icpe.security.secrets import CredentialVault
+from icpe.security.secrets import CredentialVault, build_credential_vault
 from icpe.services.gutenberg import (
     ResolvedMediaAsset,
     normalize_gutenberg_content,
@@ -53,6 +53,7 @@ class WordPressSyncWorker:
         wakeup_bus: WordPressWakeupBus | None = None,
         adapter_factory: Callable[..., WordPressDraftAdapter] | None = None,
         rankmath_adapter_factory: Callable[..., RankMathAdapter] | None = None,
+        credential_vault: CredentialVault | None = None,
     ) -> None:
         self._session_factory = session_factory or get_session_factory()
         self.worker_id = worker_id or f"wp-worker-{uuid.uuid4().hex[:12]}"
@@ -69,7 +70,12 @@ class WordPressSyncWorker:
         self._project_repo = ContentProjectRepository()
         self._article_repo = ArticleRepository()
         self._seo_repo = SeoEnrichmentRepository()
-        self._site_repo = SiteRepository(CredentialVault())
+        settings = get_settings()
+        vault = credential_vault or build_credential_vault(
+            key=settings.icpe_credential_encryption_key,
+            icpe_env=settings.icpe_env,
+        )
+        self._site_repo = SiteRepository(vault)
         self._cap_repo = WordPressCapabilityRepository()
         self._media_repo = MediaRepository()
         self._wp_media_repo = WordPressMediaRepository()
