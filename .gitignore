@@ -46,6 +46,11 @@ htmlcov/
 .env
 .env.*
 !.env.example
+!.env.prod.example
+
+# TLS certificates and private keys (never commit)
+/certs/
+/deploy/prod/certs/
 
 # Staging TLS certificates and private keys (never commit)
 /certs/
