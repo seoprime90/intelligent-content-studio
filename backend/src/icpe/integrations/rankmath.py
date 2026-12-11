@@ -28,7 +28,10 @@ class RankMathSyncResult:
     verified: bool
     strategy_used: Literal["rest_meta", "rankmath_api", "none"]
     submitted_keys: list[str] = field(default_factory=list)
+    verified_fields: list[str] = field(default_factory=list)
+    unverified_fields: list[str] = field(default_factory=list)
     mismatched_fields: dict[str, str] = field(default_factory=dict)
+    remote_modified_gmt: str | None = None
     error_code: str | None = None
     message: str = ""
 
@@ -111,6 +114,13 @@ def verify_rankmath_readback(
         elif key == "rank_math_robots" and _normalize_robots(actual) != _normalize_robots(expected):
             mismatches[key] = f"expected {expected!r}, got {actual!r}"
     return mismatches
+
+
+def _extract_modified_gmt(payload: Any) -> str | None:
+    if not isinstance(payload, Mapping):
+        return None
+    val = payload.get("modified_gmt")
+    return str(val) if isinstance(val, str) and val.strip() else None
 
 
 def _is_rest_meta_incompatibility(resp: httpx.Response) -> bool:
@@ -229,6 +239,7 @@ class RankMathAdapter:
             )
 
         strategy_used: Literal["rest_meta", "rankmath_api"] = advertised_mode
+        write_modified_gmt: str | None = None
         try:
             if advertised_mode == "rest_meta":
                 # Primary write: POST /wp-json/wp/v2/posts/{id} with `meta` ONLY.
@@ -281,6 +292,12 @@ class RankMathAdapter:
                     message=f"Rank Math write failed with HTTP {write_resp.status_code}.",
                 )
 
+            if strategy_used == "rest_meta":
+                try:
+                    write_modified_gmt = _extract_modified_gmt(write_resp.json())
+                except ValueError:
+                    write_modified_gmt = None
+
             # Mandatory authenticated `context=edit` read-back verification.
             readback_resp = await client.get(
                 f"{self.base_url}/wp-json/wp/v2/posts/{wp_post_id}",
@@ -292,6 +309,7 @@ class RankMathAdapter:
                     verified=False,
                     strategy_used=strategy_used,
                     submitted_keys=submitted_keys,
+                    remote_modified_gmt=write_modified_gmt,
                     error_code="rankmath_auth_failed",
                     message=(
                         f"Rank Math read-back rejected with HTTP {readback_resp.status_code}."
@@ -303,11 +321,13 @@ class RankMathAdapter:
                     verified=False,
                     strategy_used=strategy_used,
                     submitted_keys=submitted_keys,
+                    remote_modified_gmt=write_modified_gmt,
                     error_code="rankmath_readback_failed",
                     message=(f"Rank Math read-back failed with HTTP {readback_resp.status_code}."),
                 )
 
             payload = readback_resp.json()
+            remote_modified_gmt = _extract_modified_gmt(payload) or write_modified_gmt
             observed_meta = payload.get("meta") if isinstance(payload, dict) else None
             if not isinstance(observed_meta, dict):
                 return RankMathSyncResult(
@@ -315,6 +335,7 @@ class RankMathAdapter:
                     verified=False,
                     strategy_used=strategy_used,
                     submitted_keys=submitted_keys,
+                    remote_modified_gmt=remote_modified_gmt,
                     error_code="rankmath_readback_mismatch",
                     message=(
                         "WordPress context=edit response did not expose `meta`; "
@@ -322,30 +343,85 @@ class RankMathAdapter:
                     ),
                 )
 
+            has_missing_on_readback = any(
+                k not in observed_meta or observed_meta[k] is None for k in filtered_meta
+            )
+            exposed_meta_keys = (
+                await self._fetch_exposed_rest_meta_keys(client)
+                if strategy_used == "rest_meta" and has_missing_on_readback
+                else None
+            )
+            if exposed_meta_keys is None:
+                verifiable_meta = dict(filtered_meta)
+                unverified_fields: list[str] = []
+            else:
+                verifiable_meta = {
+                    k: v
+                    for k, v in filtered_meta.items()
+                    if k in exposed_meta_keys
+                    or (k in observed_meta and observed_meta[k] is not None)
+                }
+                unverified_fields = [k for k in submitted_keys if k not in verifiable_meta]
+
             mismatches = verify_rankmath_readback(
-                submitted_meta=filtered_meta,
+                submitted_meta=verifiable_meta,
                 observed_meta=observed_meta,
             )
+            verified_fields = [k for k in verifiable_meta if k not in mismatches]
             if mismatches:
                 return RankMathSyncResult(
                     ok=False,
                     verified=False,
                     strategy_used=strategy_used,
                     submitted_keys=submitted_keys,
+                    verified_fields=verified_fields,
+                    unverified_fields=unverified_fields,
                     mismatched_fields=mismatches,
+                    remote_modified_gmt=remote_modified_gmt,
                     error_code="rankmath_readback_mismatch",
                     message=(
                         "Rank Math read-back verification failed for fields: "
                         + ", ".join(sorted(mismatches.keys()))
                     ),
                 )
+            if not verified_fields:
+                return RankMathSyncResult(
+                    ok=False,
+                    verified=False,
+                    strategy_used=strategy_used,
+                    submitted_keys=submitted_keys,
+                    verified_fields=[],
+                    unverified_fields=unverified_fields,
+                    mismatched_fields={k: "missing_on_readback" for k in unverified_fields},
+                    remote_modified_gmt=remote_modified_gmt,
+                    error_code="rankmath_readback_mismatch",
+                    message=(
+                        "Rank Math read-back verification failed: no submitted fields were "
+                        "exposed for verification."
+                    ),
+                )
 
+            all_verified = len(unverified_fields) == 0
+            msg = (
+                "Rank Math metadata written and verified via context=edit read-back."
+                if all_verified
+                else (
+                    "Rank Math metadata written; verified fields: "
+                    + ", ".join(sorted(verified_fields))
+                    + "; unverified (not exposed in REST schema): "
+                    + ", ".join(sorted(unverified_fields))
+                    + "."
+                )
+            )
             return RankMathSyncResult(
                 ok=True,
-                verified=True,
+                verified=all_verified,
                 strategy_used=strategy_used,
                 submitted_keys=submitted_keys,
-                message="Rank Math metadata written and verified via context=edit read-back.",
+                verified_fields=verified_fields,
+                unverified_fields=unverified_fields,
+                remote_modified_gmt=remote_modified_gmt,
+                message=msg,
             )
         except (SSRFError, httpx.HTTPError, ValueError) as exc:
             return RankMathSyncResult(
@@ -359,6 +435,30 @@ class RankMathAdapter:
         finally:
             if owns:
                 await client.aclose()
+
+    async def _fetch_exposed_rest_meta_keys(
+        self, client: httpx.AsyncClient
+    ) -> set[str] | None:
+        """Inspect `OPTIONS /wp/v2/posts` schema to learn which `meta` keys are REST-readable."""
+        try:
+            opt_resp = await client.request("OPTIONS", f"{self.base_url}/wp-json/wp/v2/posts")
+        except (httpx.HTTPError, ValueError):
+            return None
+        if opt_resp.status_code != 200:
+            return None
+        try:
+            opt_payload = opt_resp.json()
+        except ValueError:
+            return None
+        if not isinstance(opt_payload, dict):
+            return None
+        schema = opt_payload.get("schema")
+        props = schema.get("properties") if isinstance(schema, dict) else None
+        meta_schema = props.get("meta") if isinstance(props, dict) else None
+        meta_props = meta_schema.get("properties") if isinstance(meta_schema, dict) else None
+        if not isinstance(meta_props, dict) or not meta_props:
+            return None
+        return {str(k) for k in meta_props}
 
     async def _post_update_meta(
         self,

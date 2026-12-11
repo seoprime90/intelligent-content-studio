@@ -1145,7 +1145,7 @@ class WordPressSyncWorker:
         )
         now = datetime.now(UTC)
         async with open_tenant_session(tenant_id, session_factory=self._session_factory) as db:
-            if rm_result.ok and rm_result.verified:
+            if rm_result.ok:
                 ok = await self._sync_repo.transition_job(
                     db,
                     tenant_id=tenant_id,
@@ -1160,6 +1160,9 @@ class WordPressSyncWorker:
                         "wp_post_id": wp_post_id,
                         "strategy": rm_result.strategy_used,
                         "submitted_keys": rm_result.submitted_keys,
+                        "verified": rm_result.verified,
+                        "verified_fields": rm_result.verified_fields,
+                        "unverified_fields": rm_result.unverified_fields,
                     },
                 )
                 if not ok:
@@ -1173,9 +1176,11 @@ class WordPressSyncWorker:
                     mapping.seo_version = seo_version
                     mapping.sync_status = "synced"
                     mapping.seo_sync_error = None
+                    if rm_result.remote_modified_gmt:
+                        mapping.remote_modified_gmt = rm_result.remote_modified_gmt
                     mapping.last_synced_at = now
                 await self._cap_repo.mark_rankmath_write_verified(
-                    db, tenant_id=tenant_id, site_id=site_id, verified=True
+                    db, tenant_id=tenant_id, site_id=site_id, verified=rm_result.verified
                 )
                 await db.commit()
                 return
@@ -1195,6 +1200,8 @@ class WordPressSyncWorker:
                 details_json={
                     "wp_post_id": wp_post_id,
                     "strategy": rm_result.strategy_used,
+                    "verified_fields": rm_result.verified_fields,
+                    "unverified_fields": rm_result.unverified_fields,
                     "mismatched_fields": rm_result.mismatched_fields,
                 },
             )
@@ -1207,6 +1214,8 @@ class WordPressSyncWorker:
             if mapping is not None:
                 mapping.sync_status = "partial_seo_failed"
                 mapping.seo_sync_error = rm_result.message
+                if rm_result.remote_modified_gmt:
+                    mapping.remote_modified_gmt = rm_result.remote_modified_gmt
                 mapping.last_synced_at = now
             await self._cap_repo.mark_rankmath_write_verified(
                 db, tenant_id=tenant_id, site_id=site_id, verified=False
