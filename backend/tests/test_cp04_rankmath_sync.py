@@ -505,6 +505,9 @@ async def test_readback_mismatch_marks_partial_failure_and_preserves_draft(
         mock.post("https://wp-rm.example/wp-json/wp/v2/posts/601").mock(
             return_value=httpx.Response(200, json={"id": 601, "status": "draft", "meta": {}})
         )
+        mock.request("OPTIONS", "https://wp-rm.example/wp-json/wp/v2/posts").mock(
+            return_value=httpx.Response(404)
+        )
         # Read-back returns mismatched title and missing description
         mock.get("https://wp-rm.example/wp-json/wp/v2/posts/601").mock(
             return_value=httpx.Response(
@@ -794,6 +797,9 @@ async def test_retry_seo_sync_fencing_prevents_stale_worker_update(
         mock.post("https://wp-rm.example/wp-json/wp/v2/posts/801").mock(
             side_effect=_steal_lease_then_ok
         )
+        mock.request("OPTIONS", "https://wp-rm.example/wp-json/wp/v2/posts").mock(
+            return_value=httpx.Response(404)
+        )
         mock.get("https://wp-rm.example/wp-json/wp/v2/posts/801").mock(
             return_value=httpx.Response(200, json={"id": 801, "status": "draft", "meta": {}})
         )
@@ -954,3 +960,428 @@ async def test_worker_propagates_rankmath_api_available_and_enforces_fallback_po
     assert final_job["status"] == "completed"
     await db_session.refresh(cap)
     assert cap.rankmath_write_verified is True
+
+
+@pytest.mark.asyncio
+async def test_capability_driven_rankmath_verifies_readable_fields_and_tracks_unverified_fields(
+    api_client: AsyncClient, db_session: AsyncSession, db_engine: AsyncEngine
+) -> None:
+    """Only REST-exposed Rank Math fields are verified; unexposed fields stay unverified."""
+    ids = await _seed_rankmath_project(
+        db_session, tenant_id="tenant-rm-cap-driven", advertised_mode="rest_meta"
+    )
+    headers = {"X-Tenant-Id": ids["tenant_id"], "X-Dev-User": "editor-1", "X-Role": "editor"}
+
+    resp = await api_client.post(
+        f"/api/v1/projects/{ids['project_id']}/wordpress/drafts",
+        headers=headers,
+        json={"confirm_draft_only": True},
+    )
+    assert resp.status_code == 202
+    job_id = resp.json()["id"]
+
+    factory = async_sessionmaker(bind=db_engine, expire_on_commit=False, autoflush=False)
+    worker = WordPressSyncWorker(session_factory=factory, worker_id="worker-rm-cap")
+
+    with respx.mock(assert_all_called=False) as mock:
+        mock.get("https://wp-rm.example/wp-json/wp/v2/posts").mock(
+            return_value=httpx.Response(200, headers={"X-WP-TotalPages": "1"}, json=[])
+        )
+        mock.post("https://wp-rm.example/wp-json/wp/v2/posts").mock(
+            return_value=httpx.Response(
+                201,
+                json={
+                    "id": 910,
+                    "status": "draft",
+                    "modified_gmt": "2026-12-06T12:00:00",
+                    "link": "https://wp-rm.example/?p=910&preview=true",
+                    "slug": "rankmath-persian-draft",
+                    "title": {"raw": "مقاله تستی رنک‌مث"},
+                    "content": {
+                        "raw": (
+                            "<!-- wp:paragraph -->\n"
+                            "<p>محتوای تستی برای سئو.</p>\n"
+                            "<!-- /wp:paragraph -->"
+                        )
+                    },
+                },
+            )
+        )
+        mock.post("https://wp-rm.example/wp-json/wp/v2/posts/910").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "id": 910,
+                    "status": "draft",
+                    "modified_gmt": "2026-12-06T12:00:02",
+                    "meta": {},
+                },
+            )
+        )
+        mock.request("OPTIONS", "https://wp-rm.example/wp-json/wp/v2/posts").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "schema": {
+                        "properties": {
+                            "meta": {
+                                "properties": {
+                                    "rank_math_title": {"type": "string"},
+                                    "rank_math_description": {"type": "string"},
+                                }
+                            }
+                        }
+                    }
+                },
+            )
+        )
+        mock.get("https://wp-rm.example/wp-json/wp/v2/posts/910").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "id": 910,
+                    "type": "post",
+                    "status": "draft",
+                    "modified_gmt": "2026-12-06T12:00:02",
+                    "link": "https://wp-rm.example/?p=910&preview=true",
+                    "slug": "rankmath-persian-draft",
+                    "title": {"raw": "مقاله تستی رنک‌مث"},
+                    "content": {
+                        "raw": (
+                            "<!-- wp:paragraph -->\n"
+                            "<p>محتوای تستی برای سئو.</p>\n"
+                            "<!-- /wp:paragraph -->"
+                        )
+                    },
+                    "meta": {
+                        "rank_math_title": "عنوان سئو رنک‌مث",
+                        "rank_math_description": "توضیحات متای رنک‌مث",
+                        "_icpe_article_version": "1",
+                    },
+                },
+            )
+        )
+        assert await worker.poll_once() == 1
+
+    job_data = (await api_client.get(f"/api/v1/wordpress/jobs/{job_id}", headers=headers)).json()
+    assert job_data["status"] == "completed"
+    synced_evt = [e for e in job_data["events"] if e["step"] == "rankmath_synced"][0]
+    assert synced_evt["details_json"]["verified"] is False
+    assert set(synced_evt["details_json"]["verified_fields"]) == {
+        "rank_math_title",
+        "rank_math_description",
+    }
+    assert set(synced_evt["details_json"]["unverified_fields"]) == {
+        "rank_math_focus_keyword",
+        "rank_math_canonical_url",
+        "rank_math_robots",
+    }
+
+    mapping_data = (
+        await api_client.get(
+            f"/api/v1/projects/{ids['project_id']}/wordpress/mapping", headers=headers
+        )
+    ).json()
+    assert mapping_data["sync_status"] == "synced"
+    assert mapping_data["remote_modified_gmt"] == "2026-12-06T12:00:02"
+
+    cap = (
+        await db_session.execute(
+            select(WordPressSiteCapability).where(WordPressSiteCapability.site_id == ids["site_id"])
+        )
+    ).scalar_one()
+    assert cap.rankmath_write_verified is False
+
+    # Subsequent legitimate update_draft must NOT trigger remote_modified_drift.
+    upd_resp = await api_client.post(
+        f"/api/v1/projects/{ids['project_id']}/wordpress/drafts/update",
+        headers=headers,
+        json={"expected_wp_post_id": "910", "confirm_draft_only": True},
+    )
+    assert upd_resp.status_code == 202
+    upd_job_id = upd_resp.json()["id"]
+
+    with respx.mock(assert_all_called=False) as mock:
+        current_modified = "2026-12-06T12:00:02"
+        current_title = "مقاله تستی رنک‌مث"
+        current_content = "<!-- wp:paragraph --><p>محتوای تستی برای سئو.</p><!-- /wp:paragraph -->"
+
+        def _get_910(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                json={
+                    "id": 910,
+                    "type": "post",
+                    "status": "draft",
+                    "modified_gmt": current_modified,
+                    "link": "https://wp-rm.example/?p=910&preview=true",
+                    "slug": "rankmath-persian-draft",
+                    "title": {"raw": current_title},
+                    "content": {"raw": current_content},
+                    "meta": {
+                        "rank_math_title": "عنوان سئو رنک‌مث",
+                        "rank_math_description": "توضیحات متای رنک‌مث",
+                        "_icpe_article_version": "1",
+                    },
+                },
+            )
+
+        def _post_910(request: httpx.Request) -> httpx.Response:
+            nonlocal current_modified, current_title, current_content
+            payload = json.loads(request.content.decode("utf-8"))
+            if "title" in payload:
+                current_title = str(payload["title"])
+            if "content" in payload:
+                current_content = str(payload["content"])
+            current_modified = "2026-12-06T12:00:05"
+            return httpx.Response(
+                200,
+                json={
+                    "id": 910,
+                    "type": "post",
+                    "status": "draft",
+                    "modified_gmt": current_modified,
+                    "link": "https://wp-rm.example/?p=910&preview=true",
+                    "slug": "rankmath-persian-draft",
+                    "title": {"raw": current_title},
+                    "content": {"raw": current_content},
+                    "meta": {
+                        "rank_math_title": "عنوان سئو رنک‌مث",
+                        "rank_math_description": "توضیحات متای رنک‌مث",
+                        "_icpe_article_version": "1",
+                    },
+                },
+            )
+
+        mock.get("https://wp-rm.example/wp-json/wp/v2/posts/910").mock(side_effect=_get_910)
+        mock.post("https://wp-rm.example/wp-json/wp/v2/posts/910").mock(side_effect=_post_910)
+        mock.request("OPTIONS", "https://wp-rm.example/wp-json/wp/v2/posts").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "schema": {
+                        "properties": {
+                            "meta": {
+                                "properties": {
+                                    "rank_math_title": {"type": "string"},
+                                    "rank_math_description": {"type": "string"},
+                                }
+                            }
+                        }
+                    }
+                },
+            )
+        )
+        assert await worker.poll_once() == 1
+
+    upd_job = (await api_client.get(f"/api/v1/wordpress/jobs/{upd_job_id}", headers=headers)).json()
+    assert upd_job["status"] == "completed", f"upd_job={upd_job}"
+
+
+@pytest.mark.asyncio
+async def test_partial_failure_updates_remote_modified_gmt_and_preserves_genuine_drift(
+    api_client: AsyncClient, db_session: AsyncSession, db_engine: AsyncEngine
+) -> None:
+    """Partial Rank Math failure updates remote_modified_gmt; genuine drift still blocks."""
+    ids = await _seed_rankmath_project(
+        db_session, tenant_id="tenant-rm-partial-gmt", advertised_mode="rest_meta"
+    )
+    headers = {"X-Tenant-Id": ids["tenant_id"], "X-Dev-User": "editor-1", "X-Role": "editor"}
+
+    resp = await api_client.post(
+        f"/api/v1/projects/{ids['project_id']}/wordpress/drafts",
+        headers=headers,
+        json={"confirm_draft_only": True},
+    )
+    assert resp.status_code == 202
+    job_id = resp.json()["id"]
+
+    factory = async_sessionmaker(bind=db_engine, expire_on_commit=False, autoflush=False)
+    worker = WordPressSyncWorker(session_factory=factory, worker_id="worker-rm-pgmt")
+
+    with respx.mock(assert_all_called=False) as mock:
+        mock.get("https://wp-rm.example/wp-json/wp/v2/posts").mock(
+            return_value=httpx.Response(200, headers={"X-WP-TotalPages": "1"}, json=[])
+        )
+        mock.post("https://wp-rm.example/wp-json/wp/v2/posts").mock(
+            return_value=httpx.Response(
+                201,
+                json={
+                    "id": 920,
+                    "status": "draft",
+                    "modified_gmt": "2026-12-06T12:00:00",
+                    "link": "https://wp-rm.example/?p=920&preview=true",
+                    "slug": "rankmath-persian-draft",
+                    "title": {"raw": "مقاله تستی رنک‌مث"},
+                    "content": {
+                        "raw": (
+                            "<!-- wp:paragraph -->\n"
+                            "<p>محتوای تستی برای سئو.</p>\n"
+                            "<!-- /wp:paragraph -->"
+                        )
+                    },
+                },
+            )
+        )
+        mock.post("https://wp-rm.example/wp-json/wp/v2/posts/920").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "id": 920,
+                    "status": "draft",
+                    "modified_gmt": "2026-12-06T12:00:03",
+                    "meta": {},
+                },
+            )
+        )
+        mock.request("OPTIONS", "https://wp-rm.example/wp-json/wp/v2/posts").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "schema": {
+                        "properties": {
+                            "meta": {
+                                "properties": {
+                                    "rank_math_title": {"type": "string"},
+                                    "rank_math_description": {"type": "string"},
+                                }
+                            }
+                        }
+                    }
+                },
+            )
+        )
+        # Readable rank_math_title is missing on readback -> genuine partial failure.
+        mock.get("https://wp-rm.example/wp-json/wp/v2/posts/920").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "id": 920,
+                    "type": "post",
+                    "status": "draft",
+                    "modified_gmt": "2026-12-06T12:00:03",
+                    "link": "https://wp-rm.example/?p=920&preview=true",
+                    "slug": "rankmath-persian-draft",
+                    "title": {"raw": "مقاله تستی رنک‌مث"},
+                    "content": {
+                        "raw": (
+                            "<!-- wp:paragraph -->\n"
+                            "<p>محتوای تستی برای سئو.</p>\n"
+                            "<!-- /wp:paragraph -->"
+                        )
+                    },
+                    "meta": {"rank_math_description": "توضیحات متای رنک‌مث"},
+                },
+            )
+        )
+        assert await worker.poll_once() == 1
+
+    job_data = (await api_client.get(f"/api/v1/wordpress/jobs/{job_id}", headers=headers)).json()
+    assert job_data["status"] == "partial_failure"
+    mapping_data = (
+        await api_client.get(
+            f"/api/v1/projects/{ids['project_id']}/wordpress/mapping", headers=headers
+        )
+    ).json()
+    assert mapping_data["sync_status"] == "partial_seo_failed"
+    assert mapping_data["remote_modified_gmt"] == "2026-12-06T12:00:03"
+
+    # Now simulate a genuine external edit in WordPress (modified_gmt -> 12:05:00).
+    upd_resp = await api_client.post(
+        f"/api/v1/projects/{ids['project_id']}/wordpress/drafts/update",
+        headers=headers,
+        json={"expected_wp_post_id": "920", "confirm_draft_only": True},
+    )
+    assert upd_resp.status_code == 202
+    upd_job_id = upd_resp.json()["id"]
+
+    with respx.mock(assert_all_called=False) as mock:
+        mock.get("https://wp-rm.example/wp-json/wp/v2/posts/920").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "id": 920,
+                    "type": "post",
+                    "status": "draft",
+                    "modified_gmt": "2026-12-06T12:05:00",
+                    "title": {"raw": "Externally Edited"},
+                    "content": {"raw": "<p>Externally edited</p>"},
+                    "meta": {},
+                },
+            )
+        )
+        assert await worker.poll_once() == 1
+
+    drift_job = (
+        await api_client.get(f"/api/v1/wordpress/jobs/{upd_job_id}", headers=headers)
+    ).json()
+    assert drift_job["status"] == "requires_attention"
+    assert drift_job["error_code"] == "remote_modified_drift"
+
+
+@pytest.mark.asyncio
+async def test_rankmath_zero_verifiable_fields_and_http_write_failure_fail_closed() -> None:
+    """Zero verifiable fields and HTTP write errors must fail closed, never report verified."""
+    with respx.mock(assert_all_called=False) as mock:
+        mock.post("https://wp-rm.example/wp-json/wp/v2/posts/930").mock(
+            return_value=httpx.Response(
+                200,
+                json={"id": 930, "status": "draft", "modified_gmt": "2026-12-06T12:00:01"},
+            )
+        )
+        mock.get("https://wp-rm.example/wp-json/wp/v2/posts/930").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "id": 930,
+                    "status": "draft",
+                    "modified_gmt": "2026-12-06T12:00:01",
+                    "meta": {"footnotes": ""},
+                },
+            )
+        )
+        mock.request("OPTIONS", "https://wp-rm.example/wp-json/wp/v2/posts").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "schema": {
+                        "properties": {"meta": {"properties": {"footnotes": {"type": "string"}}}}
+                    }
+                },
+            )
+        )
+        async with httpx.AsyncClient() as client:
+            adapter = RankMathAdapter(
+                base_url="https://wp-rm.example",
+                username="u",
+                app_password="p",
+                client=client,
+            )
+            res_zero = await adapter.sync_post_meta(
+                wp_post_id="930",
+                meta={"rank_math_title": "Title"},
+                advertised_mode="rest_meta",
+            )
+            assert res_zero.ok is False
+            assert res_zero.verified is False
+            assert res_zero.error_code == "rankmath_readback_mismatch"
+            assert res_zero.remote_modified_gmt == "2026-12-06T12:00:01"
+
+        mock.post("https://wp-rm.example/wp-json/wp/v2/posts/931").mock(
+            return_value=httpx.Response(500, json={"code": "internal_error"})
+        )
+        async with httpx.AsyncClient() as client:
+            adapter = RankMathAdapter(
+                base_url="https://wp-rm.example",
+                username="u",
+                app_password="p",
+                client=client,
+            )
+            res_http = await adapter.sync_post_meta(
+                wp_post_id="931",
+                meta={"rank_math_title": "Title"},
+                advertised_mode="rest_meta",
+            )
+            assert res_http.ok is False
+            assert res_http.verified is False
+            assert res_http.error_code == "rankmath_http_500"
