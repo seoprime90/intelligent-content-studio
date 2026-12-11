@@ -56,8 +56,11 @@ echo "Starting MinIO volume backup to ${MINIO_ARCHIVE_FILE}..."
 docker run --rm \
   -v "${MINIO_VOLUME}:/data:ro" \
   -v "${BACKUP_DIR}:/backup" \
+  -e "ARCHIVE_NAME=$(basename "${MINIO_ARCHIVE_FILE}")" \
+  -e "HOST_UID=$(id -u)" \
+  -e "HOST_GID=$(id -g)" \
   alpine:3.21 \
-  tar -czf "/backup/$(basename "${MINIO_ARCHIVE_FILE}")" -C /data .
+  sh -c 'tar -czf "/backup/${ARCHIVE_NAME}" -C /data . && chown "${HOST_UID}:${HOST_GID}" "/backup/${ARCHIVE_NAME}" && chmod 600 "/backup/${ARCHIVE_NAME}"'
 chmod 600 "${MINIO_ARCHIVE_FILE}"
 
 if [[ "${RETENTION_DAYS}" =~ ^[0-9]+$ ]] && [[ "${RETENTION_DAYS}" -gt 0 ]]; then
