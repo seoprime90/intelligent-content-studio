@@ -56,6 +56,9 @@ docker exec "${DRILL_CONTAINER}" psql -U "${PG_USER}" -d "${PG_DB}" -v ON_ERROR_
      IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'icpe_auth_login') THEN
        CREATE ROLE icpe_auth_login NOLOGIN;
      END IF;
+     IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'icpe_mcp_readonly') THEN
+       CREATE ROLE icpe_mcp_readonly NOLOGIN;
+     END IF;
    END \$\$;" >/dev/null
 
 docker exec -i "${DRILL_CONTAINER}" pg_restore -U "${PG_USER}" -d "${PG_DB}" --no-owner --no-privileges < "${DUMP_FILE}"
