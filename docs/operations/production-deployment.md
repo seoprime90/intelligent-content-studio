@@ -47,8 +47,25 @@ docker compose -f docker-compose.prod.yml --env-file .env.prod --profile init ru
 docker compose -f docker-compose.prod.yml --env-file .env.prod up -d
 ```
 
-## 5. Backup, Restore & Rollback
-- **Daily Backup:** Run `./deploy/prod/backup.sh` (cron-safe; creates `0600` `pg_dump -Fc` verified with `pg_restore --list` plus MinIO archive in `/var/backups/icpe-prod`) and sync off-host.
+## 5. Backup, Restore, Encryption & Handover Operations
+- **Initial Tenant Owner Bootstrap (Interactive, No Secret Echo):**
+  ```bash
+  docker compose -f docker-compose.prod.yml --env-file .env.prod exec -T api \
+    uv run --no-sync icpe auth bootstrap-admin \
+      --email "<owner-email>" \
+      --tenant-id "<tenant-id>" \
+      --tenant-name "<tenant-name>" \
+      --ensure \
+      --password-stdin
+  ```
+- **9Router Provider Setup:** Configure the production 9Router endpoint and API key via the ICPE UI/API (`CredentialVault`-encrypted storage) after logging in as the tenant owner. Keep `CP07_WORKFLOWS_ENABLED=false`.
+- **Daily Scheduled Backup (`cron`):** Run `./deploy/prod/backup.sh` daily via `flock` (`0 3 * * * cd /opt/icpe-prod && /usr/bin/flock -n /var/backups/icpe-prod/.backup.lock ./deploy/prod/backup.sh >> /var/backups/icpe-prod/cron.log 2>&1`). Creates `0600` `pg_dump -Fc` (verified via `pg_restore --list`) and MinIO `.tar.gz` in `/var/backups/icpe-prod` with `14`-day retention (`BACKUP_RETENTION_DAYS`).
+- **Client-Side Encryption & Off-Host Replication (`.backup.env`):**
+  - Generate a dedicated `0600` backup encryption key outside `.env.prod` (`openssl rand -base64 32 > /opt/icpe-prod/.backup-enc-key && chmod 600 /opt/icpe-prod/.backup-enc-key`) and store a copy off-host.
+  - Set `BACKUP_ENCRYPTION_KEY_FILE=/opt/icpe-prod/.backup-enc-key` in `/opt/icpe-prod/.backup.env` (`0600`) to produce `.dump.enc` and `.tar.gz.enc` (`AES-256-CBC`, `PBKDF2`, `600000` iterations).
+  - Set `BACKUP_REMOTE_TARGET=<user>@<backup-host>:<dir>` (and optional `BACKUP_REMOTE_SSH_KEY`) in `.backup.env` to `rsync` encrypted `.enc` archives off-host over SSH (`backup.sh` refuses off-host sync if encryption is disabled).
+  - Decrypt an archive before restore: `openssl enc -d -aes-256-cbc -pbkdf2 -iter 600000 -pass file:/opt/icpe-prod/.backup-enc-key -in <file>.enc -out <file>`.
+- **Failure Alerts & Status:** `backup.sh` writes `OK` / `FAILED` to `/var/backups/icpe-prod/LAST_STATUS`, logs to syslog/journald (`icpe-prod-backup`), and posts JSON alerts to `BACKUP_ALERT_WEBHOOK_URL` if configured in `.backup.env`.
 - **Non-Destructive Restore Drill:** Run `./deploy/prod/restore-drill.sh /var/backups/icpe-prod/icpe_prod_pg_<timestamp>.dump` to verify restore into an isolated ephemeral Postgres 17 container without touching live data.
 - **Application Rollback:** Update `ICPE_BACKEND_IMAGE` / `ICPE_FRONTEND_IMAGE` in `.env.prod` to the previous verified `sha-<commit>` tag and run `docker compose -f docker-compose.prod.yml --env-file .env.prod up -d` (never `down -v`).
 - **Database Rollback:** Forward-fix migrations only for live data (never `alembic downgrade` on live production data).
