@@ -1,6 +1,6 @@
 # ICPE — Stage C: External Integration Readiness Plan
 
-**Status:** C1 Validated (`PASS`); C2 & C3 Planned Only (Unauthorized)  
+**Status:** C1 & C2 Validated (`PASS`); C3 Planned Only (Unauthorized)  
 **Baseline Commit:** `18bc351bb0b768df2a3c146cff16db0d16ac9b0a`  
 **Invariants:** `CP07_WORKFLOWS_ENABLED=false`, no workflow coordinator, WordPress draft-only (public publishing disabled), loopback-only staging HTTPS (`127.0.0.1:8443`).
 
@@ -95,4 +95,24 @@ Executed in staging on commit `18bc351bb0b768df2a3c146cff16db0d16ac9b0a` using d
 - **Token Accounting & Estimated Cost:** Under temporary test pricing (`input_cost_per_1m=1.0`, `output_cost_per_1m=2.0`), recorded `input_tokens=39`, `output_tokens=126`, `measured_cost_usd=NULL`, `estimated_cost_usd=0.000291`, `cost_basis="estimated"`.
 - **Configuration Restoration:** Verified `aim_cca052a1b4124d58` pricing restored to `input_cost_per_1m=NULL`, `output_cost_per_1m=NULL` and primary routing rule restored to original `provider_id`/`model_id`.
 - **Tenant Attribution & Secret Redaction:** `AIUsageRecord` and `AIRequestLog` scoped to `tenant_id="tenant-e2e-c1-20261210b"`; `api_log_secret_leaks=0`, `domain_events_secret_leaks=0`, `ai_request_logs_secret_leaks=0`.
-- **Invariants Confirmed:** `CP07_WORKFLOWS_ENABLED=false`, no workflow coordinator running; C2 and C3 remain unauthorized.
+- **Invariants Confirmed:** `CP07_WORKFLOWS_ENABLED=false`, no workflow coordinator running; C3 remains unauthorized.
+
+---
+
+## 7. C2 Staging Execution & Capability Discovery Record (PASS)
+
+Executed in staging on commit `18bc351bb0b768df2a3c146cff16db0d16ac9b0a` using dedicated test tenants `tenant-e2e-c2-20261211091358-b587` (Tenant A) and `tenant-e2e-b-c2-20261211091358-b587` (Tenant B):
+
+- **CredentialVault & WordPress Auth:** Created site `site_c3ae644758664332` (`tele-tools.com`) and encrypted integration `int_e220437ebc914c8b` (`provider="wordpress"`, `status="connected"`, `has_credentials=true` via `CredentialVault`). `POST /api/v1/sites/site_c3ae644758664332/wordpress/test` passed (`ok=true`).
+- **Read-Only Capability & Rank Math Discovery:** `POST /wordpress/discover` + `GET /wordpress/capabilities` persisted `wpc_2ce1999d413b4097`:
+  - `rest_api_available=true`, `media_upload_supported=true`, `post_types_count=13`
+  - `rankmath_detected=true`, `rankmath_advertised_mode="rest_meta"`
+  - `gutenberg_supported=false`, `icpe_correlation_meta_advertised=false`, `wp_version=null` (unavailable)
+- **Discovered Capability Limitations & C3 Implications:**
+  - **`gutenberg_supported=false`:** Target `/wp/v2/types` does not advertise Gutenberg `supports.editor`; C3 preflight/draft generation must account for classic/HTML fallback or target configuration before C3.
+  - **`icpe_correlation_meta_advertised=false`:** Target does not advertise `_icpe_idempotency_key` / `_icpe_article_version` in `OPTIONS /wp/v2/posts` schema; C3 cannot rely on remote correlation-meta deduplication on ambiguous first-write timeouts unless the correlation schema is registered on the test site.
+  - **`wp_version=null`:** WordPress version disclosure is disabled/unavailable on the target (non-blocking for REST v2).
+- **SSRF Negative Tests:** Tested `http://127.0.0.1:8080` (`site_e931ee929fdb4885`), `http://169.254.169.254` (`site_a1e4a7803a874acd`), and `https://172.28.0.10:8443` (`site_f060d52fa329441b`); all blocked before connection (`put_status="error"`, `test_error_code="ssrf_blocked"`, `discover_http=400`).
+- **Cross-Tenant Isolation:** Tenant B (`usr_98358c89770e4981`) received HTTP `404` for both `GET /sites/site_c3ae644758664332` and `GET /sites/site_c3ae644758664332/wordpress/capabilities`.
+- **Log Secret-Redaction Scan:** Streamed `docker logs --since 2026-12-11T09:13:58Z` across all 7 staging containers (`api`, `proxy`, `frontend`, `worker-wp-sync`, `worker-wp-media-sync`, `worker-media-process`, `worker-media-retention`) with `pass_matches=0`.
+- **Scope & Invariants Confirmed:** `wordpress_sync_jobs_count=0`, `sync_jobs_count=0`, `CP07_WORKFLOWS_ENABLED=false`, zero WordPress content mutations, zero code/schema/deploy changes; C3 remains unauthorized.
