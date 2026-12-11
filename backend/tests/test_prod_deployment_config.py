@@ -121,3 +121,19 @@ def test_generate_internal_certs_script_creates_valid_tls_bundle(tmp_path: Path)
         "minio/CAs/internal-ca.crt",
     ):
         assert (out_dir / rel).exists(), f"Missing {rel}"
+
+
+def test_backup_and_restore_drill_scripts_syntax_and_safety() -> None:
+    for rel in ("deploy/prod/backup.sh", "deploy/prod/restore-drill.sh"):
+        path = REPO_ROOT / rel
+        assert path.exists(), f"Missing {rel}"
+        res = subprocess.run(["bash", "-n", str(path)], capture_output=True, text=True, check=True)
+        assert res.returncode == 0
+
+    backup_src = (REPO_ROOT / "deploy/prod/backup.sh").read_text(encoding="utf-8")
+    assert "pg_restore --list" in backup_src
+    assert "chmod 600" in backup_src
+
+    drill_src = (REPO_ROOT / "deploy/prod/restore-drill.sh").read_text(encoding="utf-8")
+    assert "trap cleanup EXIT" in drill_src
+    assert "alembic_version" in drill_src

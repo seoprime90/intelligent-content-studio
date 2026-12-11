@@ -28,6 +28,9 @@ Always pin `ICPE_BACKEND_IMAGE` and `ICPE_FRONTEND_IMAGE` in `.env.prod` to an i
 
 ## 4. Bootstrap Sequence (After `PROD-01` Firewall & DNS Verification)
 ```bash
+# 0. Log in to GHCR with a read-only `read:packages` PAT (GHCR packages are private by default)
+echo "<GHCR_READ_PAT>" | docker login ghcr.io -u <github-user> --password-stdin
+
 # 1. Generate internal CA + Redis/MinIO TLS certs (outside Git)
 ./deploy/prod/generate-internal-certs.sh
 
@@ -45,6 +48,7 @@ docker compose -f docker-compose.prod.yml --env-file .env.prod up -d
 ```
 
 ## 5. Backup, Restore & Rollback
-- **Daily Backup:** Run `pg_dump -Fc` (mode `0600`, verified with `pg_restore --list`) and `mc mirror` to off-host storage.
+- **Daily Backup:** Run `./deploy/prod/backup.sh` (cron-safe; creates `0600` `pg_dump -Fc` verified with `pg_restore --list` plus MinIO archive in `/var/backups/icpe-prod`) and sync off-host.
+- **Non-Destructive Restore Drill:** Run `./deploy/prod/restore-drill.sh /var/backups/icpe-prod/icpe_prod_pg_<timestamp>.dump` to verify restore into an isolated ephemeral Postgres 17 container without touching live data.
 - **Application Rollback:** Update `ICPE_BACKEND_IMAGE` / `ICPE_FRONTEND_IMAGE` in `.env.prod` to the previous verified `sha-<commit>` tag and run `docker compose -f docker-compose.prod.yml --env-file .env.prod up -d` (never `down -v`).
 - **Database Rollback:** Forward-fix migrations only for live data (never `alembic downgrade` on live production data).
