@@ -16,13 +16,21 @@ if [[ ! -f "${ENV_FILE}" ]]; then
   exit 1
 fi
 
-set -a
-# shellcheck disable=SC1090
-. "${ENV_FILE}"
-set +a
+_read_env_var() {
+  local key="$1"
+  local val
+  val="$(grep -E "^${key}=" "${ENV_FILE}" | tail -n 1 | cut -d= -f2- || true)"
+  val="${val%\"}"
+  val="${val#\"}"
+  val="${val%\'}"
+  val="${val#\'}"
+  printf '%s' "${val}"
+}
 
-PG_USER="${POSTGRES_USER:-icpe_migrator}"
-PG_DB="${POSTGRES_DB:-icpe_prod}"
+PG_USER="$(_read_env_var POSTGRES_USER)"
+PG_DB="$(_read_env_var POSTGRES_DB)"
+PG_USER="${PG_USER:-icpe_migrator}"
+PG_DB="${PG_DB:-icpe_prod}"
 
 mkdir -p "${BACKUP_DIR}"
 chmod 700 "${BACKUP_DIR}"
