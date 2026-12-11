@@ -413,8 +413,6 @@ class WordPressRestAdapter:
                         editor_supported: bool | None = (
                             bool(supports.get("editor")) if isinstance(supports, dict) else None
                         )
-                        if editor_supported is True:
-                            caps.gutenberg_supported = True
                         caps.post_types.append(
                             {
                                 "slug": str(slug),
@@ -423,6 +421,11 @@ class WordPressRestAdapter:
                                 "editor_supported": editor_supported,
                             }
                         )
+                    by_slug = {pt["slug"]: pt for pt in caps.post_types}
+                    if "post" in by_slug:
+                        caps.gutenberg_supported = by_slug["post"]["editor_supported"] is True
+                    elif "page" in by_slug:
+                        caps.gutenberg_supported = by_slug["page"]["editor_supported"] is True
 
             # 3. Categories & Tags (best-effort read-only)
             cats_resp = await client.get(

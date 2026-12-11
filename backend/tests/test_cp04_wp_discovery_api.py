@@ -229,6 +229,100 @@ async def test_wordpress_discover_capabilities_edit_context_forbidden_falls_back
 
 
 @pytest.mark.asyncio
+async def test_wordpress_discover_capabilities_aggregate_gutenberg_ignores_auxiliary_types() -> (
+    None
+):
+    base = "https://wp-aux-only.example"
+    with respx.mock(assert_all_called=False) as mock:
+        mock.get(f"{base}/wp-json/").mock(
+            return_value=httpx.Response(200, json={"namespaces": ["wp/v2"], "routes": {}})
+        )
+        mock.get(f"{base}/wp-json/wp/v2/types", params={"context": "edit"}).mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "post": {
+                        "name": "Posts",
+                        "rest_base": "posts",
+                        "supports": {"title": True, "editor": False},
+                    },
+                    "page": {
+                        "name": "Pages",
+                        "rest_base": "pages",
+                        "supports": {"title": True, "editor": True},
+                    },
+                    "wp_block": {
+                        "name": "Patterns",
+                        "rest_base": "blocks",
+                        "supports": {"title": True, "editor": True},
+                    },
+                },
+            )
+        )
+        mock.get(f"{base}/wp-json/wp/v2/categories").mock(return_value=httpx.Response(200, json=[]))
+        mock.get(f"{base}/wp-json/wp/v2/tags").mock(return_value=httpx.Response(200, json=[]))
+        mock.get(f"{base}/wp-json/wp/v2/users/me").mock(
+            return_value=httpx.Response(200, json={"id": 1, "capabilities": {"upload_files": True}})
+        )
+        mock.request("OPTIONS", f"{base}/wp-json/wp/v2/posts").mock(
+            return_value=httpx.Response(200, json={})
+        )
+        mock.get(f"{base}/wp-json/wp/v2/posts").mock(return_value=httpx.Response(200, json=[]))
+
+        adapter = WordPressRestAdapter(
+            base_url=base, username="icpe-bot", app_password="app-password"
+        )
+        caps = await adapter.discover_capabilities()
+
+        by_slug = {pt["slug"]: pt for pt in caps.post_types}
+        assert by_slug["post"]["editor_supported"] is False
+        assert by_slug["page"]["editor_supported"] is True
+        assert by_slug["wp_block"]["editor_supported"] is True
+        assert caps.gutenberg_supported is False
+
+
+@pytest.mark.asyncio
+async def test_wordpress_discover_capabilities_gutenberg_falls_back_to_page() -> None:
+    base = "https://wp-page-only.example"
+    with respx.mock(assert_all_called=False) as mock:
+        mock.get(f"{base}/wp-json/").mock(
+            return_value=httpx.Response(200, json={"namespaces": ["wp/v2"], "routes": {}})
+        )
+        mock.get(f"{base}/wp-json/wp/v2/types", params={"context": "edit"}).mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "page": {
+                        "name": "Pages",
+                        "rest_base": "pages",
+                        "supports": {"title": True, "editor": True},
+                    }
+                },
+            )
+        )
+        mock.get(f"{base}/wp-json/wp/v2/categories").mock(return_value=httpx.Response(200, json=[]))
+        mock.get(f"{base}/wp-json/wp/v2/tags").mock(return_value=httpx.Response(200, json=[]))
+        mock.get(f"{base}/wp-json/wp/v2/users/me").mock(
+            return_value=httpx.Response(
+                200, json={"id": 1, "capabilities": {"upload_files": False}}
+            )
+        )
+        mock.request("OPTIONS", f"{base}/wp-json/wp/v2/posts").mock(
+            return_value=httpx.Response(200, json={})
+        )
+        mock.get(f"{base}/wp-json/wp/v2/posts").mock(return_value=httpx.Response(200, json=[]))
+
+        adapter = WordPressRestAdapter(
+            base_url=base, username="icpe-bot", app_password="app-password"
+        )
+        caps = await adapter.discover_capabilities()
+
+        assert caps.gutenberg_supported is True
+        assert caps.post_types[0]["slug"] == "page"
+        assert caps.post_types[0]["editor_supported"] is True
+
+
+@pytest.mark.asyncio
 async def test_wordpress_cp04_pr1_api_endpoints_rbac_ssrf_and_isolation(
     api_client: AsyncClient,
 ) -> None:

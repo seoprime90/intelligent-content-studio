@@ -82,4 +82,4 @@ add_action('init', function () {
 ## 5. WordPress Capability & Gutenberg Detection (`C2.2`)
 
 - `WordPressRestAdapter.discover_capabilities()` queries `/wp-json/wp/v2/types?context=edit` when authenticated (falling back to `/wp-json/wp/v2/types` on `400`/`401`/`403` or unauthenticated calls), because WordPress omits `supports` in default `context=view`.
-- Each entry in `post_types` records `editor_supported`: `true` or `false` when `supports` is present, and `null` when `supports` is omitted/unavailable (avoiding conflating unknown edit-context availability with unsupported). `gutenberg_supported` is `true` if any discovered post type reports `editor_supported: true`.
+- Each entry in `post_types` records `editor_supported`: `true` or `false` when `supports` is present, and `null` when `supports` is omitted/unavailable (avoiding conflating unknown edit-context availability with unsupported). Aggregate `gutenberg_supported` reflects `post` (`editor_supported == true`), falling back to `page` only if `post` is absent, so auxiliary types such as `wp_block` do not mask a disabled `post` editor.
