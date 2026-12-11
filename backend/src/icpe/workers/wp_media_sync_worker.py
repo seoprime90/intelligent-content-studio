@@ -15,6 +15,7 @@ from pathlib import Path
 import httpx
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from icpe.config import get_settings
 from icpe.db.session import get_session_factory, open_tenant_session
 from icpe.integrations.object_storage import ObjectStorageBackend, ObjectStorageError
 from icpe.integrations.wordpress_media_adapter import WordPressMediaAdapter
@@ -24,7 +25,7 @@ from icpe.repositories.sites import SiteRepository
 from icpe.repositories.wp_capabilities import WordPressCapabilityRepository
 from icpe.repositories.wp_media import WordPressMediaRepository
 from icpe.security.network import SSRFError
-from icpe.security.secrets import CredentialVault
+from icpe.security.secrets import CredentialVault, build_credential_vault
 from icpe.services.wp_media_service import WP_MEDIA_SYNC_WAKEUP_CHANNEL
 from icpe.services.wp_wakeup import WordPressWakeupBus
 
@@ -46,6 +47,7 @@ class WordPressMediaSyncWorker:
         reconcile_interval_seconds: float = 60.0,
         wakeup_bus: WordPressWakeupBus | None = None,
         adapter_factory: Callable[..., WordPressMediaAdapter] | None = None,
+        credential_vault: CredentialVault | None = None,
     ) -> None:
         self._storage = storage
         self._session_factory = session_factory or get_session_factory()
@@ -58,7 +60,12 @@ class WordPressMediaSyncWorker:
         self._adapter_factory = adapter_factory or self._default_adapter_factory
         self._media_repo = MediaRepository()
         self._wp_media_repo = WordPressMediaRepository()
-        self._site_repo = SiteRepository(CredentialVault())
+        settings = get_settings()
+        vault = credential_vault or build_credential_vault(
+            key=settings.icpe_credential_encryption_key,
+            icpe_env=settings.icpe_env,
+        )
+        self._site_repo = SiteRepository(vault)
         self._cap_repo = WordPressCapabilityRepository()
         self._stopping = False
         self._stop_event: asyncio.Event | None = None
