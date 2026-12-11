@@ -1,7 +1,7 @@
 # ICPE — Stage C: External Integration Readiness Plan
 
-**Status:** C1 & C2 Validated (`PASS`); C3 Planned Only (Unauthorized)  
-**Baseline Commit:** `18bc351bb0b768df2a3c146cff16db0d16ac9b0a`  
+**Status:** Stage C **CLOSED** (`C1`, `C2`, `C2.2`, `C3` — `PASS`)  
+**Verified Baseline / Staging Commit:** `db9a67b721fbff0b17b45701b455009ccb6e7d16`  
 **Invariants:** `CP07_WORKFLOWS_ENABLED=false`, no workflow coordinator, WordPress draft-only (public publishing disabled), loopback-only staging HTTPS (`127.0.0.1:8443`).
 
 ---
@@ -129,3 +129,39 @@ Re-ran `POST /api/v1/sites/site_c3ae644758664332/wordpress/discover` and `GET /a
   - Authenticated `GET /wp-json/wp/v2/types?context=edit` returns `supports.editor=[{"notes": true}]` for both `post` and `page`, confirming Gutenberg/editor support is active on the WordPress target.
 - **Correlation Meta:** `_icpe_idempotency_key` and `_icpe_article_version` remain unadvertised (`icpe_correlation_meta_advertised=false`).
 - **Invariants Confirmed:** `wordpress_sync_jobs_count=0`, `sync_jobs_count=0`, `CP07_WORKFLOWS_ENABLED=false`, zero WordPress mutations, zero credential/code/schema/deploy changes; C3 remains unauthorized.
+
+---
+
+## 9. C2.2 & C3 WordPress Draft-Only E2E + Remediation Record (`PASS`)
+
+Executed on `https://tele-tools.com/` (`site_c3ae644758664332`, `int_e220437ebc914c8b`) in Tenant A (`tenant-e2e-c2-20261211091358-b587`) and Tenant B (`tenant-e2e-b-c2-20261211091358-b587`) across PR #71, PR #72, and PR #73:
+
+- **C2.2 Gutenberg Capability Detection (PR #71, `5dd455ea5a388e812e3c4487670a9faa0716651d`):**
+  - `WordPressRestAdapter.discover_capabilities()` now uses authenticated `GET /wp-json/wp/v2/types?context=edit` for per-post-type editor capability detection.
+  - Staging re-discovery confirmed `gutenberg_supported=true`, `post_editor_supported=true`, `page_editor_supported=true`, `attachment_editor_supported=false`, `rankmath_detected=true`, `rankmath_advertised_mode="rest_meta"`, `icpe_correlation_meta_advertised=false`.
+- **Worker `CredentialVault` Fix (PR #72, `9b85dd2ab2314237920b220c78e37af7d29bc06d`):**
+  - Initial C3 draft execution uncovered `InvalidToken` in `wp-sync` because `WordPressSyncWorker` and `WordPressMediaSyncWorker` instantiated `CredentialVault()` without `ICPE_CREDENTIAL_ENCRYPTION_KEY`.
+  - Fixed via `build_credential_vault(...)` wired from `get_settings()`; `wp-sync` decrypted integration credentials and authenticated to `tele-tools.com`.
+- **C3 Initial Findings & Remediation (PR #73, `db9a67b721fbff0b17b45701b455009ccb6e7d16`):**
+  - Initial C3 run created draft `3255` (`proj_c3_ebcdc308`, `wpj_fe560fed90b941f6`), verified `confirm_draft_only=false` rejection and `409 Conflict` duplicate-draft guard, and identified two defects:
+    1. `WordPressSyncWorker._execute_rankmath_sync()` did not persist `modified_gmt` back to `WordPressPostMapping.remote_modified_gmt` after `rankmath_sync`, causing subsequent `update_draft` (`wpj_7a4485b2080a45fa`) to false-positive with `remote_modified_drift`.
+    2. `tele-tools.com` exposes `rank_math_title` and `rank_math_description` in `OPTIONS /wp/v2/posts` (`schema.properties.meta.properties`) and `context=edit` read-back, but not `rank_math_focus_keyword` or `rank_math_robots`.
+  - **PR #73 Fixes:** `RankMathSyncResult.remote_modified_gmt` is now persisted on both completion and `partial_failure` (preserving genuine external drift detection), and `RankMathAdapter` uses `OPTIONS /wp/v2/posts` to verify REST-exposed fields while explicitly tracking unexposed fields in `unverified_fields` (`verified=false`).
+- **Post-Remediation Staging Verification (`db9a67b721fbff0b17b45701b455009ccb6e7d16`):**
+  - **Preflight & Draft Create (`proj_c3r_7750051f`, `wpj_4d053bb36b864ab9`):** `preflight` `ok=true`; `create_draft` `status="completed"`, `wp_post_id="3257"`, `verified=false`, `verified_fields=["rank_math_title", "rank_math_description"]`, `unverified_fields=["rank_math_focus_keyword", "rank_math_robots"]`.
+  - **Duplicate Guard:** Repeat `POST /drafts` returned `409 Conflict`.
+  - **Draft Update & Remote Read-Back (`wpj_b00d270471804e91`):** `update_draft` `status="completed"` (no false `remote_modified_drift`), `mapping.sync_status="synced"`, `mapping.remote_modified_gmt="2026-12-11T14:08:30"`. Remote `context=edit` read-back confirmed `remote_status="draft"`, `remote_modified_gmt="2026-12-11T14:08:30"`, updated title/Gutenberg content, and updated `rank_math_title` / `rank_math_description`.
+  - **Cross-Tenant Isolation:** Tenant B (`usr_98358c89770e4981`) received HTTP `404` on `/preflight`, `/drafts`, `/mapping`, and `/wordpress/jobs/wpj_4d053bb36b864ab9`.
+  - **Secret-Redaction Log Scan:** Streaming scan since `2026-12-11T14:04:42Z` across all 7 staging containers returned `pass_matches=0` (`STATUS=CLEAN`).
+  - **Invariants Confirmed:** Zero published posts (`remote_status="draft"` only), `CP07_WORKFLOWS_ENABLED=false`.
+
+---
+
+## 10. Formal Stage C Closure Decision
+
+- **Decision:** **Stage C (External Integration Readiness) is formally CLOSED as `PASS`.**
+- **Verified Scope:** C1 (9Router + `TaskRouter` usage/cost), C2 (WordPress discovery + SSRF + Tenant isolation), C2.2 (Gutenberg `context=edit` discovery), and C3 (WordPress draft-only create, idempotency/duplicate guard, update, Rank Math capability-driven verification, and drift protection) are all verified on staging commit `db9a67b721fbff0b17b45701b455009ccb6e7d16`.
+- **Accepted Remaining Limitations:**
+  - `rank_math_focus_keyword` and `rank_math_robots` remain `unverified` on `tele-tools.com` until the target WordPress site registers them with `show_in_rest=true` (or exposes `/rankmath/v1/updateMeta`).
+  - `icpe_correlation_meta_advertised=false` on `tele-tools.com` unless custom ICPE correlation meta keys are registered on the WordPress site.
+  - `CP07_WORKFLOWS_ENABLED` remains `false` and public WordPress publishing remains disabled.
