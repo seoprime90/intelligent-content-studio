@@ -1,0 +1,438 @@
+name: icpe-prod
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-icpe_migrator}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
+      POSTGRES_DB: ${POSTGRES_DB:-icpe_prod}
+    volumes:
+      - icpe_prod_pg_data:/var/lib/postgresql/data
+    networks:
+      - icpe_prod_net
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-icpe_migrator} -d ${POSTGRES_DB:-icpe_prod}"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    cpus: 1.0
+    mem_limit: 1024m
+    restart: unless-stopped
+
+  redis:
+    image: redis:7-alpine
+    command:
+      - redis-server
+      - --port
+      - "0"
+      - --tls-port
+      - "6379"
+      - --tls-cert-file
+      - /etc/redis/certs/redis.crt
+      - --tls-key-file
+      - /etc/redis/certs/redis.key
+      - --tls-ca-cert-file
+      - /etc/redis/certs/internal-ca.crt
+      - --tls-auth-clients
+      - "no"
+      - --requirepass
+      - ${REDIS_PASSWORD:?REDIS_PASSWORD is required}
+      - --appendonly
+      - "yes"
+      - --maxmemory
+      - 192mb
+      - --maxmemory-policy
+      - volatile-ttl
+    environment:
+      REDISCLI_AUTH: ${REDIS_PASSWORD:?REDIS_PASSWORD is required}
+    volumes:
+      - icpe_prod_redis_data:/data
+      - ./deploy/prod/certs/redis:/etc/redis/certs:ro
+    networks:
+      - icpe_prod_net
+    healthcheck:
+      test: ["CMD", "redis-cli", "--tls", "--cacert", "/etc/redis/certs/internal-ca.crt", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    cpus: 0.25
+    mem_limit: 256m
+    restart: unless-stopped
+
+  minio:
+    image: cgr.dev/chainguard/minio@sha256:a297e7c5e7f9f28dc7915cccf952f9a0acda26a1e22f667a502b1c751eee7096
+    command: server /data --certs-dir /etc/minio/certs --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ACCESS_KEY:?MINIO_ACCESS_KEY is required}
+      MINIO_ROOT_PASSWORD: ${MINIO_SECRET_KEY:?MINIO_SECRET_KEY is required}
+    volumes:
+      - icpe_prod_minio_data:/data
+      - ./deploy/prod/certs/minio:/etc/minio/certs:ro
+    networks:
+      - icpe_prod_net
+    cpus: 0.5
+    mem_limit: 512m
+    restart: unless-stopped
+
+  migrate:
+    image: ${ICPE_BACKEND_IMAGE:?ICPE_BACKEND_IMAGE is required}
+    profiles: ["init"]
+    environment:
+      ICPE_ENV: production
+      ICPE_AUTH_MODE: bearer_jwt
+      ICPE_CORS_ORIGINS: ${ICPE_CORS_ORIGINS:?ICPE_CORS_ORIGINS is required}
+      ICPE_JWT_ACTIVE_KID: ${ICPE_JWT_ACTIVE_KID:?ICPE_JWT_ACTIVE_KID is required}
+      ICPE_JWT_PRIVATE_KEY_PEM: ${ICPE_JWT_PRIVATE_KEY_PEM:?ICPE_JWT_PRIVATE_KEY_PEM is required}
+      ICPE_JWT_VERIFICATION_KEYS: ${ICPE_JWT_VERIFICATION_KEYS:?ICPE_JWT_VERIFICATION_KEYS is required}
+      ICPE_CREDENTIAL_ENCRYPTION_KEY: ${ICPE_CREDENTIAL_ENCRYPTION_KEY:?ICPE_CREDENTIAL_ENCRYPTION_KEY is required}
+      DATABASE_URL: ${DATABASE_URL_MIGRATOR:?DATABASE_URL_MIGRATOR is required}
+      DATABASE_URL_SYNC: ${DATABASE_URL_SYNC:?DATABASE_URL_SYNC is required}
+      ICPE_AUTH_DATABASE_URL: ${ICPE_AUTH_DATABASE_URL:?ICPE_AUTH_DATABASE_URL is required}
+      ICPE_APP_RUNTIME_PASSWORD: ${ICPE_APP_RUNTIME_PASSWORD:?ICPE_APP_RUNTIME_PASSWORD is required}
+      ICPE_AUTH_LOGIN_PASSWORD: ${ICPE_AUTH_LOGIN_PASSWORD:?ICPE_AUTH_LOGIN_PASSWORD is required}
+      REDIS_URL: ${REDIS_URL:?REDIS_URL is required}
+      MINIO_ENDPOINT: minio:9000
+      MINIO_ACCESS_KEY: ${MINIO_ACCESS_KEY:?MINIO_ACCESS_KEY is required}
+      MINIO_SECRET_KEY: ${MINIO_SECRET_KEY:?MINIO_SECRET_KEY is required}
+      MINIO_BUCKET: ${MINIO_BUCKET:-icpe-prod-media}
+      MINIO_USE_SSL: "true"
+      SSL_CERT_FILE: /tmp/icpe-ca-bundle.crt
+    volumes:
+      - ./deploy/prod/certs/internal-ca.crt:/etc/icpe/certs/internal-ca.crt:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+      minio:
+        condition: service_started
+    networks:
+      - icpe_prod_net
+    command:
+      - /bin/sh
+      - -c
+      - cat /etc/ssl/certs/ca-certificates.crt /etc/icpe/certs/internal-ca.crt > /tmp/icpe-ca-bundle.crt && uv run --no-sync alembic upgrade head && uv run --no-sync python scripts/bootstrap_db.py --init-minio
+    restart: "no"
+
+  api:
+    image: ${ICPE_BACKEND_IMAGE:?ICPE_BACKEND_IMAGE is required}
+    environment:
+      ICPE_ENV: production
+      ICPE_AUTH_MODE: bearer_jwt
+      ICPE_CORS_ORIGINS: ${ICPE_CORS_ORIGINS:?ICPE_CORS_ORIGINS is required}
+      ICPE_JWT_ACTIVE_KID: ${ICPE_JWT_ACTIVE_KID:?ICPE_JWT_ACTIVE_KID is required}
+      ICPE_JWT_PRIVATE_KEY_PEM: ${ICPE_JWT_PRIVATE_KEY_PEM:?ICPE_JWT_PRIVATE_KEY_PEM is required}
+      ICPE_JWT_VERIFICATION_KEYS: ${ICPE_JWT_VERIFICATION_KEYS:?ICPE_JWT_VERIFICATION_KEYS is required}
+      ICPE_CREDENTIAL_ENCRYPTION_KEY: ${ICPE_CREDENTIAL_ENCRYPTION_KEY:?ICPE_CREDENTIAL_ENCRYPTION_KEY is required}
+      DATABASE_URL: ${DATABASE_URL:?DATABASE_URL is required}
+      DATABASE_URL_SYNC: ${DATABASE_URL_SYNC:?DATABASE_URL_SYNC is required}
+      ICPE_AUTH_DATABASE_URL: ${ICPE_AUTH_DATABASE_URL:?ICPE_AUTH_DATABASE_URL is required}
+      REDIS_URL: ${REDIS_URL:?REDIS_URL is required}
+      MINIO_ENDPOINT: minio:9000
+      MINIO_ACCESS_KEY: ${MINIO_ACCESS_KEY:?MINIO_ACCESS_KEY is required}
+      MINIO_SECRET_KEY: ${MINIO_SECRET_KEY:?MINIO_SECRET_KEY is required}
+      MINIO_BUCKET: ${MINIO_BUCKET:-icpe-prod-media}
+      MINIO_USE_SSL: "true"
+      SSL_CERT_FILE: /tmp/icpe-ca-bundle.crt
+      CP07_WORKFLOWS_ENABLED: "false"
+      NINE_ROUTER_BASE_URL: ${NINE_ROUTER_BASE_URL:-}
+      NINE_ROUTER_API_KEY: ${NINE_ROUTER_API_KEY:-}
+      NINE_ROUTER_DEFAULT_MODEL: ${NINE_ROUTER_DEFAULT_MODEL:-ContentGenerator}
+      JEV_BASE_URL: ${JEV_BASE_URL:-https://api.typesafe.ai/v1}
+      JEV_API_KEY: ${JEV_API_KEY:-}
+      JEV_DEFAULT_MODEL: ${JEV_DEFAULT_MODEL:-jev-latest}
+    volumes:
+      - ./deploy/prod/certs/internal-ca.crt:/etc/icpe/certs/internal-ca.crt:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      minio:
+        condition: service_started
+    networks:
+      - icpe_prod_net
+    command:
+      - /bin/sh
+      - -c
+      - cat /etc/ssl/certs/ca-certificates.crt /etc/icpe/certs/internal-ca.crt > /tmp/icpe-ca-bundle.crt && exec uv run --no-sync uvicorn icpe.main:app --host 0.0.0.0 --port 8000 --workers 2 --proxy-headers --forwarded-allow-ips 172.29.0.10
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "/app/backend/.venv/bin/python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/v1/health/ready', timeout=3)",
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 6
+      start_period: 15s
+    cpus: 1.5
+    mem_limit: 1024m
+    restart: unless-stopped
+
+  frontend:
+    image: ${ICPE_FRONTEND_IMAGE:?ICPE_FRONTEND_IMAGE is required}
+    environment:
+      NODE_ENV: production
+      HOST: 0.0.0.0
+      PORT: "3000"
+    depends_on:
+      api:
+        condition: service_healthy
+    networks:
+      - icpe_prod_net
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://127.0.0.1:3000/').then((r) => process.exit(r.status < 500 ? 0 : 1)).catch(() => process.exit(1))",
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    cpus: 0.5
+    mem_limit: 512m
+    restart: unless-stopped
+
+  proxy:
+    image: caddy:2.9.1-alpine
+    environment:
+      ICPE_DOMAIN: ${ICPE_DOMAIN:-icpe.pishrotak.ir}
+      ACME_EMAIL: ${ACME_EMAIL:?ACME_EMAIL is required}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./deploy/prod/Caddyfile:/etc/caddy/Caddyfile:ro
+      - icpe_prod_caddy_data:/data
+      - icpe_prod_caddy_config:/config
+    depends_on:
+      api:
+        condition: service_healthy
+      frontend:
+        condition: service_healthy
+    networks:
+      icpe_prod_net:
+        ipv4_address: 172.29.0.10
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:8080/api/v1/health/live || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+    cpus: 0.25
+    mem_limit: 128m
+    restart: unless-stopped
+
+  worker-wp-sync:
+    image: ${ICPE_BACKEND_IMAGE:?ICPE_BACKEND_IMAGE is required}
+    environment:
+      ICPE_ENV: production
+      ICPE_AUTH_MODE: bearer_jwt
+      ICPE_CORS_ORIGINS: ${ICPE_CORS_ORIGINS:?ICPE_CORS_ORIGINS is required}
+      ICPE_JWT_ACTIVE_KID: ${ICPE_JWT_ACTIVE_KID:?ICPE_JWT_ACTIVE_KID is required}
+      ICPE_JWT_PRIVATE_KEY_PEM: ${ICPE_JWT_PRIVATE_KEY_PEM:?ICPE_JWT_PRIVATE_KEY_PEM is required}
+      ICPE_JWT_VERIFICATION_KEYS: ${ICPE_JWT_VERIFICATION_KEYS:?ICPE_JWT_VERIFICATION_KEYS is required}
+      ICPE_CREDENTIAL_ENCRYPTION_KEY: ${ICPE_CREDENTIAL_ENCRYPTION_KEY:?ICPE_CREDENTIAL_ENCRYPTION_KEY is required}
+      DATABASE_URL: ${DATABASE_URL:?DATABASE_URL is required}
+      ICPE_AUTH_DATABASE_URL: ${ICPE_AUTH_DATABASE_URL:?ICPE_AUTH_DATABASE_URL is required}
+      REDIS_URL: ${REDIS_URL:?REDIS_URL is required}
+      MINIO_ENDPOINT: minio:9000
+      MINIO_ACCESS_KEY: ${MINIO_ACCESS_KEY:?MINIO_ACCESS_KEY is required}
+      MINIO_SECRET_KEY: ${MINIO_SECRET_KEY:?MINIO_SECRET_KEY is required}
+      MINIO_BUCKET: ${MINIO_BUCKET:-icpe-prod-media}
+      MINIO_USE_SSL: "true"
+      SSL_CERT_FILE: /tmp/icpe-ca-bundle.crt
+      CP07_WORKFLOWS_ENABLED: "false"
+    volumes:
+      - ./deploy/prod/certs/internal-ca.crt:/etc/icpe/certs/internal-ca.crt:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - icpe_prod_net
+    command:
+      - /bin/sh
+      - -c
+      - cat /etc/ssl/certs/ca-certificates.crt /etc/icpe/certs/internal-ca.crt > /tmp/icpe-ca-bundle.crt && exec uv run --no-sync icpe worker run wp-sync --health-port 8081
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "/app/backend/.venv/bin/python",
+          "-c",
+          "import sys, urllib.request; r = urllib.request.urlopen('http://127.0.0.1:8081/readyz', timeout=3); sys.exit(0 if 200 <= r.status < 300 else 1)",
+        ]
+      interval: 15s
+      timeout: 10s
+      retries: 5
+    cpus: 0.5
+    mem_limit: 384m
+    restart: unless-stopped
+
+  worker-wp-media-sync:
+    image: ${ICPE_BACKEND_IMAGE:?ICPE_BACKEND_IMAGE is required}
+    environment:
+      ICPE_ENV: production
+      ICPE_AUTH_MODE: bearer_jwt
+      ICPE_CORS_ORIGINS: ${ICPE_CORS_ORIGINS:?ICPE_CORS_ORIGINS is required}
+      ICPE_JWT_ACTIVE_KID: ${ICPE_JWT_ACTIVE_KID:?ICPE_JWT_ACTIVE_KID is required}
+      ICPE_JWT_PRIVATE_KEY_PEM: ${ICPE_JWT_PRIVATE_KEY_PEM:?ICPE_JWT_PRIVATE_KEY_PEM is required}
+      ICPE_JWT_VERIFICATION_KEYS: ${ICPE_JWT_VERIFICATION_KEYS:?ICPE_JWT_VERIFICATION_KEYS is required}
+      ICPE_CREDENTIAL_ENCRYPTION_KEY: ${ICPE_CREDENTIAL_ENCRYPTION_KEY:?ICPE_CREDENTIAL_ENCRYPTION_KEY is required}
+      DATABASE_URL: ${DATABASE_URL:?DATABASE_URL is required}
+      ICPE_AUTH_DATABASE_URL: ${ICPE_AUTH_DATABASE_URL:?ICPE_AUTH_DATABASE_URL is required}
+      REDIS_URL: ${REDIS_URL:?REDIS_URL is required}
+      MINIO_ENDPOINT: minio:9000
+      MINIO_ACCESS_KEY: ${MINIO_ACCESS_KEY:?MINIO_ACCESS_KEY is required}
+      MINIO_SECRET_KEY: ${MINIO_SECRET_KEY:?MINIO_SECRET_KEY is required}
+      MINIO_BUCKET: ${MINIO_BUCKET:-icpe-prod-media}
+      MINIO_USE_SSL: "true"
+      SSL_CERT_FILE: /tmp/icpe-ca-bundle.crt
+      CP07_WORKFLOWS_ENABLED: "false"
+    volumes:
+      - ./deploy/prod/certs/internal-ca.crt:/etc/icpe/certs/internal-ca.crt:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      minio:
+        condition: service_started
+    networks:
+      - icpe_prod_net
+    command:
+      - /bin/sh
+      - -c
+      - cat /etc/ssl/certs/ca-certificates.crt /etc/icpe/certs/internal-ca.crt > /tmp/icpe-ca-bundle.crt && exec uv run --no-sync icpe worker run wp-media-sync --health-port 8081
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "/app/backend/.venv/bin/python",
+          "-c",
+          "import sys, urllib.request; r = urllib.request.urlopen('http://127.0.0.1:8081/readyz', timeout=3); sys.exit(0 if 200 <= r.status < 300 else 1)",
+        ]
+      interval: 15s
+      timeout: 10s
+      retries: 5
+    cpus: 0.5
+    mem_limit: 384m
+    restart: unless-stopped
+
+  worker-media-process:
+    image: ${ICPE_BACKEND_IMAGE:?ICPE_BACKEND_IMAGE is required}
+    environment:
+      ICPE_ENV: production
+      ICPE_AUTH_MODE: bearer_jwt
+      ICPE_CORS_ORIGINS: ${ICPE_CORS_ORIGINS:?ICPE_CORS_ORIGINS is required}
+      ICPE_JWT_ACTIVE_KID: ${ICPE_JWT_ACTIVE_KID:?ICPE_JWT_ACTIVE_KID is required}
+      ICPE_JWT_PRIVATE_KEY_PEM: ${ICPE_JWT_PRIVATE_KEY_PEM:?ICPE_JWT_PRIVATE_KEY_PEM is required}
+      ICPE_JWT_VERIFICATION_KEYS: ${ICPE_JWT_VERIFICATION_KEYS:?ICPE_JWT_VERIFICATION_KEYS is required}
+      ICPE_CREDENTIAL_ENCRYPTION_KEY: ${ICPE_CREDENTIAL_ENCRYPTION_KEY:?ICPE_CREDENTIAL_ENCRYPTION_KEY is required}
+      DATABASE_URL: ${DATABASE_URL:?DATABASE_URL is required}
+      ICPE_AUTH_DATABASE_URL: ${ICPE_AUTH_DATABASE_URL:?ICPE_AUTH_DATABASE_URL is required}
+      REDIS_URL: ${REDIS_URL:?REDIS_URL is required}
+      MINIO_ENDPOINT: minio:9000
+      MINIO_ACCESS_KEY: ${MINIO_ACCESS_KEY:?MINIO_ACCESS_KEY is required}
+      MINIO_SECRET_KEY: ${MINIO_SECRET_KEY:?MINIO_SECRET_KEY is required}
+      MINIO_BUCKET: ${MINIO_BUCKET:-icpe-prod-media}
+      MINIO_USE_SSL: "true"
+      SSL_CERT_FILE: /tmp/icpe-ca-bundle.crt
+      CP07_WORKFLOWS_ENABLED: "false"
+    volumes:
+      - ./deploy/prod/certs/internal-ca.crt:/etc/icpe/certs/internal-ca.crt:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+      minio:
+        condition: service_started
+    networks:
+      - icpe_prod_net
+    command:
+      - /bin/sh
+      - -c
+      - cat /etc/ssl/certs/ca-certificates.crt /etc/icpe/certs/internal-ca.crt > /tmp/icpe-ca-bundle.crt && exec uv run --no-sync icpe worker run media-process --health-port 8081
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "/app/backend/.venv/bin/python",
+          "-c",
+          "import sys, urllib.request; r = urllib.request.urlopen('http://127.0.0.1:8081/readyz', timeout=3); sys.exit(0 if 200 <= r.status < 300 else 1)",
+        ]
+      interval: 15s
+      timeout: 10s
+      retries: 5
+    cpus: 1.0
+    mem_limit: 768m
+    restart: unless-stopped
+
+  worker-media-retention:
+    image: ${ICPE_BACKEND_IMAGE:?ICPE_BACKEND_IMAGE is required}
+    environment:
+      ICPE_ENV: production
+      ICPE_AUTH_MODE: bearer_jwt
+      ICPE_CORS_ORIGINS: ${ICPE_CORS_ORIGINS:?ICPE_CORS_ORIGINS is required}
+      ICPE_JWT_ACTIVE_KID: ${ICPE_JWT_ACTIVE_KID:?ICPE_JWT_ACTIVE_KID is required}
+      ICPE_JWT_PRIVATE_KEY_PEM: ${ICPE_JWT_PRIVATE_KEY_PEM:?ICPE_JWT_PRIVATE_KEY_PEM is required}
+      ICPE_JWT_VERIFICATION_KEYS: ${ICPE_JWT_VERIFICATION_KEYS:?ICPE_JWT_VERIFICATION_KEYS is required}
+      ICPE_CREDENTIAL_ENCRYPTION_KEY: ${ICPE_CREDENTIAL_ENCRYPTION_KEY:?ICPE_CREDENTIAL_ENCRYPTION_KEY is required}
+      DATABASE_URL: ${DATABASE_URL:?DATABASE_URL is required}
+      ICPE_AUTH_DATABASE_URL: ${ICPE_AUTH_DATABASE_URL:?ICPE_AUTH_DATABASE_URL is required}
+      REDIS_URL: ${REDIS_URL:?REDIS_URL is required}
+      MINIO_ENDPOINT: minio:9000
+      MINIO_ACCESS_KEY: ${MINIO_ACCESS_KEY:?MINIO_ACCESS_KEY is required}
+      MINIO_SECRET_KEY: ${MINIO_SECRET_KEY:?MINIO_SECRET_KEY is required}
+      MINIO_BUCKET: ${MINIO_BUCKET:-icpe-prod-media}
+      MINIO_USE_SSL: "true"
+      SSL_CERT_FILE: /tmp/icpe-ca-bundle.crt
+      CP07_WORKFLOWS_ENABLED: "false"
+    volumes:
+      - ./deploy/prod/certs/internal-ca.crt:/etc/icpe/certs/internal-ca.crt:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+      minio:
+        condition: service_started
+    networks:
+      - icpe_prod_net
+    command:
+      - /bin/sh
+      - -c
+      - cat /etc/ssl/certs/ca-certificates.crt /etc/icpe/certs/internal-ca.crt > /tmp/icpe-ca-bundle.crt && exec uv run --no-sync icpe worker run media-retention --poll-interval 300 --health-port 8081
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "/app/backend/.venv/bin/python",
+          "-c",
+          "import sys, urllib.request; r = urllib.request.urlopen('http://127.0.0.1:8081/readyz', timeout=3); sys.exit(0 if 200 <= r.status < 300 else 1)",
+        ]
+      interval: 15s
+      timeout: 10s
+      retries: 5
+    cpus: 0.25
+    mem_limit: 256m
+    restart: unless-stopped
+
+volumes:
+  icpe_prod_pg_data:
+  icpe_prod_redis_data:
+  icpe_prod_minio_data:
+  icpe_prod_caddy_data:
+  icpe_prod_caddy_config:
+
+networks:
+  icpe_prod_net:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.29.0.0/24
+          ip_range: 172.29.0.128/25
+          gateway: 172.29.0.1

@@ -1,0 +1,31 @@
+{
+	email {$ACME_EMAIL}
+}
+
+# Internal-only container loopback healthcheck (never exposed on host)
+http://127.0.0.1:8080 {
+	bind 127.0.0.1
+
+	handle /api/v1/health/live {
+		reverse_proxy api:8000
+	}
+
+	handle {
+		respond 404
+	}
+}
+
+# Public HTTPS ingress with automatic ACME certificate issuance and renewal
+{$ICPE_DOMAIN:icpe.pishrotak.ir} {
+	request_body {
+		max_size 12MB
+	}
+
+	handle /api/* {
+		reverse_proxy api:8000
+	}
+
+	handle {
+		reverse_proxy frontend:3000
+	}
+}

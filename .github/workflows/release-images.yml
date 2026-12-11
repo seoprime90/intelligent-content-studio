@@ -1,0 +1,89 @@
+name: Release Container Images
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  REGISTRY: ghcr.io
+
+jobs:
+  publish:
+    name: Build and Push Backend & Frontend Images
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@b5ca514318bd6ebac0fb2aedd5d36ec1b5c232a2 # v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@74a5d142397b4f367a81961ebf4e8cd29d7d7bb6 # v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Compute lowercase repository owner
+        id: owner
+        run: echo "value=$(echo '${{ github.repository_owner }}' | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_OUTPUT"
+
+      - name: Extract metadata for backend image
+        id: meta-backend
+        uses: docker/metadata-action@902fa8ec7d6ecbf8d84d538b7b28c6b70903f060 # v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ steps.owner.outputs.value }}/icpe-backend
+          tags: |
+            type=sha,prefix=sha-,format=long
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+
+      - name: Build and push backend image
+        uses: docker/build-push-action@1dc73863535b631f98b2378be8619f83b136f4a0 # v6
+        with:
+          context: ./backend
+          file: ./backend/Dockerfile
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.meta-backend.outputs.tags }}
+          labels: ${{ steps.meta-backend.outputs.labels }}
+          cache-from: type=gha,scope=icpe-backend
+          cache-to: type=gha,scope=icpe-backend,mode=max
+
+      - name: Extract metadata for frontend image
+        id: meta-frontend
+        uses: docker/metadata-action@902fa8ec7d6ecbf8d84d538b7b28c6b70903f060 # v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ steps.owner.outputs.value }}/icpe-frontend
+          tags: |
+            type=sha,prefix=sha-,format=long
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+
+      - name: Build and push frontend image
+        uses: docker/build-push-action@1dc73863535b631f98b2378be8619f83b136f4a0 # v6
+        with:
+          context: .
+          file: ./Dockerfile.frontend
+          platforms: linux/amd64
+          push: true
+          build-args: |
+            VITE_ICPE_API_URL=/api/v1
+          tags: ${{ steps.meta-frontend.outputs.tags }}
+          labels: ${{ steps.meta-frontend.outputs.labels }}
+          cache-from: type=gha,scope=icpe-frontend
+          cache-to: type=gha,scope=icpe-frontend,mode=max
