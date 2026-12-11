@@ -1104,9 +1104,7 @@ async def test_capability_driven_rankmath_verifies_readable_fields_and_tracks_un
     with respx.mock(assert_all_called=False) as mock:
         current_modified = "2026-12-06T12:00:02"
         current_title = "مقاله تستی رنک‌مث"
-        current_content = (
-            "<!-- wp:paragraph --><p>محتوای تستی برای سئو.</p><!-- /wp:paragraph -->"
-        )
+        current_content = "<!-- wp:paragraph --><p>محتوای تستی برای سئو.</p><!-- /wp:paragraph -->"
 
         def _get_910(request: httpx.Request) -> httpx.Response:
             return httpx.Response(
@@ -1347,9 +1345,7 @@ async def test_rankmath_zero_verifiable_fields_and_http_write_failure_fail_close
                 200,
                 json={
                     "schema": {
-                        "properties": {
-                            "meta": {"properties": {"footnotes": {"type": "string"}}}
-                        }
+                        "properties": {"meta": {"properties": {"footnotes": {"type": "string"}}}}
                     }
                 },
             )

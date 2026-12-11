@@ -436,9 +436,7 @@ class RankMathAdapter:
             if owns:
                 await client.aclose()
 
-    async def _fetch_exposed_rest_meta_keys(
-        self, client: httpx.AsyncClient
-    ) -> set[str] | None:
+    async def _fetch_exposed_rest_meta_keys(self, client: httpx.AsyncClient) -> set[str] | None:
         """Inspect `OPTIONS /wp/v2/posts` schema to learn which `meta` keys are REST-readable."""
         try:
             opt_resp = await client.request("OPTIONS", f"{self.base_url}/wp-json/wp/v2/posts")
