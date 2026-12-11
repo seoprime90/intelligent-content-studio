@@ -116,3 +116,16 @@ Executed in staging on commit `18bc351bb0b768df2a3c146cff16db0d16ac9b0a` using d
 - **Cross-Tenant Isolation:** Tenant B (`usr_98358c89770e4981`) received HTTP `404` for both `GET /sites/site_c3ae644758664332` and `GET /sites/site_c3ae644758664332/wordpress/capabilities`.
 - **Log Secret-Redaction Scan:** Streamed `docker logs --since 2026-12-11T09:13:58Z` across all 7 staging containers (`api`, `proxy`, `frontend`, `worker-wp-sync`, `worker-wp-media-sync`, `worker-media-process`, `worker-media-retention`) with `pass_matches=0`.
 - **Scope & Invariants Confirmed:** `wordpress_sync_jobs_count=0`, `sync_jobs_count=0`, `CP07_WORKFLOWS_ENABLED=false`, zero WordPress content mutations, zero code/schema/deploy changes; C3 remains unauthorized.
+
+---
+
+## 8. C2.1 Read-Only Capability Re-Discovery Record (`2026-12-11T10:01Z`)
+
+Re-ran `POST /api/v1/sites/site_c3ae644758664332/wordpress/discover` and `GET /api/v1/sites/site_c3ae644758664332/wordpress/capabilities` (`wpc_2ce1999d413b4097`, `updated_at=2026-12-11T10:01:38.193300Z`) after Gutenberg plugin installation on `tele-tools.com`:
+
+- **Persisted Capability Comparison (C2 → C2.1):** No persisted field changed (`rest_api_available=true`, `media_upload_supported=true`, `rankmath_detected=true`, `rankmath_advertised_mode="rest_meta"`, `gutenberg_supported=false`, `icpe_correlation_meta_advertised=false`, `wp_version=null`, `post_types_count=13`: `post`, `page`, `attachment`, `nav_menu_item`, `wp_block`, `wp_template`, `wp_template_part`, `wp_global_styles`, `wp_navigation`, `wp_font_family`, `wp_font_face`, `blocks`, `product`).
+- **Root-Cause Verification on `/wp-json/wp/v2/types`:**
+  - `GET /wp-json/wp/v2/types` (default `context=view`, currently called by `WordPressRestAdapter.discover_capabilities()`) omits the `supports` key (`types_view_post_supports=null`), causing `gutenberg_supported=false`.
+  - Authenticated `GET /wp-json/wp/v2/types?context=edit` returns `supports.editor=[{"notes": true}]` for both `post` and `page`, confirming Gutenberg/editor support is active on the WordPress target.
+- **Correlation Meta:** `_icpe_idempotency_key` and `_icpe_article_version` remain unadvertised (`icpe_correlation_meta_advertised=false`).
+- **Invariants Confirmed:** `wordpress_sync_jobs_count=0`, `sync_jobs_count=0`, `CP07_WORKFLOWS_ENABLED=false`, zero WordPress mutations, zero credential/code/schema/deploy changes; C3 remains unauthorized.
