@@ -44,6 +44,10 @@ CONF_RETENTION="$(_read_env_var BACKUP_RETENTION_DAYS "${BACKUP_CONF}")"
 if [[ -n "${CONF_RETENTION}" ]]; then
   RETENTION_DAYS="${CONF_RETENTION}"
 fi
+# Optional rclone remote (e.g. Google Drive `icpe-gdrive:icpe-prod-backups`) for encrypted archives.
+BACKUP_RCLONE_REMOTE="${BACKUP_RCLONE_REMOTE:-$(_read_env_var BACKUP_RCLONE_REMOTE "${BACKUP_CONF}")}"
+BACKUP_RCLONE_RETENTION_DAYS="${BACKUP_RCLONE_RETENTION_DAYS:-$(_read_env_var BACKUP_RCLONE_RETENTION_DAYS "${BACKUP_CONF}")}"
+BACKUP_RCLONE_RETENTION_DAYS="${BACKUP_RCLONE_RETENTION_DAYS:-30}"
 
 mkdir -p "${BACKUP_DIR}"
 chmod 700 "${BACKUP_DIR}"
@@ -123,8 +127,38 @@ if [[ -n "${BACKUP_REMOTE_TARGET}" ]]; then
   rsync -az --chmod=F600 -e "${SSH_CMD}" \
     "${PG_DUMP_FILE}.enc" "${MINIO_ARCHIVE_FILE}.enc" "${BACKUP_REMOTE_TARGET}/"
   REMOTE_STATUS="replicated"
-else
-  echo "WARN: BACKUP_REMOTE_TARGET not configured; encrypted backups remain local only in ${BACKUP_DIR}." >&2
+fi
+
+if [[ -n "${BACKUP_RCLONE_REMOTE}" ]]; then
+  if [[ "${ENCRYPTED_STATUS}" != "enabled" ]]; then
+    echo "ERROR: Refusing rclone replication without BACKUP_ENCRYPTION_KEY_FILE" >&2
+    exit 1
+  fi
+  command -v rclone >/dev/null 2>&1 || { echo "ERROR: rclone not installed" >&2; exit 1; }
+  echo "Replicating encrypted backups to rclone remote ${BACKUP_RCLONE_REMOTE}..."
+  for f in "${PG_DUMP_FILE}.enc" "${MINIO_ARCHIVE_FILE}.enc"; do
+    rclone copyto --retries 3 "${f}" "${BACKUP_RCLONE_REMOTE}/$(basename "${f}")"
+    local_size="$(stat -c %s "${f}")"
+    remote_size="$(rclone size --json "${BACKUP_RCLONE_REMOTE}/$(basename "${f}")" | sed -n 's/.*"bytes":\([0-9]*\).*/\1/p')"
+    if [[ "${local_size}" != "${remote_size}" ]]; then
+      echo "ERROR: rclone size mismatch for $(basename "${f}") (local=${local_size} remote=${remote_size:-missing})" >&2
+      exit 1
+    fi
+  done
+  if [[ "${BACKUP_RCLONE_RETENTION_DAYS}" =~ ^[0-9]+$ ]] && [[ "${BACKUP_RCLONE_RETENTION_DAYS}" -gt 0 ]]; then
+    rclone delete --min-age "${BACKUP_RCLONE_RETENTION_DAYS}d" \
+      --include 'icpe_prod_pg_*.dump.enc' --include 'icpe_prod_minio_*.tar.gz.enc' \
+      "${BACKUP_RCLONE_REMOTE}" || echo "WARN: rclone remote retention pruning failed" >&2
+  fi
+  if [[ "${REMOTE_STATUS}" == "replicated" ]]; then
+    REMOTE_STATUS="replicated+rclone"
+  else
+    REMOTE_STATUS="rclone"
+  fi
+fi
+
+if [[ "${REMOTE_STATUS}" == "unconfigured" ]]; then
+  echo "WARN: No off-host target configured; encrypted backups remain local only in ${BACKUP_DIR}." >&2
 fi
 
 if [[ "${RETENTION_DAYS}" =~ ^[0-9]+$ ]] && [[ "${RETENTION_DAYS}" -gt 0 ]]; then
