@@ -389,8 +389,19 @@ class WordPressRestAdapter:
                     if raw_ver:
                         caps.wp_version = str(raw_ver)
 
-            # 2. Post types (/wp-json/wp/v2/types)
-            types_resp = await client.get(f"{self.base_url}/wp-json/wp/v2/types")
+            # 2. Post types (/wp-json/wp/v2/types); prefer authenticated context=edit
+            # because WordPress omits the `supports` map in default view context.
+            types_resp = (
+                await client.get(
+                    f"{self.base_url}/wp-json/wp/v2/types",
+                    params={"context": "edit"},
+                )
+                if self._auth() is not None
+                else await client.get(f"{self.base_url}/wp-json/wp/v2/types")
+            )
+            if self._auth() is not None and types_resp.status_code in (400, 401, 403):
+                # Fall back to default view context when edit context is unavailable/forbidden.
+                types_resp = await client.get(f"{self.base_url}/wp-json/wp/v2/types")
             if types_resp.status_code == 200:
                 caps.rest_api_available = True
                 types_data = types_resp.json()
@@ -398,14 +409,18 @@ class WordPressRestAdapter:
                     for slug, info in types_data.items():
                         if not isinstance(info, dict):
                             continue
-                        supports = info.get("supports") or {}
-                        if isinstance(supports, dict) and supports.get("editor"):
+                        supports = info.get("supports")
+                        editor_supported: bool | None = (
+                            bool(supports.get("editor")) if isinstance(supports, dict) else None
+                        )
+                        if editor_supported is True:
                             caps.gutenberg_supported = True
                         caps.post_types.append(
                             {
                                 "slug": str(slug),
                                 "name": str(info.get("name") or slug),
                                 "rest_base": str(info.get("rest_base") or slug),
+                                "editor_supported": editor_supported,
                             }
                         )
 
