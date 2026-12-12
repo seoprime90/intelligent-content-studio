@@ -176,3 +176,107 @@ async def test_dynamic_ai_model_config_capability_validation_and_audit(
     assert "task_profile_updated" in actions
     assert "provider_updated" in actions
     assert "nr-secret" not in audits.text
+
+
+@pytest.mark.asyncio
+async def test_9router_model_discovery_registration_and_tenant_isolation(
+    api_client: AsyncClient,
+) -> None:
+    headers_a = {"X-Tenant-Id": "tenant-nr-discover-a"}
+    headers_b = {"X-Tenant-Id": "tenant-nr-discover-b"}
+
+    provs_res = await api_client.get("/api/v1/ai/providers", headers=headers_a)
+    assert provs_res.status_code == 200
+    nr = next(p for p in provs_res.json() if p["vendor"] == "9router")
+
+    # Unconfigured credentials return not_configured cleanly
+    unconf = await api_client.post(
+        f"/api/v1/ai/providers/{nr['id']}/discover-models",
+        headers=headers_a,
+    )
+    assert unconf.status_code == 200
+    assert unconf.json()["ok"] is False
+    assert unconf.json()["status"] == "not_configured"
+
+    # Configure 9Router credentials in CredentialVault
+    upd = await api_client.patch(
+        f"/api/v1/ai/providers/{nr['id']}",
+        json={
+            "base_url": "https://router.bynara.id/v1",
+            "api_key": "nr-discover-secret-key",
+            "is_enabled": True,
+        },
+        headers=headers_a,
+    )
+    assert upd.status_code == 200
+    assert upd.json()["has_credentials"] is True
+
+    # Discover models from /v1/models and register exact DeepSeek model ID
+    with respx.mock() as mock:
+        mock.get("https://router.bynara.id/v1/models").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {"id": "Claude-GPT", "owned_by": "9router"},
+                        {"id": "deepseek-chat", "owned_by": "deepseek"},
+                        {"id": "deepseek-chat", "owned_by": "deepseek"},
+                    ]
+                },
+            )
+        )
+        disc = await api_client.post(
+            f"/api/v1/ai/providers/{nr['id']}/discover-models",
+            headers=headers_a,
+        )
+        assert disc.status_code == 200
+        body = disc.json()
+        assert body["ok"] is True
+        assert body["status"] == "ok"
+        assert "nr-discover-secret-key" not in disc.text
+        by_id = {m["id"]: m for m in body["models"]}
+        assert list(by_id.keys()) == ["Claude-GPT", "deepseek-chat"]
+        assert by_id["Claude-GPT"]["already_registered"] is True
+        assert by_id["deepseek-chat"]["already_registered"] is False
+        assert by_id["deepseek-chat"]["owned_by"] == "deepseek"
+
+    # Cross-tenant discovery must return 404
+    cross = await api_client.post(
+        f"/api/v1/ai/providers/{nr['id']}/discover-models",
+        headers=headers_b,
+    )
+    assert cross.status_code == 404
+
+    # Register discovered DeepSeek model and test it independently
+    reg = await api_client.post(
+        "/api/v1/ai/models",
+        json={
+            "provider_id": nr["id"],
+            "model_key": "deepseek-chat",
+            "display_name": "DeepSeek Chat",
+            "capabilities": ["text_generation"],
+            "quality_tier": 4,
+        },
+        headers=headers_a,
+    )
+    assert reg.status_code == 201
+    deepseek_id = reg.json()["id"]
+
+    with respx.mock() as mock:
+        mock.post("https://router.bynara.id/v1/chat/completions").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "model": "deepseek-chat",
+                    "choices": [{"message": {"role": "assistant", "content": "OK"}}],
+                    "usage": {"prompt_tokens": 5, "completion_tokens": 1},
+                },
+            )
+        )
+        mtest = await api_client.post(
+            f"/api/v1/ai/models/{deepseek_id}/test",
+            headers=headers_a,
+        )
+        assert mtest.status_code == 200
+        assert mtest.json()["ok"] is True
+        assert mtest.json()["status"] == "healthy"

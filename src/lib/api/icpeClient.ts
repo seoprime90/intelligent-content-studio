@@ -790,6 +790,20 @@ export interface AiModelDto {
   is_enabled: boolean;
 }
 
+export interface AiDiscoveredModelDto {
+  id: string;
+  owned_by?: string | null;
+  already_registered: boolean;
+}
+
+export interface AiProviderDiscoveryDto {
+  ok: boolean;
+  status: string;
+  message: string;
+  latency_ms: number;
+  models: AiDiscoveredModelDto[];
+}
+
 export interface AiProviderDto {
   id: string;
   tenant_id: string;
@@ -1625,6 +1639,12 @@ export const icpeClient = {
       `/ai/providers/${providerId}/test${q}`,
       { method: "POST" },
     );
+  },
+
+  async discoverAiProviderModels(providerId: string): Promise<AiProviderDiscoveryDto> {
+    return request<AiProviderDiscoveryDto>(`/ai/providers/${providerId}/discover-models`, {
+      method: "POST",
+    });
   },
 
   async testAiModel(modelId: string) {

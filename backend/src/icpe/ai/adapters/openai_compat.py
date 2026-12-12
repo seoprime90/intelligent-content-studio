@@ -108,6 +108,69 @@ class OpenAICompatibleAdapter:
             if owns:
                 await client.aclose()
 
+    async def discover_models(
+        self,
+    ) -> tuple[bool, str, str, int, list[dict[str, str | None]]]:
+        """Fetch available model IDs from an OpenAI-compatible /models endpoint."""
+        if not self._base_url or not self._api_key:
+            return (
+                False,
+                "not_configured",
+                f"{self.vendor} base URL or API key not configured",
+                0,
+                [],
+            )
+        t0 = time.monotonic()
+        client = self._external_client or httpx.AsyncClient(timeout=15.0)
+        owns = self._external_client is None
+        try:
+            resp = await client.get(
+                self._models_url(),
+                headers={"Authorization": f"Bearer {self._api_key}"},
+            )
+            ms = int((time.monotonic() - t0) * 1000)
+            if resp.status_code != 200:
+                return (
+                    False,
+                    "error",
+                    f"{self.vendor} returned HTTP {resp.status_code}",
+                    ms,
+                    [],
+                )
+            payload = resp.json()
+            raw_items = payload.get("data", []) if isinstance(payload, dict) else []
+            seen: set[str] = set()
+            discovered: list[dict[str, str | None]] = []
+            for item in raw_items:
+                if not isinstance(item, dict):
+                    continue
+                model_id = str(item.get("id") or "").strip()
+                if not model_id or model_id in seen:
+                    continue
+                seen.add(model_id)
+                owned_by_raw = item.get("owned_by")
+                owned_by = str(owned_by_raw).strip() if owned_by_raw is not None else None
+                discovered.append({"id": model_id, "owned_by": owned_by or None})
+            return (
+                True,
+                "ok",
+                f"Discovered {len(discovered)} model(s) from {self.vendor}",
+                ms,
+                discovered,
+            )
+        except (httpx.HTTPError, ValueError) as exc:
+            detail = str(exc) or type(exc).__name__
+            return (
+                False,
+                "error",
+                f"{self.vendor} discovery error: {detail}",
+                int((time.monotonic() - t0) * 1000),
+                [],
+            )
+        finally:
+            if owns:
+                await client.aclose()
+
     async def generate_text(
         self,
         *,
