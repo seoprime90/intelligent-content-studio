@@ -606,7 +606,6 @@ async def _probe_model_adapter(
         )
 
 
-_MAX_ROUTING_TEST_PROBES = 2
 _TOTAL_ROUTING_TEST_TIMEOUT_SECONDS = 30.0
 
 
@@ -734,11 +733,14 @@ async def test_task_routing(
         last_probe = ProviderTestResultRead(
             ok=False, status="not_configured", message="No credentials", latency_ms=0
         )
-        resolved_cand = candidates[0]
+        first_primary = next((c for c in candidates if not c.is_fallback), None)
+        first_fallback = next((c for c in candidates if c.is_fallback), None)
+        probe_candidates = [c for c in (first_primary, first_fallback) if c is not None]
+        resolved_cand = probe_candidates[0]
 
         async def _run_bounded_probes() -> None:
             nonlocal last_probe, resolved_cand
-            for cand in candidates[:_MAX_ROUTING_TEST_PROBES]:
+            for cand in probe_candidates:
                 resolved_cand = cand
                 if not cand.provider.encrypted_credentials:
                     last_probe = ProviderTestResultRead(
