@@ -719,6 +719,46 @@ class ModelRegistry:
             raise EntityNotFoundError(f"Model '{model_id}' not found")
         return model
 
+    async def update_model(
+        self,
+        session: AsyncSession,
+        *,
+        tenant_id: str,
+        model_id: str,
+        updates: dict[str, Any],
+    ) -> AIModel:
+        model = await self.get_model(session, tenant_id, model_id)
+        if "capabilities" in updates and updates["capabilities"] is not None:
+            caps: list[str] = updates["capabilities"]
+            prov_res = await session.execute(
+                select(AIProvider)
+                .options(selectinload(AIProvider.capabilities))
+                .where(AIProvider.id == model.provider_id, AIProvider.tenant_id == tenant_id)
+            )
+            provider = prov_res.scalar_one()
+            prov_caps = {c.capability_id for c in provider.capabilities}
+            for cap_id in caps:
+                self._caps.get(cap_id)
+                if prov_caps and cap_id not in prov_caps:
+                    raise ValidationConflictError(
+                        f"Provider '{provider.name}' does not declare capability '{cap_id}'"
+                    )
+            model.capabilities_json = caps
+        if "display_name" in updates and updates["display_name"] is not None:
+            model.display_name = str(updates["display_name"]).strip()
+        if "context_window" in updates:
+            model.context_window = updates["context_window"]
+        if "input_cost_per_1m" in updates:
+            model.input_cost_per_1m = updates["input_cost_per_1m"]
+        if "output_cost_per_1m" in updates:
+            model.output_cost_per_1m = updates["output_cost_per_1m"]
+        if "quality_tier" in updates and updates["quality_tier"] is not None:
+            model.quality_tier = int(updates["quality_tier"])
+        if "is_enabled" in updates and updates["is_enabled"] is not None:
+            model.is_enabled = bool(updates["is_enabled"])
+        await session.flush()
+        return model
+
 
 class TaskProfileRegistry:
     """Manages task profiles and capability-validated routing/fallback rules."""

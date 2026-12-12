@@ -312,4 +312,38 @@ describe("AI Providers & Models management UI", () => {
     expect(routed.resolved_model_key).toBe("deepseek-chat");
     expect(routed.used_fallback).toBe(false);
   });
+
+  it("updates model pricing and enabled status via icpeClient.updateAiModel", async () => {
+    const fetchMock = vi.fn(async () => {
+      return new Response(
+        JSON.stringify({
+          id: "aim_ds",
+          provider_id: "aip_9r",
+          model_key: "deepseek-chat",
+          display_name: "DeepSeek V3",
+          capabilities: ["text_generation"],
+          context_window: 128000,
+          input_cost_per_1m: 0.27,
+          output_cost_per_1m: 1.1,
+          avg_latency_ms: null,
+          quality_tier: 5,
+          is_enabled: false,
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const updated = await icpeClient.updateAiModel("aim_ds", {
+      display_name: "DeepSeek V3",
+      input_cost_per_1m: 0.27,
+      output_cost_per_1m: 1.1,
+      context_window: 128000,
+      quality_tier: 5,
+      is_enabled: false,
+    });
+    expect(updated.display_name).toBe("DeepSeek V3");
+    expect(updated.input_cost_per_1m).toBe(0.27);
+    expect(updated.is_enabled).toBe(false);
+  });
 });

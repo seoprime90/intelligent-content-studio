@@ -686,3 +686,72 @@ async def test_routing_test_selects_first_primary_and_first_fallback_with_multip
         assert fb_route.called
         assert "primary-a-secret" not in rtest2.text
         assert "nr-fb-secret" not in rtest2.text
+
+
+@pytest.mark.asyncio
+async def test_update_ai_model_pricing_capabilities_toggle_and_isolation(
+    api_client: AsyncClient,
+) -> None:
+    headers_a = {"X-Tenant-Id": "tenant-model-upd-a"}
+    headers_b = {"X-Tenant-Id": "tenant-model-upd-b"}
+
+    provs_res = await api_client.get("/api/v1/ai/providers", headers=headers_a)
+    assert provs_res.status_code == 200
+    nr = next(p for p in provs_res.json() if p["vendor"] == "9router")
+
+    reg = await api_client.post(
+        "/api/v1/ai/models",
+        json={
+            "provider_id": nr["id"],
+            "model_key": "deepseek-chat",
+            "display_name": "DeepSeek Chat",
+            "capabilities": ["text_generation"],
+            "quality_tier": 3,
+        },
+        headers=headers_a,
+    )
+    assert reg.status_code == 201
+    model_id = reg.json()["id"]
+
+    # Update pricing, context_window, display_name, quality_tier, and toggle is_enabled
+    upd = await api_client.patch(
+        f"/api/v1/ai/models/{model_id}",
+        json={
+            "display_name": "DeepSeek V3",
+            "quality_tier": 5,
+            "input_cost_per_1m": 0.27,
+            "output_cost_per_1m": 1.10,
+            "context_window": 128000,
+            "is_enabled": False,
+        },
+        headers=headers_a,
+    )
+    assert upd.status_code == 200
+    body = upd.json()
+    assert body["model_key"] == "deepseek-chat"
+    assert body["display_name"] == "DeepSeek V3"
+    assert body["quality_tier"] == 5
+    assert body["input_cost_per_1m"] == 0.27
+    assert body["output_cost_per_1m"] == 1.10
+    assert body["context_window"] == 128000
+    assert body["is_enabled"] is False
+
+    # Reject capability not declared by provider
+    bad_cap = await api_client.patch(
+        f"/api/v1/ai/models/{model_id}",
+        json={"capabilities": ["image_generation"]},
+        headers=headers_a,
+    )
+    assert bad_cap.status_code == 409
+
+    # Cross-tenant PATCH returns 404
+    cross = await api_client.patch(
+        f"/api/v1/ai/models/{model_id}",
+        json={"is_enabled": True},
+        headers=headers_b,
+    )
+    assert cross.status_code == 404
+
+    audits = await api_client.get("/api/v1/ai/audit-logs", headers=headers_a)
+    assert audits.status_code == 200
+    assert any(a["payload"].get("action") == "model_updated" for a in audits.json())
