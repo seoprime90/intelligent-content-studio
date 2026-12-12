@@ -138,6 +138,10 @@ export function AiProvidersPanel() {
     provider: AiProviderDto;
     autoDiscover: boolean;
   } | null>(null);
+  const [editingModel, setEditingModel] = useState<{
+    provider: AiProviderDto;
+    model: AiModelDto;
+  } | null>(null);
   const [testingId, setTestingId] = useState<string | null>(null);
   const [testingModelId, setTestingModelId] = useState<string | null>(null);
   const [testingRoutingId, setTestingRoutingId] = useState<string | null>(null);
@@ -153,6 +157,12 @@ export function AiProvidersPanel() {
   const handleToggleProvider = async (p: AiProviderDto, next: boolean) => {
     if (!isLive) return;
     await icpeClient.updateAiProvider(p.id, { is_enabled: next });
+    await refresh();
+  };
+
+  const handleToggleModel = async (m: AiModelDto, next: boolean) => {
+    if (!isLive) return;
+    await icpeClient.updateAiModel(m.id, { is_enabled: next });
     await refresh();
   };
 
@@ -374,23 +384,41 @@ export function AiProvidersPanel() {
                                 ))}
                               </div>
                             </div>
-                            <div className="flex items-center gap-2">
+                            <div className="flex flex-wrap items-center gap-2">
                               <span className="text-muted-foreground">
                                 کیفیت: {faNumber(m.quality_tier)}/۵
                                 {m.avg_latency_ms !== null
                                   ? ` · ${faNumber(m.avg_latency_ms)}ms`
                                   : ""}
+                                {m.input_cost_per_1m !== null || m.output_cost_per_1m !== null
+                                  ? ` · $${m.input_cost_per_1m ?? 0}/$${m.output_cost_per_1m ?? 0} per 1M`
+                                  : ""}
                               </span>
                               {isLive && (
-                                <Button
-                                  size="sm"
-                                  variant="outline"
-                                  className="h-7 px-2.5 text-[11px]"
-                                  disabled={testingModelId === m.id}
-                                  onClick={() => void handleTestModel(m)}
-                                >
-                                  {testingModelId === m.id ? "در حال تست…" : "تست مدل"}
-                                </Button>
+                                <>
+                                  <Switch
+                                    checked={m.is_enabled}
+                                    onCheckedChange={(v) => void handleToggleModel(m, v)}
+                                    aria-label={`فعال‌سازی مدل ${m.model_key}`}
+                                  />
+                                  <Button
+                                    size="sm"
+                                    variant="outline"
+                                    className="h-7 px-2 text-[11px]"
+                                    onClick={() => setEditingModel({ provider: p, model: m })}
+                                  >
+                                    ویرایش
+                                  </Button>
+                                  <Button
+                                    size="sm"
+                                    variant="outline"
+                                    className="h-7 px-2.5 text-[11px]"
+                                    disabled={testingModelId === m.id}
+                                    onClick={() => void handleTestModel(m)}
+                                  >
+                                    {testingModelId === m.id ? "در حال تست…" : "تست مدل"}
+                                  </Button>
+                                </>
                               )}
                             </div>
                           </li>
@@ -688,6 +716,18 @@ export function AiProvidersPanel() {
           }}
         />
       )}
+
+      {editingModel && (
+        <EditModelDialog
+          provider={editingModel.provider}
+          model={editingModel.model}
+          onClose={() => setEditingModel(null)}
+          onSaved={async () => {
+            await refresh();
+            setEditingModel(null);
+          }}
+        />
+      )}
     </div>
   );
 }
@@ -716,6 +756,9 @@ function ModelManagerDialog({
   const [displayName, setDisplayName] = useState("");
   const [selectedCaps, setSelectedCaps] = useState<string[]>(defaultCaps);
   const [qualityTier, setQualityTier] = useState("3");
+  const [inputCost, setInputCost] = useState("");
+  const [outputCost, setOutputCost] = useState("");
+  const [contextWindow, setContextWindow] = useState("");
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
@@ -784,6 +827,9 @@ function ModelManagerDialog({
         display_name: displayName.trim() || trimmedKey,
         capabilities: selectedCaps,
         quality_tier: Number(qualityTier) || 3,
+        ...(contextWindow.trim() ? { context_window: Number(contextWindow) } : {}),
+        ...(inputCost.trim() ? { input_cost_per_1m: Number(inputCost) } : {}),
+        ...(outputCost.trim() ? { output_cost_per_1m: Number(outputCost) } : {}),
       });
       setDiscovered((prev) =>
         prev.map((d) => (d.id === created.model_key ? { ...d, already_registered: true } : d)),
@@ -791,6 +837,9 @@ function ModelManagerDialog({
       setSuccessMsg(`مدل «${created.model_key}» با موفقیت ثبت شد.`);
       setModelKey("");
       setDisplayName("");
+      setInputCost("");
+      setOutputCost("");
+      setContextWindow("");
       await onRegistered();
     } catch (err) {
       setError(err instanceof Error ? err.message : "خطا در ثبت مدل");
@@ -925,20 +974,57 @@ function ModelManagerDialog({
             </div>
           </div>
 
-          <div className="space-y-1">
-            <Label>سطح کیفیت (۱ تا ۵)</Label>
-            <Select dir="rtl" value={qualityTier} onValueChange={setQualityTier}>
-              <SelectTrigger className="w-32">
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                {["5", "4", "3", "2", "1"].map((t) => (
-                  <SelectItem key={t} value={t}>
-                    {faNumber(Number(t))}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
+          <div className="grid gap-3 sm:grid-cols-4">
+            <div className="space-y-1">
+              <Label>سطح کیفیت (۱ تا ۵)</Label>
+              <Select dir="rtl" value={qualityTier} onValueChange={setQualityTier}>
+                <SelectTrigger>
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  {["5", "4", "3", "2", "1"].map((t) => (
+                    <SelectItem key={t} value={t}>
+                      {faNumber(Number(t))}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+            <div className="space-y-1">
+              <Label>هزینه ورودی ($ / 1M)</Label>
+              <Input
+                dir="ltr"
+                type="number"
+                step="0.001"
+                min="0"
+                value={inputCost}
+                onChange={(e) => setInputCost(e.target.value)}
+                placeholder="0.27"
+              />
+            </div>
+            <div className="space-y-1">
+              <Label>هزینه خروجی ($ / 1M)</Label>
+              <Input
+                dir="ltr"
+                type="number"
+                step="0.001"
+                min="0"
+                value={outputCost}
+                onChange={(e) => setOutputCost(e.target.value)}
+                placeholder="1.10"
+              />
+            </div>
+            <div className="space-y-1">
+              <Label>Context Window</Label>
+              <Input
+                dir="ltr"
+                type="number"
+                min="1"
+                value={contextWindow}
+                onChange={(e) => setContextWindow(e.target.value)}
+                placeholder="128000"
+              />
+            </div>
           </div>
 
           {error && <p className="text-xs text-destructive">{error}</p>}
@@ -950,6 +1036,162 @@ function ModelManagerDialog({
             </Button>
             <Button type="submit" disabled={saving}>
               {saving ? "در حال ثبت…" : "ثبت مدل"}
+            </Button>
+          </DialogFooter>
+        </form>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+function EditModelDialog({
+  provider,
+  model,
+  onClose,
+  onSaved,
+}: {
+  provider: AiProviderDto;
+  model: AiModelDto;
+  onClose: () => void;
+  onSaved: () => Promise<void>;
+}) {
+  const [displayName, setDisplayName] = useState(model.display_name);
+  const [selectedCaps, setSelectedCaps] = useState<string[]>(model.capabilities);
+  const [qualityTier, setQualityTier] = useState(String(model.quality_tier));
+  const [inputCost, setInputCost] = useState(
+    model.input_cost_per_1m !== null ? String(model.input_cost_per_1m) : "",
+  );
+  const [outputCost, setOutputCost] = useState(
+    model.output_cost_per_1m !== null ? String(model.output_cost_per_1m) : "",
+  );
+  const [contextWindow, setContextWindow] = useState(
+    model.context_window !== null ? String(model.context_window) : "",
+  );
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const toggleCap = (cap: string) => {
+    setSelectedCaps((prev) =>
+      prev.includes(cap) ? prev.filter((c) => c !== cap) : [...prev, cap],
+    );
+  };
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (selectedCaps.length === 0) {
+      setError("حداقل یک قابلیت باید انتخاب شود.");
+      return;
+    }
+    setSaving(true);
+    setError(null);
+    try {
+      await icpeClient.updateAiModel(model.id, {
+        display_name: displayName.trim() || model.model_key,
+        capabilities: selectedCaps,
+        quality_tier: Number(qualityTier) || model.quality_tier,
+        input_cost_per_1m: inputCost.trim() ? Number(inputCost) : null,
+        output_cost_per_1m: outputCost.trim() ? Number(outputCost) : null,
+        context_window: contextWindow.trim() ? Number(contextWindow) : null,
+      });
+      await onSaved();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "خطا در ویرایش مدل");
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <Dialog open onOpenChange={(o) => !o && onClose()}>
+      <DialogContent dir="rtl" className="sm:max-w-xl">
+        <DialogHeader className="text-start">
+          <DialogTitle>ویرایش مدل — {model.model_key}</DialogTitle>
+          <DialogDescription>
+            شناسه مدل (<span dir="ltr">{model.model_key}</span>) ثابت می‌ماند؛ نام نمایشی،
+            قابلیت‌ها، کیفیت و تعرفه قابل ویرایش است.
+          </DialogDescription>
+        </DialogHeader>
+        <form onSubmit={handleSubmit} className="space-y-3">
+          <div className="space-y-1">
+            <Label>نام نمایشی</Label>
+            <Input value={displayName} onChange={(e) => setDisplayName(e.target.value)} required />
+          </div>
+          <div className="space-y-1.5">
+            <Label>قابلیت‌های مدل</Label>
+            <div className="flex flex-wrap gap-1.5">
+              {provider.capabilities.map((cap) => {
+                const active = selectedCaps.includes(cap);
+                return (
+                  <Button
+                    key={cap}
+                    type="button"
+                    size="sm"
+                    variant={active ? "default" : "outline"}
+                    className="h-7 px-2.5 text-[11px]"
+                    onClick={() => toggleCap(cap)}
+                  >
+                    {CAPABILITY_LABELS[cap] ?? cap}
+                  </Button>
+                );
+              })}
+            </div>
+          </div>
+          <div className="grid gap-3 sm:grid-cols-4">
+            <div className="space-y-1">
+              <Label>کیفیت (۱ تا ۵)</Label>
+              <Select dir="rtl" value={qualityTier} onValueChange={setQualityTier}>
+                <SelectTrigger>
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  {["5", "4", "3", "2", "1"].map((t) => (
+                    <SelectItem key={t} value={t}>
+                      {faNumber(Number(t))}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+            <div className="space-y-1">
+              <Label>ورودی ($ / 1M)</Label>
+              <Input
+                dir="ltr"
+                type="number"
+                step="0.001"
+                min="0"
+                value={inputCost}
+                onChange={(e) => setInputCost(e.target.value)}
+              />
+            </div>
+            <div className="space-y-1">
+              <Label>خروجی ($ / 1M)</Label>
+              <Input
+                dir="ltr"
+                type="number"
+                step="0.001"
+                min="0"
+                value={outputCost}
+                onChange={(e) => setOutputCost(e.target.value)}
+              />
+            </div>
+            <div className="space-y-1">
+              <Label>Context Window</Label>
+              <Input
+                dir="ltr"
+                type="number"
+                min="1"
+                value={contextWindow}
+                onChange={(e) => setContextWindow(e.target.value)}
+              />
+            </div>
+          </div>
+          {error && <p className="text-xs text-destructive">{error}</p>}
+          <DialogFooter>
+            <Button type="button" variant="outline" onClick={onClose}>
+              انصراف
+            </Button>
+            <Button type="submit" disabled={saving}>
+              {saving ? "در حال ذخیره…" : "ذخیره تغییرات"}
             </Button>
           </DialogFooter>
         </form>

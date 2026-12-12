@@ -31,6 +31,16 @@ class AIModelCreate(BaseModel):
     is_enabled: bool = True
 
 
+class AIModelUpdate(BaseModel):
+    display_name: str | None = Field(default=None, min_length=1, max_length=200)
+    capabilities: list[str] | None = Field(default=None, min_length=1)
+    context_window: int | None = Field(default=None, ge=1)
+    input_cost_per_1m: float | None = Field(default=None, ge=0.0)
+    output_cost_per_1m: float | None = Field(default=None, ge=0.0)
+    quality_tier: int | None = Field(default=None, ge=1, le=5)
+    is_enabled: bool | None = None
+
+
 class AIModelRead(BaseModel):
     id: str
     provider_id: str

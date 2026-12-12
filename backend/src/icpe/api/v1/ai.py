@@ -50,6 +50,7 @@ from icpe.schemas.ai import (
     AIEvaluationRead,
     AIModelCreate,
     AIModelRead,
+    AIModelUpdate,
     AIProviderCreate,
     AIProviderRead,
     AIProviderUpdate,
@@ -459,6 +460,41 @@ async def register_model(
             "provider_id": m.provider_id,
             "model_key": m.model_key,
             "capabilities": m.capabilities_json or [],
+        },
+        actor=ctx.actor,
+    )
+    await db.commit()
+    return _to_model_read(m)
+
+
+@router.patch("/models/{model_id}", response_model=AIModelRead)
+async def update_model(
+    model_id: str,
+    body: AIModelUpdate,
+    ctx: Annotated[TenantContext, Depends(require_roles(*ADMIN_ROLES, authoritative=True))],
+    db: Annotated[AsyncSession, Depends(get_tenant_db)],
+    model_reg: Annotated[ModelRegistry, Depends(get_model_registry)],
+) -> AIModelRead:
+    updates = {k: getattr(body, k) for k in body.model_fields_set}
+    m = await model_reg.update_model(
+        db,
+        tenant_id=ctx.tenant_id,
+        model_id=model_id,
+        updates=updates,
+    )
+    await event_bus.publish(
+        db,
+        tenant_id=ctx.tenant_id,
+        site_id=None,
+        event_type=DomainEventType.AI_CONFIG_UPDATED,
+        aggregate_type="ai_model",
+        aggregate_id=m.id,
+        payload={
+            "action": "model_updated",
+            "provider_id": m.provider_id,
+            "model_key": m.model_key,
+            "updated_fields": sorted(updates.keys()),
+            "is_enabled": m.is_enabled,
         },
         actor=ctx.actor,
     )

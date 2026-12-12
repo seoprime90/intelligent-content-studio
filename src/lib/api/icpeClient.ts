@@ -1689,6 +1689,7 @@ export const icpeClient = {
     model_key: string;
     display_name: string;
     capabilities: string[];
+    context_window?: number;
     input_cost_per_1m?: number;
     output_cost_per_1m?: number;
     avg_latency_ms?: number;
@@ -1697,6 +1698,24 @@ export const icpeClient = {
     return request<AiModelDto>("/ai/models", {
       method: "POST",
       body: JSON.stringify(body),
+    });
+  },
+
+  async updateAiModel(
+    modelId: string,
+    patch: {
+      display_name?: string;
+      capabilities?: string[];
+      context_window?: number | null;
+      input_cost_per_1m?: number | null;
+      output_cost_per_1m?: number | null;
+      quality_tier?: number;
+      is_enabled?: boolean;
+    },
+  ): Promise<AiModelDto> {
+    return request<AiModelDto>(`/ai/models/${modelId}`, {
+      method: "PATCH",
+      body: JSON.stringify(patch),
     });
   },
 
