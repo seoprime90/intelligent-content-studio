@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import time
 from typing import Annotated
 
@@ -393,6 +394,22 @@ async def test_model(
             message=str(exc),
             latency_ms=latency_ms,
         )
+    except TimeoutError:
+        latency_ms = int((time.monotonic() - t0) * 1000)
+        return ProviderTestResultRead(
+            ok=False,
+            status="timeout",
+            message=f"Model '{model.model_key}' probe timed out",
+            latency_ms=latency_ms,
+        )
+    except Exception as exc:
+        latency_ms = int((time.monotonic() - t0) * 1000)
+        return ProviderTestResultRead(
+            ok=False,
+            status="error",
+            message=f"Model '{model.model_key}' probe failed ({type(exc).__name__})",
+            latency_ms=latency_ms,
+        )
 
 
 @router.get("/models", response_model=list[AIModelRead])
@@ -571,6 +588,26 @@ async def _probe_model_adapter(
             message=str(exc),
             latency_ms=latency_ms,
         )
+    except TimeoutError:
+        latency_ms = int((time.monotonic() - t0) * 1000)
+        return ProviderTestResultRead(
+            ok=False,
+            status="timeout",
+            message=f"Model '{model_key}' probe timed out",
+            latency_ms=latency_ms,
+        )
+    except Exception as exc:
+        latency_ms = int((time.monotonic() - t0) * 1000)
+        return ProviderTestResultRead(
+            ok=False,
+            status="error",
+            message=f"Model '{model_key}' probe failed ({type(exc).__name__})",
+            latency_ms=latency_ms,
+        )
+
+
+_MAX_ROUTING_TEST_PROBES = 2
+_TOTAL_ROUTING_TEST_TIMEOUT_SECONDS = 30.0
 
 
 @router.post("/task-profiles/default-model", response_model=DefaultModelAssignRead)
@@ -599,17 +636,24 @@ async def assign_default_model(
     updated_keys: list[str] = []
     skipped_keys: list[str] = []
     for tp in all_profiles:
-        if tp.required_capability in prov_caps and tp.required_capability in model_caps:
-            await profiles.configure_task_routing(
-                db,
-                tenant_id=ctx.tenant_id,
-                task_profile_id=tp.id,
-                primary_provider_id=provider.id,
-                primary_model_id=model.id,
-            )
-            updated_keys.append(tp.task_key)
-        else:
+        if tp.required_capability not in prov_caps or tp.required_capability not in model_caps:
             skipped_keys.append(tp.task_key)
+            continue
+        has_explicit_model = any(
+            r.is_enabled and r.model_id is not None for r in tp.routing_rules
+        )
+        if has_explicit_model and not body.overwrite_existing:
+            skipped_keys.append(tp.task_key)
+            continue
+        await profiles.configure_task_routing(
+            db,
+            tenant_id=ctx.tenant_id,
+            task_profile_id=tp.id,
+            primary_provider_id=provider.id,
+            primary_model_id=model.id,
+            deactivate_secondary_primaries=True,
+        )
+        updated_keys.append(tp.task_key)
 
     await event_bus.publish(
         db,
@@ -623,7 +667,9 @@ async def assign_default_model(
             "provider_id": provider.id,
             "model_id": model.id,
             "model_key": model.model_key,
+            "overwrite_existing": body.overwrite_existing,
             "updated_profile_keys": updated_keys,
+            "skipped_profile_keys": skipped_keys,
         },
         actor=ctx.actor,
     )
@@ -676,7 +722,7 @@ async def test_task_routing(
         for c in candidates
     ]
     if not candidates:
-        return TaskRoutingTestRead(
+        result = TaskRoutingTestRead(
             ok=False,
             status="no_route",
             message=f"No compatible active provider/model resolved for '{loaded_tp.task_key}'",
@@ -685,39 +731,71 @@ async def test_task_routing(
             required_capability=loaded_tp.required_capability,
             candidates=[],
         )
+    else:
+        t_start = time.monotonic()
+        last_probe = ProviderTestResultRead(
+            ok=False, status="not_configured", message="No credentials", latency_ms=0
+        )
+        resolved_cand = candidates[0]
 
-    last_probe = ProviderTestResultRead(
-        ok=False, status="not_configured", message="No credentials", latency_ms=0
-    )
-    resolved_cand = candidates[0]
-    for cand in candidates:
-        if not cand.provider.encrypted_credentials:
+        async def _run_bounded_probes() -> None:
+            nonlocal last_probe, resolved_cand
+            for cand in candidates[:_MAX_ROUTING_TEST_PROBES]:
+                resolved_cand = cand
+                if not cand.provider.encrypted_credentials:
+                    last_probe = ProviderTestResultRead(
+                        ok=False,
+                        status="not_configured",
+                        message=f"{cand.provider.name} credentials are not configured",
+                        latency_ms=0,
+                    )
+                    continue
+                adapter = reg.build_adapter(cand.provider)
+                m_key = (
+                    cand.model.model_key
+                    if cand.model
+                    else str(cand.provider.config_json.get("default_model") or "gpt-4o-mini")
+                )
+                m_caps = (
+                    list(cand.model.capabilities_json or [])
+                    if cand.model
+                    else [loaded_tp.required_capability]
+                )
+                last_probe = await _probe_model_adapter(
+                    adapter,
+                    model_key=m_key,
+                    capabilities=m_caps,
+                )
+                if last_probe.ok:
+                    break
+
+        try:
+            await asyncio.wait_for(
+                _run_bounded_probes(),
+                timeout=_TOTAL_ROUTING_TEST_TIMEOUT_SECONDS,
+            )
+        except TimeoutError:
             last_probe = ProviderTestResultRead(
                 ok=False,
-                status="not_configured",
-                message=f"{cand.provider.name} credentials are not configured",
-                latency_ms=0,
+                status="timeout",
+                message=f"Routing test exceeded {_TOTAL_ROUTING_TEST_TIMEOUT_SECONDS:.0f}s budget",
+                latency_ms=int((time.monotonic() - t_start) * 1000),
             )
-            continue
-        adapter = reg.build_adapter(cand.provider)
-        m_key = (
-            cand.model.model_key
-            if cand.model
-            else str(cand.provider.config_json.get("default_model") or "gpt-4o-mini")
+
+        result = TaskRoutingTestRead(
+            ok=last_probe.ok,
+            status=last_probe.status,
+            message=last_probe.message,
+            latency_ms=last_probe.latency_ms,
+            task_key=loaded_tp.task_key,
+            required_capability=loaded_tp.required_capability,
+            resolved_provider_id=resolved_cand.provider.id,
+            resolved_provider_name=resolved_cand.provider.name,
+            resolved_model_id=resolved_cand.model.id if resolved_cand.model else None,
+            resolved_model_key=resolved_cand.model.model_key if resolved_cand.model else None,
+            used_fallback=resolved_cand.is_fallback,
+            candidates=candidate_reads,
         )
-        m_caps = (
-            list(cand.model.capabilities_json or [])
-            if cand.model
-            else [loaded_tp.required_capability]
-        )
-        last_probe = await _probe_model_adapter(
-            adapter,
-            model_key=m_key,
-            capabilities=m_caps,
-        )
-        resolved_cand = cand
-        if last_probe.ok:
-            break
 
     await event_bus.publish(
         db,
@@ -729,28 +807,17 @@ async def test_task_routing(
         payload={
             "action": "routing_tested",
             "task_key": loaded_tp.task_key,
-            "ok": last_probe.ok,
-            "resolved_provider_id": resolved_cand.provider.id,
-            "resolved_model_id": resolved_cand.model.id if resolved_cand.model else None,
-            "used_fallback": resolved_cand.is_fallback,
+            "ok": result.ok,
+            "status": result.status,
+            "resolved_provider_id": result.resolved_provider_id,
+            "resolved_model_id": result.resolved_model_id,
+            "used_fallback": result.used_fallback,
+            "candidate_count": len(candidate_reads),
         },
         actor=ctx.actor,
     )
     await db.commit()
-    return TaskRoutingTestRead(
-        ok=last_probe.ok,
-        status=last_probe.status,
-        message=last_probe.message,
-        latency_ms=last_probe.latency_ms,
-        task_key=loaded_tp.task_key,
-        required_capability=loaded_tp.required_capability,
-        resolved_provider_id=resolved_cand.provider.id,
-        resolved_provider_name=resolved_cand.provider.name,
-        resolved_model_id=resolved_cand.model.id if resolved_cand.model else None,
-        resolved_model_key=resolved_cand.model.model_key if resolved_cand.model else None,
-        used_fallback=resolved_cand.is_fallback,
-        candidates=candidate_reads,
-    )
+    return result
 
 
 @router.post("/task-profiles/{profile_id}/routing-rules", response_model=RoutingRuleRead)

@@ -317,10 +317,10 @@ async def test_model_routing_default_assignment_explicit_resolution_and_test_end
     assert reg_ds.status_code == 201
     ds_id = reg_ds.json()["id"]
 
-    # Assign default model across compatible task profiles
+    # Assign default model across compatible task profiles (replacing seeded default)
     assign_res = await api_client.post(
         "/api/v1/ai/task-profiles/default-model",
-        json={"provider_id": nr["id"], "model_id": ds_id},
+        json={"provider_id": nr["id"], "model_id": ds_id, "overwrite_existing": True},
         headers=headers_a,
     )
     assert assign_res.status_code == 200
@@ -389,3 +389,122 @@ async def test_model_routing_default_assignment_explicit_resolution_and_test_end
     assert no_route.status_code == 200
     assert no_route.json()["ok"] is False
     assert no_route.json()["status"] == "no_route"
+
+    # Audit completeness: both healthy and no_route routing tests are persisted cleanly
+    audits = await api_client.get("/api/v1/ai/audit-logs", headers=headers_a)
+    assert audits.status_code == 200
+    rt_events = [
+        a["payload"] for a in audits.json() if a["payload"].get("action") == "routing_tested"
+    ]
+    statuses = {e.get("status") for e in rt_events}
+    assert {"healthy", "no_route"}.issubset(statuses)
+    assert "nr-routing-secret-key" not in audits.text
+
+
+@pytest.mark.asyncio
+async def test_global_default_preserves_explicit_rules_and_deactivates_secondaries_on_overwrite(
+    api_client: AsyncClient,
+) -> None:
+    headers = {"X-Tenant-Id": "tenant-routing-multi"}
+    provs_res = await api_client.get("/api/v1/ai/providers", headers=headers)
+    assert provs_res.status_code == 200
+    nr = next(p for p in provs_res.json() if p["vendor"] == "9router")
+
+    await api_client.patch(
+        f"/api/v1/ai/providers/{nr['id']}",
+        json={
+            "base_url": "https://router.bynara.id/v1",
+            "api_key": "nr-multi-secret",
+            "is_enabled": True,
+        },
+        headers=headers,
+    )
+
+    m_high = (
+        await api_client.post(
+            "/api/v1/ai/models",
+            json={
+                "provider_id": nr["id"],
+                "model_key": "gpt-4o-high",
+                "display_name": "GPT-4o High",
+                "capabilities": ["text_generation"],
+                "quality_tier": 5,
+            },
+            headers=headers,
+        )
+    ).json()
+    m_ds = (
+        await api_client.post(
+            "/api/v1/ai/models",
+            json={
+                "provider_id": nr["id"],
+                "model_key": "deepseek-chat",
+                "display_name": "DeepSeek Chat",
+                "capabilities": ["text_generation"],
+                "quality_tier": 3,
+            },
+            headers=headers,
+        )
+    ).json()
+
+    profiles_res = await api_client.get("/api/v1/ai/task-profiles", headers=headers)
+    content_prof = next(p for p in profiles_res.json() if p["task_key"] == "content_generation")
+
+    # Configure two primary rules on content_generation (simulating multiple primaries)
+    await api_client.patch(
+        f"/api/v1/ai/task-profiles/{content_prof['id']}",
+        json={"primary_provider_id": nr["id"], "primary_model_id": m_high["id"]},
+        headers=headers,
+    )
+    await api_client.post(
+        f"/api/v1/ai/task-profiles/{content_prof['id']}/routing-rules",
+        json={
+            "provider_id": nr["id"],
+            "model_id": m_high["id"],
+            "priority": 2,
+            "is_default": False,
+            "is_enabled": True,
+        },
+        headers=headers,
+    )
+
+    # overwrite_existing=False must preserve owner-configured content_generation
+    assign_preserve = await api_client.post(
+        "/api/v1/ai/task-profiles/default-model",
+        json={"provider_id": nr["id"], "model_id": m_ds["id"], "overwrite_existing": False},
+        headers=headers,
+    )
+    assert assign_preserve.status_code == 200
+    assert "content_generation" in assign_preserve.json()["skipped_profile_keys"]
+
+    # overwrite_existing=True updates content_generation and deactivates secondary primary rules
+    assign_overwrite = await api_client.post(
+        "/api/v1/ai/task-profiles/default-model",
+        json={"provider_id": nr["id"], "model_id": m_ds["id"], "overwrite_existing": True},
+        headers=headers,
+    )
+    assert assign_overwrite.status_code == 200
+    assert "content_generation" in assign_overwrite.json()["updated_profile_keys"]
+
+    # Verify routing resolves deepseek-chat (not the higher-tier deactivated gpt-4o-high)
+    with respx.mock() as mock:
+        mock.post("https://router.bynara.id/v1/chat/completions").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "model": "deepseek-chat",
+                    "choices": [{"message": {"role": "assistant", "content": "OK"}}],
+                    "usage": {"prompt_tokens": 5, "completion_tokens": 1},
+                },
+            )
+        )
+        rtest = await api_client.post(
+            f"/api/v1/ai/task-profiles/{content_prof['id']}/test-routing",
+            headers=headers,
+        )
+        assert rtest.status_code == 200
+        assert rtest.json()["ok"] is True
+        assert rtest.json()["resolved_model_key"] == "deepseek-chat"
+        primaries = [c for c in rtest.json()["candidates"] if not c["is_fallback"]]
+        assert len(primaries) == 1
+        assert primaries[0]["model_key"] == "deepseek-chat"

@@ -142,6 +142,7 @@ export function AiProvidersPanel() {
   const [testingModelId, setTestingModelId] = useState<string | null>(null);
   const [testingRoutingId, setTestingRoutingId] = useState<string | null>(null);
   const [defaultModelSel, setDefaultModelSel] = useState<string>("");
+  const [overwriteExisting, setOverwriteExisting] = useState(false);
   const [applyingDefault, setApplyingDefault] = useState(false);
   const [testFeedback, setTestFeedback] = useState<string | null>(null);
 
@@ -219,9 +220,13 @@ export function AiProvidersPanel() {
     setApplyingDefault(true);
     setTestFeedback(null);
     try {
-      const res = await icpeClient.assignDefaultAiModel({ provider_id, model_id });
+      const res = await icpeClient.assignDefaultAiModel({
+        provider_id,
+        model_id,
+        overwrite_existing: overwriteExisting,
+      });
       setTestFeedback(
-        `مدل پیش‌فرض «${res.model_key}» برای ${faNumber(res.updated_profile_keys.length)} وظیفه سازگار ثبت شد (${faNumber(res.skipped_profile_keys.length)} وظیفه ناسازگار بدون تغییر ماند).`,
+        `مدل پیش‌فرض «${res.model_key}» برای ${faNumber(res.updated_profile_keys.length)} وظیفه ثبت شد (${faNumber(res.skipped_profile_keys.length)} وظیفه بدون تغییر ماند).`,
       );
       await refresh();
     } finally {
@@ -403,7 +408,7 @@ export function AiProvidersPanel() {
           {isLive && allEnabledModels.length > 0 && (
             <SectionCard
               title="مدل پیش‌فرض سراسری"
-              description="مدل انتخاب‌شده فقط برای وظایفی که قابلیت الزامی آن‌ها با مدل سازگار باشد اعمال می‌شود."
+              description="مدل انتخاب‌شده فقط برای وظایف سازگار اعمال می‌شود و به‌صورت پیش‌فرض وظایفی را که مدل اختصاصی دارند تغییر نمی‌دهد."
             >
               <div className="flex flex-wrap items-center gap-3">
                 <Select dir="rtl" value={defaultModelSel} onValueChange={setDefaultModelSel}>
@@ -418,6 +423,14 @@ export function AiProvidersPanel() {
                     ))}
                   </SelectContent>
                 </Select>
+                <label className="flex items-center gap-2 text-xs text-muted-foreground">
+                  <Switch
+                    checked={overwriteExisting}
+                    onCheckedChange={setOverwriteExisting}
+                    aria-label="بازنویسی وظایف دارای مدل"
+                  />
+                  بازنویسی وظایف دارای مدل اختصاصی
+                </label>
                 <Button
                   size="sm"
                   disabled={!defaultModelSel || applyingDefault}
@@ -430,7 +443,7 @@ export function AiProvidersPanel() {
           )}
           <SectionCard
             title="پروفایل‌های وظیفه و قوانین مسیریابی"
-            description="هر وظیفه فقط به ارائه‌دهنده و مدلی با قابلیت سازگار مسیریابی می‌شود."
+            description="هر وظیفه فقط به ارائه‌دهنده و مدلی با قابلیت سازگار مسیریابی می‌شود. تست مسیریابی یک پیام کوتاه به مدل ارسال می‌کند و ممکن است هزینه API داشته باشد."
             actions={!isLive && allowDemo ? <DemoBadge /> : undefined}
             bodyClassName="p-0"
           >

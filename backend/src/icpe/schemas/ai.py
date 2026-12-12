@@ -153,6 +153,7 @@ class TaskProfileUpdate(BaseModel):
 class DefaultModelAssignRequest(BaseModel):
     provider_id: str
     model_id: str
+    overwrite_existing: bool = False
 
 
 class DefaultModelAssignRead(BaseModel):

@@ -892,6 +892,7 @@ class TaskProfileRegistry:
         fallback_enabled: bool | None = None,
         fallback_provider_id: str | None = None,
         fallback_model_id: str | None = None,
+        deactivate_secondary_primaries: bool = False,
     ) -> AITaskProfile:
         """Atomically validates and updates primary routing and fallback rules for a task."""
         res = await session.execute(
@@ -925,6 +926,10 @@ class TaskProfileRegistry:
                 primary_rule.is_default = True
                 primary_rule.is_enabled = True
                 primary_rule.priority = 1
+                if deactivate_secondary_primaries:
+                    for extra_rule in sorted_rules[1:]:
+                        extra_rule.is_enabled = False
+                        extra_rule.is_default = False
             else:
                 session.add(
                     AIRoutingRule(

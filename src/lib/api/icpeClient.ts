@@ -1726,6 +1726,7 @@ export const icpeClient = {
   async assignDefaultAiModel(body: {
     provider_id: string;
     model_id: string;
+    overwrite_existing?: boolean;
   }): Promise<AiDefaultModelAssignDto> {
     return request<AiDefaultModelAssignDto>("/ai/task-profiles/default-model", {
       method: "POST",
