@@ -280,3 +280,112 @@ async def test_9router_model_discovery_registration_and_tenant_isolation(
         assert mtest.status_code == 200
         assert mtest.json()["ok"] is True
         assert mtest.json()["status"] == "healthy"
+
+
+@pytest.mark.asyncio
+async def test_model_routing_default_assignment_explicit_resolution_and_test_endpoint(
+    api_client: AsyncClient,
+) -> None:
+    headers_a = {"X-Tenant-Id": "tenant-routing-a"}
+    headers_b = {"X-Tenant-Id": "tenant-routing-b"}
+
+    provs_res = await api_client.get("/api/v1/ai/providers", headers=headers_a)
+    assert provs_res.status_code == 200
+    nr = next(p for p in provs_res.json() if p["vendor"] == "9router")
+
+    await api_client.patch(
+        f"/api/v1/ai/providers/{nr['id']}",
+        json={
+            "base_url": "https://router.bynara.id/v1",
+            "api_key": "nr-routing-secret-key",
+            "is_enabled": True,
+        },
+        headers=headers_a,
+    )
+
+    reg_ds = await api_client.post(
+        "/api/v1/ai/models",
+        json={
+            "provider_id": nr["id"],
+            "model_key": "deepseek-chat",
+            "display_name": "DeepSeek Chat",
+            "capabilities": ["text_generation", "reasoning"],
+            "quality_tier": 4,
+        },
+        headers=headers_a,
+    )
+    assert reg_ds.status_code == 201
+    ds_id = reg_ds.json()["id"]
+
+    # Assign default model across compatible task profiles
+    assign_res = await api_client.post(
+        "/api/v1/ai/task-profiles/default-model",
+        json={"provider_id": nr["id"], "model_id": ds_id},
+        headers=headers_a,
+    )
+    assert assign_res.status_code == 200
+    assign_body = assign_res.json()
+    assert assign_body["model_key"] == "deepseek-chat"
+    assert "content_generation" in assign_body["updated_profile_keys"]
+    assert "image_generation" in assign_body["skipped_profile_keys"]
+
+    profiles_res = await api_client.get("/api/v1/ai/task-profiles", headers=headers_a)
+    assert profiles_res.status_code == 200
+    content_prof = next(p for p in profiles_res.json() if p["task_key"] == "content_generation")
+
+    # Test routing resolves deepseek-chat deterministically without leaking secrets
+    with respx.mock() as mock:
+        mock.post("https://router.bynara.id/v1/chat/completions").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "model": "deepseek-chat",
+                    "choices": [{"message": {"role": "assistant", "content": "OK"}}],
+                    "usage": {"prompt_tokens": 5, "completion_tokens": 1},
+                },
+            )
+        )
+        rtest = await api_client.post(
+            f"/api/v1/ai/task-profiles/{content_prof['id']}/test-routing",
+            headers=headers_a,
+        )
+        assert rtest.status_code == 200
+        rbody = rtest.json()
+        assert rbody["ok"] is True
+        assert rbody["resolved_model_key"] == "deepseek-chat"
+        assert rbody["used_fallback"] is False
+        assert "nr-routing-secret-key" not in rtest.text
+
+    # Cross-tenant routing test & default-model assignment return 404
+    cross_test = await api_client.post(
+        f"/api/v1/ai/task-profiles/{content_prof['id']}/test-routing",
+        headers=headers_b,
+    )
+    assert cross_test.status_code == 404
+
+    cross_default = await api_client.post(
+        "/api/v1/ai/task-profiles/default-model",
+        json={"provider_id": nr["id"], "model_id": ds_id},
+        headers=headers_b,
+    )
+    assert cross_default.status_code == 404
+
+    # If the configured primary provider is disabled and fallback is off,
+    # routing must fail explicitly (no_route) instead of silently switching providers
+    await api_client.patch(
+        f"/api/v1/ai/task-profiles/{content_prof['id']}",
+        json={"fallback_enabled": False},
+        headers=headers_a,
+    )
+    await api_client.patch(
+        f"/api/v1/ai/providers/{nr['id']}",
+        json={"is_enabled": False},
+        headers=headers_a,
+    )
+    no_route = await api_client.post(
+        f"/api/v1/ai/task-profiles/{content_prof['id']}/test-routing",
+        headers=headers_a,
+    )
+    assert no_route.status_code == 200
+    assert no_route.json()["ok"] is False
+    assert no_route.json()["status"] == "no_route"

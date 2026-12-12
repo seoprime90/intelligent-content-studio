@@ -804,6 +804,36 @@ export interface AiProviderDiscoveryDto {
   models: AiDiscoveredModelDto[];
 }
 
+export interface AiDefaultModelAssignDto {
+  provider_id: string;
+  model_id: string;
+  model_key: string;
+  updated_profile_keys: string[];
+  skipped_profile_keys: string[];
+}
+
+export interface AiTaskRoutingTestDto {
+  ok: boolean;
+  status: string;
+  message: string;
+  latency_ms: number;
+  task_key: string;
+  required_capability: string;
+  resolved_provider_id: string | null;
+  resolved_provider_name: string | null;
+  resolved_model_id: string | null;
+  resolved_model_key: string | null;
+  used_fallback: boolean;
+  candidates: Array<{
+    provider_id: string;
+    provider_name: string;
+    model_id: string | null;
+    model_key: string | null;
+    priority: number;
+    is_fallback: boolean;
+  }>;
+}
+
 export interface AiProviderDto {
   id: string;
   tenant_id: string;
@@ -1690,6 +1720,22 @@ export const icpeClient = {
     return request<AiTaskProfileDto>(`/ai/task-profiles/${profileId}`, {
       method: "PATCH",
       body: JSON.stringify(patch),
+    });
+  },
+
+  async assignDefaultAiModel(body: {
+    provider_id: string;
+    model_id: string;
+  }): Promise<AiDefaultModelAssignDto> {
+    return request<AiDefaultModelAssignDto>("/ai/task-profiles/default-model", {
+      method: "POST",
+      body: JSON.stringify(body),
+    });
+  },
+
+  async testAiTaskRouting(profileId: string): Promise<AiTaskRoutingTestDto> {
+    return request<AiTaskRoutingTestDto>(`/ai/task-profiles/${profileId}/test-routing`, {
+      method: "POST",
     });
   },
 

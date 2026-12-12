@@ -140,6 +140,9 @@ export function AiProvidersPanel() {
   } | null>(null);
   const [testingId, setTestingId] = useState<string | null>(null);
   const [testingModelId, setTestingModelId] = useState<string | null>(null);
+  const [testingRoutingId, setTestingRoutingId] = useState<string | null>(null);
+  const [defaultModelSel, setDefaultModelSel] = useState<string>("");
+  const [applyingDefault, setApplyingDefault] = useState(false);
   const [testFeedback, setTestFeedback] = useState<string | null>(null);
 
   const refresh = async () => {
@@ -175,6 +178,54 @@ export function AiProvidersPanel() {
       await refresh();
     } finally {
       setTestingModelId(null);
+    }
+  };
+
+  const handleTestRouting = async (tp: AiTaskProfileDto) => {
+    if (!isLive) return;
+    setTestingRoutingId(tp.id);
+    setTestFeedback(null);
+    try {
+      const res = await icpeClient.testAiTaskRouting(tp.id);
+      const target = res.resolved_model_key
+        ? `${res.resolved_provider_name ?? ""} / ${res.resolved_model_key}`
+        : (res.resolved_provider_name ?? "نامشخص");
+      const fbNote = res.used_fallback ? " [Fallback]" : "";
+      setTestFeedback(
+        `${tp.task_key}: ${res.status} (${faNumber(res.latency_ms)}ms) → ${target}${fbNote} — ${res.message}`,
+      );
+      await refresh();
+    } finally {
+      setTestingRoutingId(null);
+    }
+  };
+
+  const allEnabledModels = providers.flatMap((p) =>
+    p.models
+      .filter((m) => m.is_enabled)
+      .map((m) => ({
+        key: `${p.id}::${m.id}`,
+        providerId: p.id,
+        providerName: p.name,
+        modelId: m.id,
+        modelKey: m.model_key,
+      })),
+  );
+
+  const handleApplyDefaultModel = async () => {
+    if (!isLive || !defaultModelSel) return;
+    const [provider_id, model_id] = defaultModelSel.split("::");
+    if (!provider_id || !model_id) return;
+    setApplyingDefault(true);
+    setTestFeedback(null);
+    try {
+      const res = await icpeClient.assignDefaultAiModel({ provider_id, model_id });
+      setTestFeedback(
+        `مدل پیش‌فرض «${res.model_key}» برای ${faNumber(res.updated_profile_keys.length)} وظیفه سازگار ثبت شد (${faNumber(res.skipped_profile_keys.length)} وظیفه ناسازگار بدون تغییر ماند).`,
+      );
+      await refresh();
+    } finally {
+      setApplyingDefault(false);
     }
   };
 
@@ -348,10 +399,38 @@ export function AiProvidersPanel() {
           </div>
         </TabsContent>
 
-        <TabsContent value="routing">
+        <TabsContent value="routing" className="space-y-4">
+          {isLive && allEnabledModels.length > 0 && (
+            <SectionCard
+              title="مدل پیش‌فرض سراسری"
+              description="مدل انتخاب‌شده فقط برای وظایفی که قابلیت الزامی آن‌ها با مدل سازگار باشد اعمال می‌شود."
+            >
+              <div className="flex flex-wrap items-center gap-3">
+                <Select dir="rtl" value={defaultModelSel} onValueChange={setDefaultModelSel}>
+                  <SelectTrigger className="w-72 bg-card">
+                    <SelectValue placeholder="انتخاب مدل پیش‌فرض…" />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {allEnabledModels.map((item) => (
+                      <SelectItem key={item.key} value={item.key}>
+                        {item.providerName} · {item.modelKey}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+                <Button
+                  size="sm"
+                  disabled={!defaultModelSel || applyingDefault}
+                  onClick={() => void handleApplyDefaultModel()}
+                >
+                  {applyingDefault ? "در حال اعمال…" : "اعمال به وظایف سازگار"}
+                </Button>
+              </div>
+            </SectionCard>
+          )}
           <SectionCard
             title="پروفایل‌های وظیفه و قوانین مسیریابی"
-            description="هر وظیفه فقط به ارائه‌دهنده‌ای با قابلیت سازگار مسیریابی می‌شود."
+            description="هر وظیفه فقط به ارائه‌دهنده و مدلی با قابلیت سازگار مسیریابی می‌شود."
             actions={!isLive && allowDemo ? <DemoBadge /> : undefined}
             bodyClassName="p-0"
           >
@@ -434,14 +513,26 @@ export function AiProvidersPanel() {
                             </p>
                           </div>
                           {isLive && (
-                            <Button
-                              size="sm"
-                              variant="outline"
-                              className="h-7 px-2 text-xs"
-                              onClick={() => setEditingProfile(tp)}
-                            >
-                              <Settings2 className="size-3.5" /> تنظیم مدل
-                            </Button>
+                            <div className="flex items-center gap-1.5">
+                              <Button
+                                size="sm"
+                                variant="outline"
+                                className="h-7 px-2 text-xs"
+                                disabled={testingRoutingId === tp.id}
+                                onClick={() => void handleTestRouting(tp)}
+                              >
+                                <RefreshCw className="size-3.5" />
+                                {testingRoutingId === tp.id ? "در حال تست…" : "تست مسیریابی"}
+                              </Button>
+                              <Button
+                                size="sm"
+                                variant="outline"
+                                className="h-7 px-2 text-xs"
+                                onClick={() => setEditingProfile(tp)}
+                              >
+                                <Settings2 className="size-3.5" /> تنظیم مدل
+                              </Button>
+                            </div>
                           )}
                         </div>
                       </TableCell>
@@ -993,8 +1084,15 @@ function TaskRoutingDialog({
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const primaryModels = providers.find((p) => p.id === primaryProvId)?.models ?? [];
-  const fallbackModels = providers.find((p) => p.id === fallbackProvId)?.models ?? [];
+  const isCompatibleModel = (m: AiModelDto) =>
+    m.is_enabled && m.capabilities.includes(profile.required_capability);
+
+  const primaryModels = (providers.find((p) => p.id === primaryProvId)?.models ?? []).filter(
+    isCompatibleModel,
+  );
+  const fallbackModels = (providers.find((p) => p.id === fallbackProvId)?.models ?? []).filter(
+    isCompatibleModel,
+  );
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -1043,7 +1141,9 @@ function TaskRoutingDialog({
               value={primaryProvId}
               onValueChange={(pid) => {
                 setPrimaryProvId(pid);
-                const firstM = providers.find((p) => p.id === pid)?.models[0]?.id ?? "";
+                const firstM =
+                  (providers.find((p) => p.id === pid)?.models ?? []).find(isCompatibleModel)?.id ??
+                  "";
                 setPrimaryModelId(firstM);
               }}
             >
@@ -1099,7 +1199,9 @@ function TaskRoutingDialog({
                   value={fallbackProvId}
                   onValueChange={(pid) => {
                     setFallbackProvId(pid);
-                    const firstM = providers.find((p) => p.id === pid)?.models[0]?.id ?? "";
+                    const firstM =
+                      (providers.find((p) => p.id === pid)?.models ?? []).find(isCompatibleModel)
+                        ?.id ?? "";
                     setFallbackModelId(firstM);
                   }}
                 >

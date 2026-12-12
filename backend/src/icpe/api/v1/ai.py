@@ -8,10 +8,12 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, Query, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
 
 from icpe.ai import (
     AIProviderError,
     CapabilityRegistry,
+    FallbackManager,
     ModelRegistry,
     NoulQuestion,
     ProviderHealthMonitor,
@@ -20,7 +22,7 @@ from icpe.ai import (
     UsageTracker,
 )
 from icpe.ai.adapters.openai_compat import OpenAICompatibleAdapter
-from icpe.ai.contracts import DecisionProvider, LLMProvider
+from icpe.ai.contracts import BaseProviderAdapter, DecisionProvider, LLMProvider
 from icpe.api.deps import (
     get_capability_registry,
     get_decision_service,
@@ -39,7 +41,7 @@ from icpe.db import (
     DomainEvent,
 )
 from icpe.events import DomainEventType, event_bus
-from icpe.repositories import EntityNotFoundError
+from icpe.repositories import EntityNotFoundError, ValidationConflictError
 from icpe.schemas.ai import (
     AIAuditLogRead,
     AICapabilityRead,
@@ -52,15 +54,19 @@ from icpe.schemas.ai import (
     AIProviderUpdate,
     AIRequestLogRead,
     AIUsageSummaryRead,
+    DefaultModelAssignRead,
+    DefaultModelAssignRequest,
     DiscoveredModelRead,
     FallbackRuleCreate,
     FallbackRuleRead,
     ProviderModelDiscoveryRead,
     ProviderTestResultRead,
+    ResolvedRouteCandidateRead,
     RoutingRuleCreate,
     RoutingRuleRead,
     TaskProfileRead,
     TaskProfileUpdate,
+    TaskRoutingTestRead,
 )
 from icpe.security import (
     ADMIN_ROLES,
@@ -516,6 +522,235 @@ async def update_task_profile(
     all_p = await profiles.list_profiles(db, ctx.tenant_id)
     hydrated = next(p for p in all_p if p.id == profile_id)
     return _to_profile_read(hydrated)
+
+
+async def _probe_model_adapter(
+    adapter: BaseProviderAdapter,
+    *,
+    model_key: str,
+    capabilities: list[str],
+) -> ProviderTestResultRead:
+    t0 = time.monotonic()
+    try:
+        caps = set(capabilities)
+        if "text_generation" in caps and isinstance(adapter, LLMProvider):
+            await adapter.generate_text(
+                model_key=model_key,
+                system_prompt="You are a health check responder.",
+                user_prompt="Reply with OK only.",
+                temperature=0.0,
+                timeout_seconds=25.0,
+            )
+        elif isinstance(adapter, DecisionProvider):
+            await adapter.decide(
+                model_key=model_key,
+                state="healthcheck",
+                questions={"alive": NoulQuestion(instructions="Is this a valid healthcheck ping?")},
+                timeout_seconds=12.0,
+            )
+        else:
+            res = await adapter.health_check(model_key=model_key)
+            return ProviderTestResultRead(
+                ok=res.ok,
+                status=res.status,
+                message=res.message,
+                latency_ms=res.latency_ms,
+            )
+        latency_ms = int((time.monotonic() - t0) * 1000)
+        return ProviderTestResultRead(
+            ok=True,
+            status="healthy",
+            message=f"Model '{model_key}' responded cleanly",
+            latency_ms=latency_ms,
+        )
+    except AIProviderError as exc:
+        latency_ms = int((time.monotonic() - t0) * 1000)
+        return ProviderTestResultRead(
+            ok=False,
+            status="error",
+            message=str(exc),
+            latency_ms=latency_ms,
+        )
+
+
+@router.post("/task-profiles/default-model", response_model=DefaultModelAssignRead)
+async def assign_default_model(
+    body: DefaultModelAssignRequest,
+    ctx: Annotated[TenantContext, Depends(require_roles(*ADMIN_ROLES, authoritative=True))],
+    db: Annotated[AsyncSession, Depends(get_tenant_db)],
+    reg: Annotated[ProviderRegistry, Depends(get_provider_registry)],
+    model_reg: Annotated[ModelRegistry, Depends(get_model_registry)],
+    profiles: Annotated[TaskProfileRegistry, Depends(get_task_profile_registry)],
+) -> DefaultModelAssignRead:
+    provider = await reg.get_provider(db, ctx.tenant_id, body.provider_id)
+    model = await model_reg.get_model(db, ctx.tenant_id, body.model_id)
+    if model.provider_id != provider.id:
+        raise ValidationConflictError(
+            f"Model '{model.model_key}' does not belong to provider '{provider.name}'"
+        )
+    if not model.is_enabled:
+        raise ValidationConflictError(f"Model '{model.model_key}' is disabled")
+
+    await reg.ensure_defaults_for_tenant(db, ctx.tenant_id)
+    all_profiles = await profiles.list_profiles(db, ctx.tenant_id)
+    prov_caps = {c.capability_id for c in provider.capabilities}
+    model_caps = set(model.capabilities_json or [])
+
+    updated_keys: list[str] = []
+    skipped_keys: list[str] = []
+    for tp in all_profiles:
+        if tp.required_capability in prov_caps and tp.required_capability in model_caps:
+            await profiles.configure_task_routing(
+                db,
+                tenant_id=ctx.tenant_id,
+                task_profile_id=tp.id,
+                primary_provider_id=provider.id,
+                primary_model_id=model.id,
+            )
+            updated_keys.append(tp.task_key)
+        else:
+            skipped_keys.append(tp.task_key)
+
+    await event_bus.publish(
+        db,
+        tenant_id=ctx.tenant_id,
+        site_id=None,
+        event_type=DomainEventType.AI_CONFIG_UPDATED,
+        aggregate_type="ai_task_profile",
+        aggregate_id=model.id,
+        payload={
+            "action": "default_model_assigned",
+            "provider_id": provider.id,
+            "model_id": model.id,
+            "model_key": model.model_key,
+            "updated_profile_keys": updated_keys,
+        },
+        actor=ctx.actor,
+    )
+    await db.commit()
+    return DefaultModelAssignRead(
+        provider_id=provider.id,
+        model_id=model.id,
+        model_key=model.model_key,
+        updated_profile_keys=updated_keys,
+        skipped_profile_keys=skipped_keys,
+    )
+
+
+@router.post("/task-profiles/{profile_id}/test-routing", response_model=TaskRoutingTestRead)
+async def test_task_routing(
+    profile_id: str,
+    ctx: Annotated[TenantContext, Depends(require_roles(*ADMIN_ROLES, authoritative=True))],
+    db: Annotated[AsyncSession, Depends(get_tenant_db)],
+    reg: Annotated[ProviderRegistry, Depends(get_provider_registry)],
+    health: Annotated[ProviderHealthMonitor, Depends(get_health_monitor)],
+) -> TaskRoutingTestRead:
+    tp_res = await db.execute(
+        select(AITaskProfile)
+        .options(
+            selectinload(AITaskProfile.routing_rules),
+            selectinload(AITaskProfile.fallback_rules),
+        )
+        .where(AITaskProfile.id == profile_id, AITaskProfile.tenant_id == ctx.tenant_id)
+    )
+    loaded_tp = tp_res.scalar_one_or_none()
+    if loaded_tp is None:
+        raise EntityNotFoundError(f"Task profile '{profile_id}' not found")
+
+    all_providers = await reg.list_providers(db, ctx.tenant_id)
+    providers_by_id = {p.id: p for p in all_providers}
+    candidates = FallbackManager().order_candidates(
+        profile=loaded_tp,
+        providers_by_id=providers_by_id,
+        health=health,
+    )
+    candidate_reads = [
+        ResolvedRouteCandidateRead(
+            provider_id=c.provider.id,
+            provider_name=c.provider.name,
+            model_id=c.model.id if c.model else None,
+            model_key=c.model.model_key if c.model else None,
+            priority=c.priority,
+            is_fallback=c.is_fallback,
+        )
+        for c in candidates
+    ]
+    if not candidates:
+        return TaskRoutingTestRead(
+            ok=False,
+            status="no_route",
+            message=f"No compatible active provider/model resolved for '{loaded_tp.task_key}'",
+            latency_ms=0,
+            task_key=loaded_tp.task_key,
+            required_capability=loaded_tp.required_capability,
+            candidates=[],
+        )
+
+    last_probe = ProviderTestResultRead(
+        ok=False, status="not_configured", message="No credentials", latency_ms=0
+    )
+    resolved_cand = candidates[0]
+    for cand in candidates:
+        if not cand.provider.encrypted_credentials:
+            last_probe = ProviderTestResultRead(
+                ok=False,
+                status="not_configured",
+                message=f"{cand.provider.name} credentials are not configured",
+                latency_ms=0,
+            )
+            continue
+        adapter = reg.build_adapter(cand.provider)
+        m_key = (
+            cand.model.model_key
+            if cand.model
+            else str(cand.provider.config_json.get("default_model") or "gpt-4o-mini")
+        )
+        m_caps = (
+            list(cand.model.capabilities_json or [])
+            if cand.model
+            else [loaded_tp.required_capability]
+        )
+        last_probe = await _probe_model_adapter(
+            adapter,
+            model_key=m_key,
+            capabilities=m_caps,
+        )
+        resolved_cand = cand
+        if last_probe.ok:
+            break
+
+    await event_bus.publish(
+        db,
+        tenant_id=ctx.tenant_id,
+        site_id=None,
+        event_type=DomainEventType.AI_CONFIG_UPDATED,
+        aggregate_type="ai_task_profile",
+        aggregate_id=loaded_tp.id,
+        payload={
+            "action": "routing_tested",
+            "task_key": loaded_tp.task_key,
+            "ok": last_probe.ok,
+            "resolved_provider_id": resolved_cand.provider.id,
+            "resolved_model_id": resolved_cand.model.id if resolved_cand.model else None,
+            "used_fallback": resolved_cand.is_fallback,
+        },
+        actor=ctx.actor,
+    )
+    await db.commit()
+    return TaskRoutingTestRead(
+        ok=last_probe.ok,
+        status=last_probe.status,
+        message=last_probe.message,
+        latency_ms=last_probe.latency_ms,
+        task_key=loaded_tp.task_key,
+        required_capability=loaded_tp.required_capability,
+        resolved_provider_id=resolved_cand.provider.id,
+        resolved_provider_name=resolved_cand.provider.name,
+        resolved_model_id=resolved_cand.model.id if resolved_cand.model else None,
+        resolved_model_key=resolved_cand.model.model_key if resolved_cand.model else None,
+        used_fallback=resolved_cand.is_fallback,
+        candidates=candidate_reads,
+    )
 
 
 @router.post("/task-profiles/{profile_id}/routing-rules", response_model=RoutingRuleRead)

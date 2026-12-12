@@ -119,18 +119,22 @@ class FallbackManager:
         primaries: list[RouteCandidate] = []
         seen_pairs: set[tuple[str, str | None]] = set()
 
+        has_explicit_primary_rule = any(r.is_enabled for r in profile.routing_rules)
         for rule in sorted(profile.routing_rules, key=lambda r: (not r.is_default, r.priority)):
             if not rule.is_enabled:
                 continue
             prov = providers_by_id.get(rule.provider_id)
             if not prov or not health.is_available(prov):
                 continue
-            model = (
-                next((m for m in prov.models if m.id == rule.model_id), None)
-                if rule.model_id
-                else None
-            )
-            if model is None:
+            if rule.model_id:
+                model = next(
+                    (m for m in prov.models if m.id == rule.model_id and m.is_enabled),
+                    None,
+                )
+                if model is None:
+                    # Never silently substitute another model when model_id is set
+                    continue
+            else:
                 model = next(
                     (
                         m
@@ -169,8 +173,8 @@ class FallbackManager:
                 )
             )
 
-        # If no explicit routing rule matched, pick any enabled compatible provider
-        if not primaries:
+        # Only auto-select an unconfigured provider when no explicit primary rule exists
+        if not primaries and not has_explicit_primary_rule:
             for prov in providers_by_id.values():
                 if not health.is_available(prov):
                     continue
@@ -196,12 +200,14 @@ class FallbackManager:
             prov = providers_by_id.get(fb.fallback_provider_id)
             if not prov or not health.is_available(prov):
                 continue
-            model = (
-                next((m for m in prov.models if m.id == fb.fallback_model_id), None)
-                if fb.fallback_model_id
-                else None
-            )
-            if model is None:
+            if fb.fallback_model_id:
+                model = next(
+                    (m for m in prov.models if m.id == fb.fallback_model_id and m.is_enabled),
+                    None,
+                )
+                if model is None:
+                    continue
+            else:
                 model = next(
                     (
                         m
