@@ -39,7 +39,7 @@ async def test_ai_providers_api_redacts_secrets_and_isolates_tenants(
     prov_id = created.json()["id"]
 
     # Tenant A tests connection using mocked Jev endpoint
-    with respx.mock() as mock:
+    with respx.mock(assert_all_called=False) as mock:
         mock.post("https://api.typesafe.ai/v1/systemone").mock(
             return_value=httpx.Response(
                 200,
@@ -153,7 +153,7 @@ async def test_dynamic_ai_model_config_capability_validation_and_audit(
         json={"base_url": "https://router.example/v1", "api_key": "nr-secret", "is_enabled": True},
         headers=headers,
     )
-    with respx.mock() as mock:
+    with respx.mock(assert_all_called=False) as mock:
         mock.post("https://router.example/v1/chat/completions").mock(
             return_value=httpx.Response(
                 200,
@@ -212,7 +212,7 @@ async def test_9router_model_discovery_registration_and_tenant_isolation(
     assert upd.json()["has_credentials"] is True
 
     # Discover models from /v1/models and register exact DeepSeek model ID
-    with respx.mock() as mock:
+    with respx.mock(assert_all_called=False) as mock:
         mock.get("https://router.bynara.id/v1/models").mock(
             return_value=httpx.Response(
                 200,
@@ -262,7 +262,7 @@ async def test_9router_model_discovery_registration_and_tenant_isolation(
     assert reg.status_code == 201
     deepseek_id = reg.json()["id"]
 
-    with respx.mock() as mock:
+    with respx.mock(assert_all_called=False) as mock:
         mock.post("https://router.bynara.id/v1/chat/completions").mock(
             return_value=httpx.Response(
                 200,
@@ -280,3 +280,409 @@ async def test_9router_model_discovery_registration_and_tenant_isolation(
         assert mtest.status_code == 200
         assert mtest.json()["ok"] is True
         assert mtest.json()["status"] == "healthy"
+
+
+@pytest.mark.asyncio
+async def test_model_routing_default_assignment_explicit_resolution_and_test_endpoint(
+    api_client: AsyncClient,
+) -> None:
+    headers_a = {"X-Tenant-Id": "tenant-routing-a"}
+    headers_b = {"X-Tenant-Id": "tenant-routing-b"}
+
+    provs_res = await api_client.get("/api/v1/ai/providers", headers=headers_a)
+    assert provs_res.status_code == 200
+    nr = next(p for p in provs_res.json() if p["vendor"] == "9router")
+
+    await api_client.patch(
+        f"/api/v1/ai/providers/{nr['id']}",
+        json={
+            "base_url": "https://router.bynara.id/v1",
+            "api_key": "nr-routing-secret-key",
+            "is_enabled": True,
+        },
+        headers=headers_a,
+    )
+
+    reg_ds = await api_client.post(
+        "/api/v1/ai/models",
+        json={
+            "provider_id": nr["id"],
+            "model_key": "deepseek-chat",
+            "display_name": "DeepSeek Chat",
+            "capabilities": ["text_generation", "reasoning"],
+            "quality_tier": 4,
+        },
+        headers=headers_a,
+    )
+    assert reg_ds.status_code == 201
+    ds_id = reg_ds.json()["id"]
+
+    # Assign default model across compatible task profiles (replacing seeded default)
+    assign_res = await api_client.post(
+        "/api/v1/ai/task-profiles/default-model",
+        json={"provider_id": nr["id"], "model_id": ds_id, "overwrite_existing": True},
+        headers=headers_a,
+    )
+    assert assign_res.status_code == 200
+    assign_body = assign_res.json()
+    assert assign_body["model_key"] == "deepseek-chat"
+    assert "content_generation" in assign_body["updated_profile_keys"]
+    assert "image_generation" in assign_body["skipped_profile_keys"]
+
+    profiles_res = await api_client.get("/api/v1/ai/task-profiles", headers=headers_a)
+    assert profiles_res.status_code == 200
+    content_prof = next(p for p in profiles_res.json() if p["task_key"] == "content_generation")
+
+    # Test routing resolves deepseek-chat deterministically without leaking secrets
+    with respx.mock(assert_all_called=False) as mock:
+        mock.post("https://router.bynara.id/v1/chat/completions").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "model": "deepseek-chat",
+                    "choices": [{"message": {"role": "assistant", "content": "OK"}}],
+                    "usage": {"prompt_tokens": 5, "completion_tokens": 1},
+                },
+            )
+        )
+        rtest = await api_client.post(
+            f"/api/v1/ai/task-profiles/{content_prof['id']}/test-routing",
+            headers=headers_a,
+        )
+        assert rtest.status_code == 200
+        rbody = rtest.json()
+        assert rbody["ok"] is True
+        assert rbody["resolved_model_key"] == "deepseek-chat"
+        assert rbody["used_fallback"] is False
+        assert "nr-routing-secret-key" not in rtest.text
+
+    # Cross-tenant routing test & default-model assignment return 404
+    cross_test = await api_client.post(
+        f"/api/v1/ai/task-profiles/{content_prof['id']}/test-routing",
+        headers=headers_b,
+    )
+    assert cross_test.status_code == 404
+
+    cross_default = await api_client.post(
+        "/api/v1/ai/task-profiles/default-model",
+        json={"provider_id": nr["id"], "model_id": ds_id},
+        headers=headers_b,
+    )
+    assert cross_default.status_code == 404
+
+    # If the configured primary provider is disabled and fallback is off,
+    # routing must fail explicitly (no_route) instead of silently switching providers
+    await api_client.patch(
+        f"/api/v1/ai/task-profiles/{content_prof['id']}",
+        json={"fallback_enabled": False},
+        headers=headers_a,
+    )
+    await api_client.patch(
+        f"/api/v1/ai/providers/{nr['id']}",
+        json={"is_enabled": False},
+        headers=headers_a,
+    )
+    no_route = await api_client.post(
+        f"/api/v1/ai/task-profiles/{content_prof['id']}/test-routing",
+        headers=headers_a,
+    )
+    assert no_route.status_code == 200
+    assert no_route.json()["ok"] is False
+    assert no_route.json()["status"] == "no_route"
+
+    # Audit completeness: both healthy and no_route routing tests are persisted cleanly
+    audits = await api_client.get("/api/v1/ai/audit-logs", headers=headers_a)
+    assert audits.status_code == 200
+    rt_events = [
+        a["payload"] for a in audits.json() if a["payload"].get("action") == "routing_tested"
+    ]
+    statuses = {e.get("status") for e in rt_events}
+    assert {"healthy", "no_route"}.issubset(statuses)
+    assert "nr-routing-secret-key" not in audits.text
+
+
+@pytest.mark.asyncio
+async def test_global_default_preserves_explicit_rules_and_deactivates_secondaries_on_overwrite(
+    api_client: AsyncClient,
+) -> None:
+    headers = {"X-Tenant-Id": "tenant-routing-multi"}
+    provs_res = await api_client.get("/api/v1/ai/providers", headers=headers)
+    assert provs_res.status_code == 200
+    nr = next(p for p in provs_res.json() if p["vendor"] == "9router")
+
+    await api_client.patch(
+        f"/api/v1/ai/providers/{nr['id']}",
+        json={
+            "base_url": "https://router.bynara.id/v1",
+            "api_key": "nr-multi-secret",
+            "is_enabled": True,
+        },
+        headers=headers,
+    )
+
+    m_high = (
+        await api_client.post(
+            "/api/v1/ai/models",
+            json={
+                "provider_id": nr["id"],
+                "model_key": "gpt-4o-high",
+                "display_name": "GPT-4o High",
+                "capabilities": ["text_generation"],
+                "quality_tier": 5,
+            },
+            headers=headers,
+        )
+    ).json()
+    m_ds = (
+        await api_client.post(
+            "/api/v1/ai/models",
+            json={
+                "provider_id": nr["id"],
+                "model_key": "deepseek-chat",
+                "display_name": "DeepSeek Chat",
+                "capabilities": ["text_generation"],
+                "quality_tier": 3,
+            },
+            headers=headers,
+        )
+    ).json()
+
+    profiles_res = await api_client.get("/api/v1/ai/task-profiles", headers=headers)
+    content_prof = next(p for p in profiles_res.json() if p["task_key"] == "content_generation")
+
+    # Configure two primary rules on content_generation (simulating multiple primaries)
+    await api_client.patch(
+        f"/api/v1/ai/task-profiles/{content_prof['id']}",
+        json={"primary_provider_id": nr["id"], "primary_model_id": m_high["id"]},
+        headers=headers,
+    )
+    await api_client.post(
+        f"/api/v1/ai/task-profiles/{content_prof['id']}/routing-rules",
+        json={
+            "provider_id": nr["id"],
+            "model_id": m_high["id"],
+            "priority": 2,
+            "is_default": False,
+            "is_enabled": True,
+        },
+        headers=headers,
+    )
+
+    # overwrite_existing=False must preserve owner-configured content_generation
+    assign_preserve = await api_client.post(
+        "/api/v1/ai/task-profiles/default-model",
+        json={"provider_id": nr["id"], "model_id": m_ds["id"], "overwrite_existing": False},
+        headers=headers,
+    )
+    assert assign_preserve.status_code == 200
+    assert "content_generation" in assign_preserve.json()["skipped_profile_keys"]
+
+    # overwrite_existing=True updates content_generation and deactivates secondary primary rules
+    assign_overwrite = await api_client.post(
+        "/api/v1/ai/task-profiles/default-model",
+        json={"provider_id": nr["id"], "model_id": m_ds["id"], "overwrite_existing": True},
+        headers=headers,
+    )
+    assert assign_overwrite.status_code == 200
+    assert "content_generation" in assign_overwrite.json()["updated_profile_keys"]
+
+    # Verify routing resolves deepseek-chat (not the higher-tier deactivated gpt-4o-high)
+    with respx.mock(assert_all_called=False) as mock:
+        mock.post("https://router.bynara.id/v1/chat/completions").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "model": "deepseek-chat",
+                    "choices": [{"message": {"role": "assistant", "content": "OK"}}],
+                    "usage": {"prompt_tokens": 5, "completion_tokens": 1},
+                },
+            )
+        )
+        rtest = await api_client.post(
+            f"/api/v1/ai/task-profiles/{content_prof['id']}/test-routing",
+            headers=headers,
+        )
+        assert rtest.status_code == 200
+        assert rtest.json()["ok"] is True
+        assert rtest.json()["resolved_model_key"] == "deepseek-chat"
+        primaries = [c for c in rtest.json()["candidates"] if not c["is_fallback"]]
+        assert len(primaries) == 1
+        assert primaries[0]["model_key"] == "deepseek-chat"
+
+
+@pytest.mark.asyncio
+async def test_routing_test_selects_first_primary_and_first_fallback_with_multiple_primaries(
+    api_client: AsyncClient,
+) -> None:
+    headers = {"X-Tenant-Id": "tenant-routing-fb"}
+    provs_res = await api_client.get("/api/v1/ai/providers", headers=headers)
+    assert provs_res.status_code == 200
+    nr = next(p for p in provs_res.json() if p["vendor"] == "9router")
+
+    # Configure 9Router as fallback provider with valid credentials
+    await api_client.patch(
+        f"/api/v1/ai/providers/{nr['id']}",
+        json={
+            "base_url": "https://router.bynara.id/v1",
+            "api_key": "nr-fb-secret",
+            "is_enabled": True,
+        },
+        headers=headers,
+    )
+    m_fb = (
+        await api_client.post(
+            "/api/v1/ai/models",
+            json={
+                "provider_id": nr["id"],
+                "model_key": "deepseek-fallback",
+                "display_name": "DeepSeek Fallback",
+                "capabilities": ["text_generation"],
+                "quality_tier": 3,
+            },
+            headers=headers,
+        )
+    ).json()
+
+    # Create two OpenAI primary providers (first unconfigured, second configured)
+    p_unconf = (
+        await api_client.post(
+            "/api/v1/ai/providers",
+            json={
+                "vendor": "openai",
+                "name": "Primary Unconfigured",
+                "base_url": "https://api.primary-a.example/v1",
+                "is_enabled": True,
+            },
+            headers=headers,
+        )
+    ).json()
+    m_p1 = (
+        await api_client.post(
+            "/api/v1/ai/models",
+            json={
+                "provider_id": p_unconf["id"],
+                "model_key": "primary-model-a",
+                "display_name": "Primary A",
+                "capabilities": ["text_generation"],
+                "quality_tier": 5,
+            },
+            headers=headers,
+        )
+    ).json()
+
+    p_second = (
+        await api_client.post(
+            "/api/v1/ai/providers",
+            json={
+                "vendor": "openai",
+                "name": "Primary Second",
+                "base_url": "https://api.primary-b.example/v1",
+                "api_key": "primary-b-secret",
+                "is_enabled": True,
+            },
+            headers=headers,
+        )
+    ).json()
+    m_p2 = (
+        await api_client.post(
+            "/api/v1/ai/models",
+            json={
+                "provider_id": p_second["id"],
+                "model_key": "primary-model-b",
+                "display_name": "Primary B",
+                "capabilities": ["text_generation"],
+                "quality_tier": 4,
+            },
+            headers=headers,
+        )
+    ).json()
+
+    profiles_res = await api_client.get("/api/v1/ai/task-profiles", headers=headers)
+    content_prof = next(p for p in profiles_res.json() if p["task_key"] == "content_generation")
+
+    # Configure Primary A (priority 1), Primary B (priority 2), and 9Router Fallback
+    await api_client.patch(
+        f"/api/v1/ai/task-profiles/{content_prof['id']}",
+        json={
+            "routing_preference": "balanced",
+            "primary_provider_id": p_unconf["id"],
+            "primary_model_id": m_p1["id"],
+            "fallback_enabled": True,
+            "fallback_provider_id": nr["id"],
+            "fallback_model_id": m_fb["id"],
+        },
+        headers=headers,
+    )
+    await api_client.post(
+        f"/api/v1/ai/task-profiles/{content_prof['id']}/routing-rules",
+        json={
+            "provider_id": p_second["id"],
+            "model_id": m_p2["id"],
+            "priority": 2,
+            "is_default": False,
+            "is_enabled": True,
+        },
+        headers=headers,
+    )
+
+    # Case 1: First primary has missing credentials -> probes fallback instead of second primary
+    with respx.mock(assert_all_called=False) as mock:
+        fb_route = mock.post("https://router.bynara.id/v1/chat/completions").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "model": "deepseek-fallback",
+                    "choices": [{"message": {"role": "assistant", "content": "OK"}}],
+                    "usage": {"prompt_tokens": 5, "completion_tokens": 1},
+                },
+            )
+        )
+        rtest1 = await api_client.post(
+            f"/api/v1/ai/task-profiles/{content_prof['id']}/test-routing",
+            headers=headers,
+        )
+        assert rtest1.status_code == 200
+        b1 = rtest1.json()
+        assert b1["ok"] is True
+        assert b1["used_fallback"] is True
+        assert b1["resolved_model_key"] == "deepseek-fallback"
+        assert fb_route.called
+        assert len([c for c in b1["candidates"] if not c["is_fallback"]]) >= 2
+
+    # Case 2: First primary has credentials but fails probe -> probes fallback, not second primary
+    await api_client.patch(
+        f"/api/v1/ai/providers/{p_unconf['id']}",
+        json={"api_key": "primary-a-secret"},
+        headers=headers,
+    )
+    with respx.mock(assert_all_called=False) as mock:
+        p1_route = mock.post("https://api.primary-a.example/v1/chat/completions").mock(
+            return_value=httpx.Response(500, json={"error": "upstream failure"})
+        )
+        p2_route = mock.post("https://api.primary-b.example/v1/chat/completions").mock(
+            return_value=httpx.Response(200, json={"choices": []})
+        )
+        fb_route = mock.post("https://router.bynara.id/v1/chat/completions").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "model": "deepseek-fallback",
+                    "choices": [{"message": {"role": "assistant", "content": "OK"}}],
+                    "usage": {"prompt_tokens": 5, "completion_tokens": 1},
+                },
+            )
+        )
+        rtest2 = await api_client.post(
+            f"/api/v1/ai/task-profiles/{content_prof['id']}/test-routing",
+            headers=headers,
+        )
+        assert rtest2.status_code == 200
+        b2 = rtest2.json()
+        assert b2["ok"] is True
+        assert b2["used_fallback"] is True
+        assert b2["resolved_model_key"] == "deepseek-fallback"
+        assert p1_route.called
+        assert not p2_route.called
+        assert fb_route.called
+        assert "primary-a-secret" not in rtest2.text
+        assert "nr-fb-secret" not in rtest2.text

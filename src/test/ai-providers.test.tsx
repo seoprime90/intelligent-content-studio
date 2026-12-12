@@ -261,4 +261,55 @@ describe("AI Providers & Models management UI", () => {
     });
     container.remove();
   });
+
+  it("calls assignDefaultAiModel and testAiTaskRouting cleanly via icpeClient", async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/ai/task-profiles/default-model")) {
+        return new Response(
+          JSON.stringify({
+            provider_id: "aip_9r",
+            model_id: "aim_ds",
+            model_key: "deepseek-chat",
+            updated_profile_keys: ["content_generation"],
+            skipped_profile_keys: ["web_search"],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.endsWith("/ai/task-profiles/tp_1/test-routing")) {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            status: "healthy",
+            message: "Model 'deepseek-chat' responded cleanly",
+            latency_ms: 65,
+            task_key: "content_generation",
+            required_capability: "text_generation",
+            resolved_provider_id: "aip_9r",
+            resolved_provider_name: "9Router Gateway",
+            resolved_model_id: "aim_ds",
+            resolved_model_key: "deepseek-chat",
+            used_fallback: false,
+            candidates: [],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return new Response("{}", { status: 200, headers: { "Content-Type": "application/json" } });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const assigned = await icpeClient.assignDefaultAiModel({
+      provider_id: "aip_9r",
+      model_id: "aim_ds",
+    });
+    expect(assigned.model_key).toBe("deepseek-chat");
+    expect(assigned.updated_profile_keys).toEqual(["content_generation"]);
+
+    const routed = await icpeClient.testAiTaskRouting("tp_1");
+    expect(routed.ok).toBe(true);
+    expect(routed.resolved_model_key).toBe("deepseek-chat");
+    expect(routed.used_fallback).toBe(false);
+  });
 });

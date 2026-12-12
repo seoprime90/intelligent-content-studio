@@ -150,6 +150,44 @@ class TaskProfileUpdate(BaseModel):
     fallback_model_id: str | None = None
 
 
+class DefaultModelAssignRequest(BaseModel):
+    provider_id: str
+    model_id: str
+    overwrite_existing: bool = False
+
+
+class DefaultModelAssignRead(BaseModel):
+    provider_id: str
+    model_id: str
+    model_key: str
+    updated_profile_keys: list[str] = Field(default_factory=list)
+    skipped_profile_keys: list[str] = Field(default_factory=list)
+
+
+class ResolvedRouteCandidateRead(BaseModel):
+    provider_id: str
+    provider_name: str
+    model_id: str | None = None
+    model_key: str | None = None
+    priority: int
+    is_fallback: bool
+
+
+class TaskRoutingTestRead(BaseModel):
+    ok: bool
+    status: str
+    message: str
+    latency_ms: int
+    task_key: str
+    required_capability: str
+    resolved_provider_id: str | None = None
+    resolved_provider_name: str | None = None
+    resolved_model_id: str | None = None
+    resolved_model_key: str | None = None
+    used_fallback: bool = False
+    candidates: list[ResolvedRouteCandidateRead] = Field(default_factory=list)
+
+
 class TaskProfileRead(BaseModel):
     id: str
     tenant_id: str
