@@ -1,6 +1,6 @@
-import { useContext, useState } from "react";
+import { useCallback, useContext, useEffect, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { Activity, Cpu, Plus, RefreshCw, Settings2, ShieldCheck, Zap } from "lucide-react";
+import { Activity, Cpu, Plus, RefreshCw, Search, Settings2, ShieldCheck, Zap } from "lucide-react";
 import { useHydrated } from "@/hooks/use-hydrated";
 import { AuthContext } from "@/features/auth/AuthContext";
 import { isDemoModeAllowed } from "@/features/auth/demoPolicy";
@@ -37,6 +37,7 @@ import {
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import {
   icpeClient,
+  type AiDiscoveredModelDto,
   type AiModelDto,
   type AiProviderDto,
   type AiTaskProfileDto,
@@ -133,6 +134,10 @@ export function AiProvidersPanel() {
   const [addingProvider, setAddingProvider] = useState(false);
   const [editingProvider, setEditingProvider] = useState<AiProviderDto | null>(null);
   const [editingProfile, setEditingProfile] = useState<AiTaskProfileDto | null>(null);
+  const [managingModels, setManagingModels] = useState<{
+    provider: AiProviderDto;
+    autoDiscover: boolean;
+  } | null>(null);
   const [testingId, setTestingId] = useState<string | null>(null);
   const [testingModelId, setTestingModelId] = useState<string | null>(null);
   const [testFeedback, setTestFeedback] = useState<string | null>(null);
@@ -247,11 +252,28 @@ export function AiProvidersPanel() {
                       اعتبارنامه:{" "}
                       {p.has_credentials ? "ثبت‌شده (رمزنگاری‌شده در سرور)" : "ثبت نشده"}
                     </span>
-                    <div className="flex items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
                       {isLive && (
                         <>
                           <Button size="sm" variant="outline" onClick={() => setEditingProvider(p)}>
                             ویرایش / کلید API
+                          </Button>
+                          {(p.vendor === "9router" || p.vendor === "openai") && (
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              disabled={!p.has_credentials}
+                              onClick={() => setManagingModels({ provider: p, autoDiscover: true })}
+                            >
+                              <Search className="size-3.5" /> کشف مدل‌ها
+                            </Button>
+                          )}
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            onClick={() => setManagingModels({ provider: p, autoDiscover: false })}
+                          >
+                            <Plus className="size-3.5" /> افزودن مدل
                           </Button>
                           <Button
                             size="sm"
@@ -270,26 +292,48 @@ export function AiProvidersPanel() {
                       <p className="mb-2 text-xs font-medium text-muted-foreground">
                         مدل‌های ثبت‌شده ({faNumber(p.models.length)})
                       </p>
-                      <ul className="space-y-1.5 text-xs">
+                      <ul className="space-y-2 text-xs">
                         {p.models.map((m) => (
-                          <li key={m.id} className="flex items-center justify-between gap-2">
-                            <span className="font-medium" dir="ltr">
-                              {m.model_key}
-                            </span>
+                          <li
+                            key={m.id}
+                            className="flex flex-wrap items-center justify-between gap-2 rounded-md border bg-background/70 px-2.5 py-2"
+                          >
+                            <div className="min-w-0 space-y-1">
+                              <div className="flex flex-wrap items-center gap-2">
+                                <span className="font-mono font-medium" dir="ltr">
+                                  {m.model_key}
+                                </span>
+                                {m.display_name && m.display_name !== m.model_key && (
+                                  <span className="text-muted-foreground">({m.display_name})</span>
+                                )}
+                                <StatusBadge tone={m.is_enabled ? "success" : "neutral"}>
+                                  {m.is_enabled ? "فعال" : "غیرفعال"}
+                                </StatusBadge>
+                              </div>
+                              <div className="flex flex-wrap gap-1">
+                                {m.capabilities.map((cap) => (
+                                  <StatusBadge key={cap} tone="info">
+                                    {CAPABILITY_LABELS[cap] ?? cap}
+                                  </StatusBadge>
+                                ))}
+                              </div>
+                            </div>
                             <div className="flex items-center gap-2">
                               <span className="text-muted-foreground">
                                 کیفیت: {faNumber(m.quality_tier)}/۵
-                                {m.avg_latency_ms ? ` · ${faNumber(m.avg_latency_ms)}ms` : ""}
+                                {m.avg_latency_ms !== null
+                                  ? ` · ${faNumber(m.avg_latency_ms)}ms`
+                                  : ""}
                               </span>
                               {isLive && (
                                 <Button
                                   size="sm"
-                                  variant="ghost"
-                                  className="h-6 px-2 text-[11px]"
+                                  variant="outline"
+                                  className="h-7 px-2.5 text-[11px]"
                                   disabled={testingModelId === m.id}
                                   onClick={() => void handleTestModel(m)}
                                 >
-                                  تست مدل
+                                  {testingModelId === m.id ? "در حال تست…" : "تست مدل"}
                                 </Button>
                               )}
                             </div>
@@ -529,7 +573,284 @@ export function AiProvidersPanel() {
           }}
         />
       )}
+
+      {managingModels && (
+        <ModelManagerDialog
+          provider={managingModels.provider}
+          autoDiscover={managingModels.autoDiscover}
+          onClose={() => setManagingModels(null)}
+          onRegistered={async () => {
+            await refresh();
+          }}
+        />
+      )}
     </div>
+  );
+}
+
+function ModelManagerDialog({
+  provider,
+  autoDiscover,
+  onClose,
+  onRegistered,
+}: {
+  provider: AiProviderDto;
+  autoDiscover: boolean;
+  onClose: () => void;
+  onRegistered: () => Promise<void>;
+}) {
+  const supportsDiscovery = provider.vendor === "9router" || provider.vendor === "openai";
+  const defaultCaps = provider.capabilities.includes("text_generation")
+    ? ["text_generation"]
+    : provider.capabilities.slice(0, 1);
+
+  const [discovering, setDiscovering] = useState(false);
+  const [discovered, setDiscovered] = useState<AiDiscoveredModelDto[]>([]);
+  const [discoveryMsg, setDiscoveryMsg] = useState<string | null>(null);
+  const [searchTerm, setSearchTerm] = useState("");
+  const [modelKey, setModelKey] = useState("");
+  const [displayName, setDisplayName] = useState("");
+  const [selectedCaps, setSelectedCaps] = useState<string[]>(defaultCaps);
+  const [qualityTier, setQualityTier] = useState("3");
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [successMsg, setSuccessMsg] = useState<string | null>(null);
+
+  const runDiscovery = useCallback(async () => {
+    setDiscovering(true);
+    setError(null);
+    setDiscoveryMsg(null);
+    try {
+      const res = await icpeClient.discoverAiProviderModels(provider.id);
+      setDiscovered(res.models);
+      setDiscoveryMsg(
+        res.ok
+          ? `${faNumber(res.models.length)} مدل از ${provider.name} کشف شد (${faNumber(res.latency_ms)}ms).`
+          : res.message,
+      );
+      if (!res.ok) {
+        setError(res.message);
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "خطا در کشف مدل‌ها");
+    } finally {
+      setDiscovering(false);
+    }
+  }, [provider.id, provider.name]);
+
+  useEffect(() => {
+    if (autoDiscover && supportsDiscovery && provider.has_credentials) {
+      void runDiscovery();
+    }
+  }, [autoDiscover, supportsDiscovery, provider.has_credentials, runDiscovery]);
+
+  const toggleCap = (cap: string) => {
+    setSelectedCaps((prev) =>
+      prev.includes(cap) ? prev.filter((c) => c !== cap) : [...prev, cap],
+    );
+  };
+
+  const handleSelectDiscovered = (item: AiDiscoveredModelDto) => {
+    setModelKey(item.id);
+    if (!displayName || discovered.some((d) => d.id === displayName)) {
+      setDisplayName(item.id);
+    }
+    setError(null);
+    setSuccessMsg(null);
+  };
+
+  const handleRegister = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmedKey = modelKey.trim();
+    if (!trimmedKey) {
+      setError("شناسه مدل (Model ID) الزامی است.");
+      return;
+    }
+    if (selectedCaps.length === 0) {
+      setError("حداقل یک قابلیت باید انتخاب شود.");
+      return;
+    }
+    setSaving(true);
+    setError(null);
+    setSuccessMsg(null);
+    try {
+      const created = await icpeClient.registerAiModel({
+        provider_id: provider.id,
+        model_key: trimmedKey,
+        display_name: displayName.trim() || trimmedKey,
+        capabilities: selectedCaps,
+        quality_tier: Number(qualityTier) || 3,
+      });
+      setDiscovered((prev) =>
+        prev.map((d) => (d.id === created.model_key ? { ...d, already_registered: true } : d)),
+      );
+      setSuccessMsg(`مدل «${created.model_key}» با موفقیت ثبت شد.`);
+      setModelKey("");
+      setDisplayName("");
+      await onRegistered();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "خطا در ثبت مدل");
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const filteredDiscovered = discovered.filter((d) =>
+    d.id.toLowerCase().includes(searchTerm.trim().toLowerCase()),
+  );
+
+  return (
+    <Dialog open onOpenChange={(o) => !o && onClose()}>
+      <DialogContent dir="rtl" className="max-h-[85vh] overflow-y-auto sm:max-w-2xl">
+        <DialogHeader className="text-start">
+          <DialogTitle>مدیریت و کشف مدل‌ها — {provider.name}</DialogTitle>
+          <DialogDescription>
+            مدل‌های ارائه‌دهنده را کشف و انتخاب کنید یا شناسه دقیق مدل (Model ID) را به‌صورت دستی
+            ثبت کنید.
+          </DialogDescription>
+        </DialogHeader>
+
+        {supportsDiscovery && (
+          <div className="space-y-3 rounded-lg border p-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-xs font-medium">کشف خودکار مدل‌ها از {provider.vendor}</span>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                disabled={discovering || !provider.has_credentials}
+                onClick={() => void runDiscovery()}
+              >
+                <Search className="size-3.5" />
+                {discovering ? "در حال کشف…" : "کشف مدل‌ها"}
+              </Button>
+            </div>
+            {discoveryMsg && <p className="text-xs text-muted-foreground">{discoveryMsg}</p>}
+            {discovered.length > 0 && (
+              <div className="space-y-2">
+                <Input
+                  dir="ltr"
+                  value={searchTerm}
+                  onChange={(e) => setSearchTerm(e.target.value)}
+                  placeholder="Filter discovered model IDs (e.g. deepseek)..."
+                  className="h-8 text-xs"
+                />
+                <div className="max-h-48 space-y-1 overflow-y-auto rounded-md border p-2">
+                  {filteredDiscovered.map((item) => (
+                    <div
+                      key={item.id}
+                      className="flex items-center justify-between gap-2 rounded px-2 py-1 text-xs hover:bg-muted/50"
+                    >
+                      <div className="min-w-0">
+                        <span className="font-mono font-medium" dir="ltr">
+                          {item.id}
+                        </span>
+                        {item.owned_by && (
+                          <span className="ms-2 text-muted-foreground" dir="ltr">
+                            ({item.owned_by})
+                          </span>
+                        )}
+                      </div>
+                      {item.already_registered ? (
+                        <StatusBadge tone="success">ثبت‌شده</StatusBadge>
+                      ) : (
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          className="h-6 px-2 text-[11px]"
+                          onClick={() => handleSelectDiscovered(item)}
+                        >
+                          انتخاب
+                        </Button>
+                      )}
+                    </div>
+                  ))}
+                  {filteredDiscovered.length === 0 && (
+                    <p className="py-2 text-center text-xs text-muted-foreground">
+                      مدلی با این فیلتر یافت نشد.
+                    </p>
+                  )}
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+
+        <form onSubmit={handleRegister} className="space-y-3 rounded-lg border p-3">
+          <p className="text-xs font-medium">ثبت مدل (انتخاب‌شده یا دستی)</p>
+          <div className="grid gap-3 sm:grid-cols-2">
+            <div className="space-y-1">
+              <Label>Model ID (شناسه دقیق مدل)</Label>
+              <Input
+                dir="ltr"
+                value={modelKey}
+                onChange={(e) => setModelKey(e.target.value)}
+                placeholder="deepseek-chat"
+                required
+              />
+            </div>
+            <div className="space-y-1">
+              <Label>نام نمایشی (اختیاری)</Label>
+              <Input
+                value={displayName}
+                onChange={(e) => setDisplayName(e.target.value)}
+                placeholder="DeepSeek"
+              />
+            </div>
+          </div>
+
+          <div className="space-y-1.5">
+            <Label>قابلیت‌های مدل</Label>
+            <div className="flex flex-wrap gap-1.5">
+              {provider.capabilities.map((cap) => {
+                const active = selectedCaps.includes(cap);
+                return (
+                  <Button
+                    key={cap}
+                    type="button"
+                    size="sm"
+                    variant={active ? "default" : "outline"}
+                    className="h-7 px-2.5 text-[11px]"
+                    onClick={() => toggleCap(cap)}
+                  >
+                    {CAPABILITY_LABELS[cap] ?? cap}
+                  </Button>
+                );
+              })}
+            </div>
+          </div>
+
+          <div className="space-y-1">
+            <Label>سطح کیفیت (۱ تا ۵)</Label>
+            <Select dir="rtl" value={qualityTier} onValueChange={setQualityTier}>
+              <SelectTrigger className="w-32">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                {["5", "4", "3", "2", "1"].map((t) => (
+                  <SelectItem key={t} value={t}>
+                    {faNumber(Number(t))}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          </div>
+
+          {error && <p className="text-xs text-destructive">{error}</p>}
+          {successMsg && <p className="text-xs text-emerald-600">{successMsg}</p>}
+
+          <DialogFooter>
+            <Button type="button" variant="outline" onClick={onClose}>
+              بستن
+            </Button>
+            <Button type="submit" disabled={saving}>
+              {saving ? "در حال ثبت…" : "ثبت مدل"}
+            </Button>
+          </DialogFooter>
+        </form>
+      </DialogContent>
+    </Dialog>
   );
 }
 

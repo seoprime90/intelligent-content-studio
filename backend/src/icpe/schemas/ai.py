@@ -91,6 +91,20 @@ class ProviderTestResultRead(BaseModel):
     latency_ms: int
 
 
+class DiscoveredModelRead(BaseModel):
+    id: str
+    owned_by: str | None = None
+    already_registered: bool = False
+
+
+class ProviderModelDiscoveryRead(BaseModel):
+    ok: bool
+    status: str
+    message: str
+    latency_ms: int
+    models: list[DiscoveredModelRead] = Field(default_factory=list)
+
+
 class RoutingRuleCreate(BaseModel):
     provider_id: str
     model_id: str | None = None

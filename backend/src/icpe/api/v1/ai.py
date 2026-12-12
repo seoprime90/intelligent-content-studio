@@ -19,6 +19,7 @@ from icpe.ai import (
     TaskProfileRegistry,
     UsageTracker,
 )
+from icpe.ai.adapters.openai_compat import OpenAICompatibleAdapter
 from icpe.ai.contracts import DecisionProvider, LLMProvider
 from icpe.api.deps import (
     get_capability_registry,
@@ -51,8 +52,10 @@ from icpe.schemas.ai import (
     AIProviderUpdate,
     AIRequestLogRead,
     AIUsageSummaryRead,
+    DiscoveredModelRead,
     FallbackRuleCreate,
     FallbackRuleRead,
+    ProviderModelDiscoveryRead,
     ProviderTestResultRead,
     RoutingRuleCreate,
     RoutingRuleRead,
@@ -274,6 +277,52 @@ async def test_provider(
         status=res.status,
         message=res.message,
         latency_ms=res.latency_ms,
+    )
+
+
+@router.post(
+    "/providers/{provider_id}/discover-models",
+    response_model=ProviderModelDiscoveryRead,
+)
+async def discover_provider_models(
+    provider_id: str,
+    ctx: Annotated[TenantContext, Depends(require_roles(*ADMIN_ROLES, authoritative=True))],
+    db: Annotated[AsyncSession, Depends(get_tenant_db)],
+    reg: Annotated[ProviderRegistry, Depends(get_provider_registry)],
+) -> ProviderModelDiscoveryRead:
+    provider = await reg.get_provider(db, ctx.tenant_id, provider_id)
+    if not provider.encrypted_credentials:
+        return ProviderModelDiscoveryRead(
+            ok=False,
+            status="not_configured",
+            message=f"{provider.name} credentials are not configured",
+            latency_ms=0,
+            models=[],
+        )
+    adapter = reg.build_adapter(provider)
+    if not isinstance(adapter, OpenAICompatibleAdapter):
+        return ProviderModelDiscoveryRead(
+            ok=False,
+            status="unsupported",
+            message=f"Vendor '{provider.vendor}' does not support model discovery",
+            latency_ms=0,
+            models=[],
+        )
+    ok, status_str, message, latency_ms, raw_models = await adapter.discover_models()
+    registered_keys = {m.model_key for m in provider.models}
+    return ProviderModelDiscoveryRead(
+        ok=ok,
+        status=status_str,
+        message=message,
+        latency_ms=latency_ms,
+        models=[
+            DiscoveredModelRead(
+                id=str(item["id"]),
+                owned_by=item.get("owned_by"),
+                already_registered=str(item["id"]) in registered_keys,
+            )
+            for item in raw_models
+        ],
     )
 
 

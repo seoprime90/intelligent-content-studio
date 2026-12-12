@@ -3,6 +3,7 @@ import { createRoot } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { describe, expect, it, vi, afterEach } from "vitest";
 import { AiProvidersPanel } from "@/features/ai-providers/AiProvidersPage";
+import * as hydratedModule from "@/hooks/use-hydrated";
 import { icpeClient } from "@/lib/api/icpeClient";
 
 describe("AI Providers & Models management UI", () => {
@@ -76,5 +77,188 @@ describe("AI Providers & Models management UI", () => {
     expect(providers[0]!.vendor).toBe("jev");
     expect(providers[0]!.has_credentials).toBe(true);
     expect(providers[0]!.capabilities).toContain("decision_making");
+  });
+
+  it("discovers 9Router models, registers DeepSeek, and tests registered model in live UI", async () => {
+    vi.spyOn(hydratedModule, "useHydrated").mockReturnValue(true);
+    let registeredDeepSeek = false;
+    vi.spyOn(icpeClient, "health").mockResolvedValue({
+      status: "ok",
+      database: "ok",
+      redis: "ok",
+      nine_router_configured: true,
+    });
+    vi.spyOn(icpeClient, "listAiTaskProfiles").mockResolvedValue([]);
+    vi.spyOn(icpeClient, "getAiUsage").mockResolvedValue({
+      days: 30,
+      total_requests: 0,
+      total_input_tokens: 0,
+      total_output_tokens: 0,
+      measured_cost_usd: 0,
+      estimated_cost_usd: 0,
+      by_provider: [],
+    });
+    vi.spyOn(icpeClient, "listAiLogs").mockResolvedValue([]);
+    vi.spyOn(icpeClient, "listAiAuditLogs").mockResolvedValue([]);
+    vi.spyOn(icpeClient, "listAiProviders").mockImplementation(async () => [
+      {
+        id: "aip_9r",
+        tenant_id: "tenant-prod-1",
+        vendor: "9router",
+        name: "9Router Gateway",
+        adapter_type: "9router",
+        base_url: "https://router.bynara.id/v1",
+        is_enabled: true,
+        health_status: "healthy",
+        failure_count: 0,
+        has_credentials: true,
+        last_checked_at: null,
+        last_error: null,
+        capabilities: ["text_generation", "reasoning"],
+        models: [
+          {
+            id: "aim_existing",
+            provider_id: "aip_9r",
+            model_key: "Claude-GPT",
+            display_name: "Claude-GPT",
+            capabilities: ["text_generation"],
+            context_window: null,
+            input_cost_per_1m: null,
+            output_cost_per_1m: null,
+            avg_latency_ms: 120,
+            quality_tier: 4,
+            is_enabled: true,
+          },
+          ...(registeredDeepSeek
+            ? [
+                {
+                  id: "aim_deepseek",
+                  provider_id: "aip_9r",
+                  model_key: "deepseek-chat",
+                  display_name: "DeepSeek Chat",
+                  capabilities: ["text_generation"],
+                  context_window: null,
+                  input_cost_per_1m: null,
+                  output_cost_per_1m: null,
+                  avg_latency_ms: null,
+                  quality_tier: 3,
+                  is_enabled: true,
+                },
+              ]
+            : []),
+        ],
+      },
+    ]);
+    const discoverSpy = vi.spyOn(icpeClient, "discoverAiProviderModels").mockResolvedValue({
+      ok: true,
+      status: "ok",
+      message: "Discovered 2 model(s) from 9router",
+      latency_ms: 42,
+      models: [
+        { id: "Claude-GPT", owned_by: "9router", already_registered: true },
+        { id: "deepseek-chat", owned_by: "deepseek", already_registered: false },
+      ],
+    });
+    const registerSpy = vi.spyOn(icpeClient, "registerAiModel").mockImplementation(async (body) => {
+      registeredDeepSeek = true;
+      return {
+        id: "aim_deepseek",
+        provider_id: body.provider_id,
+        model_key: body.model_key,
+        display_name: body.display_name,
+        capabilities: body.capabilities,
+        context_window: null,
+        input_cost_per_1m: null,
+        output_cost_per_1m: null,
+        avg_latency_ms: null,
+        quality_tier: body.quality_tier ?? 3,
+        is_enabled: true,
+      };
+    });
+    const testModelSpy = vi.spyOn(icpeClient, "testAiModel").mockResolvedValue({
+      ok: true,
+      status: "healthy",
+      message: "Model 'deepseek-chat' responded cleanly",
+      latency_ms: 88,
+    });
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={qc}>
+          <AiProvidersPanel />
+        </QueryClientProvider>,
+      );
+    });
+
+    await vi.waitFor(() => {
+      expect(container.textContent).toContain("Claude-GPT");
+    });
+
+    const discoverBtn = Array.from(container.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("کشف مدل‌ها"),
+    );
+    expect(discoverBtn).toBeTruthy();
+
+    await act(async () => {
+      discoverBtn!.click();
+    });
+
+    await vi.waitFor(() => {
+      expect(discoverSpy).toHaveBeenCalledWith("aip_9r");
+      expect(document.body.textContent).toContain("deepseek-chat");
+    });
+
+    const selectBtn = Array.from(document.body.querySelectorAll("button")).find(
+      (b) => b.textContent?.trim() === "انتخاب",
+    );
+    expect(selectBtn).toBeTruthy();
+
+    await act(async () => {
+      selectBtn!.click();
+    });
+
+    const submitBtn = Array.from(document.body.querySelectorAll("button")).find(
+      (b) => b.getAttribute("type") === "submit" && b.textContent?.includes("ثبت مدل"),
+    );
+    expect(submitBtn).toBeTruthy();
+
+    await act(async () => {
+      submitBtn!.click();
+    });
+
+    await vi.waitFor(() => {
+      expect(registerSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          provider_id: "aip_9r",
+          model_key: "deepseek-chat",
+        }),
+      );
+      expect(document.body.textContent).toContain("مدل «deepseek-chat» با موفقیت ثبت شد.");
+      expect(container.textContent).toContain("deepseek-chat");
+    });
+
+    const testModelBtns = Array.from(container.querySelectorAll("button")).filter((b) =>
+      b.textContent?.includes("تست مدل"),
+    );
+    expect(testModelBtns.length).toBeGreaterThanOrEqual(2);
+
+    await act(async () => {
+      testModelBtns[1]!.click();
+    });
+
+    await vi.waitFor(() => {
+      expect(testModelSpy).toHaveBeenCalledWith("aim_deepseek");
+      expect(container.textContent).toContain("deepseek-chat: healthy (88ms)");
+    });
+
+    await act(async () => {
+      root.unmount();
+    });
+    container.remove();
   });
 });
