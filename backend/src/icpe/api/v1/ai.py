@@ -639,9 +639,7 @@ async def assign_default_model(
         if tp.required_capability not in prov_caps or tp.required_capability not in model_caps:
             skipped_keys.append(tp.task_key)
             continue
-        has_explicit_model = any(
-            r.is_enabled and r.model_id is not None for r in tp.routing_rules
-        )
+        has_explicit_model = any(r.is_enabled and r.model_id is not None for r in tp.routing_rules)
         if has_explicit_model and not body.overwrite_existing:
             skipped_keys.append(tp.task_key)
             continue
