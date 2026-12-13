@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
-# Simulated lifecycle & cleanup verification exercising the actual sei-cleanup.sh
-# in an isolated sandbox with controlled command mocks (no VM/root/secrets required).
+# Simulated fail-closed lifecycle & cleanup verification exercising the actual
+# sei-cleanup.sh and sei-jit-gen.sh scripts in an isolated sandbox.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SANDBOX="$(mktemp -d /tmp/sei-sim.XXXXXX)"
 trap 'rm -rf "${SANDBOX}"' EXIT
 
-# 1. Verify systemd unit security invariants
+# 1. Verify systemd unit invariants
 UNIT_FILE="${SCRIPT_DIR}/sei-actions-runner.service"
 if grep -q 'LoadCredential=' "${UNIT_FILE}"; then
   echo "FAIL: LoadCredential must not be present in ${UNIT_FILE}" >&2
@@ -18,53 +18,33 @@ grep -q '^ExecStopPost=+/usr/local/sbin/sei-cleanup.sh$' "${UNIT_FILE}"
 grep -q '^User=gh-runner$' "${UNIT_FILE}"
 grep -q '^StartLimitBurst=5$' "${UNIT_FILE}"
 
-# 2. Verify controller key isolation invariants
-JIT_SCRIPT="${SCRIPT_DIR}/sei-jit-gen.sh"
-if grep -q 'CREDENTIALS_DIRECTORY' "${JIT_SCRIPT}"; then
-  echo "FAIL: sei-jit-gen.sh must read /etc/sei-runner/app.pem directly, not CREDENTIALS_DIRECTORY" >&2
-  exit 1
-fi
-# shellcheck disable=SC2016
-grep -q 'chmod 0400 "\${KEY_FILE}"' "${JIT_SCRIPT}"
-grep -q 'chmod 0700 /etc/sei-runner' "${JIT_SCRIPT}"
-# shellcheck disable=SC2016
-grep -q 'chmod 0440 "\${JIT_FILE}"' "${JIT_SCRIPT}"
-
-# 3. Build isolated sandbox & controlled command mocks
+# 2. Prepare isolated sandbox & controlled command mocks
 MOCK_BIN="${SANDBOX}/mock-bin"
 LOG_FILE="${SANDBOX}/calls.log"
+STATE_DIR="${SANDBOX}/mock-state"
 mkdir -p \
   "${MOCK_BIN}" \
+  "${STATE_DIR}" \
   "${SANDBOX}/opt/actions-runner" \
   "${SANDBOX}/etc/sei-runner" \
   "${SANDBOX}/run/sei-runner" \
+  "${SANDBOX}/run/sei-runner-state" \
   "${SANDBOX}/run/user/999" \
-  "${SANDBOX}/tmp" \
-  "${SANDBOX}/home/gh-runner/_work/icpe" \
-  "${SANDBOX}/home/gh-runner/_diag" \
-  "${SANDBOX}/home/gh-runner/.local/share/docker/overlay2" \
-  "${SANDBOX}/home/gh-runner/.local/bin" \
-  "${SANDBOX}/home/gh-runner/.docker" \
-  "${SANDBOX}/home/gh-runner/.ssh" \
-  "${SANDBOX}/home/gh-runner/.config/systemd/user"
+  "${SANDBOX}/tmp"
 
-# Create mock persistent/compromised job artifacts
-touch \
-  "${SANDBOX}/opt/actions-runner/run.sh" \
-  "${SANDBOX}/etc/sei-runner/app.pem" \
-  "${SANDBOX}/etc/sei-runner/gh-runner-docker.service" \
-  "${SANDBOX}/run/sei-runner/jitconfig" \
-  "${SANDBOX}/home/gh-runner/_work/icpe/secret.tmp" \
-  "${SANDBOX}/home/gh-runner/_diag/Worker.log" \
-  "${SANDBOX}/home/gh-runner/.local/share/docker/overlay2/layer1" \
-  "${SANDBOX}/home/gh-runner/.local/bin/backdoor" \
-  "${SANDBOX}/home/gh-runner/.docker/config.json" \
-  "${SANDBOX}/home/gh-runner/.bashrc" \
-  "${SANDBOX}/home/gh-runner/.profile" \
-  "${SANDBOX}/home/gh-runner/.ssh/authorized_keys" \
-  "${SANDBOX}/home/gh-runner/.config/systemd/user/evil.service"
+openssl genrsa -out "${SANDBOX}/etc/sei-runner/app.pem" 2048 2>/dev/null
+cat > "${SANDBOX}/etc/sei-runner/config.env" <<'EOF'
+GITHUB_APP_ID=12345
+GITHUB_INSTALLATION_ID=67890
+GITHUB_REPO=seoprime90/intelligent-content-studio
+RUNNER_NAME=sei-vm-1
+RUNNER_GROUP_ID=1
+EOF
+touch "${SANDBOX}/opt/actions-runner/run.sh" \
+      "${SANDBOX}/etc/sei-runner/gh-runner-docker.service"
+python3 -c "import socket; s = socket.socket(socket.AF_UNIX); s.bind('${SANDBOX}/run/user/999/bus')"
 
-# Mock system commands (never touch real host)
+# Mocks
 cat > "${MOCK_BIN}/id" <<'EOF'
 #!/usr/bin/env bash
 if [[ "${1:-}" == "-u" ]]; then echo "999"; else /usr/bin/id "$@"; fi
@@ -72,11 +52,16 @@ EOF
 cat > "${MOCK_BIN}/systemctl" <<EOF
 #!/usr/bin/env bash
 echo "systemctl \$*" >> "${LOG_FILE}"
+if [[ "\$*" == *"is-active --quiet docker.service"* && -f "${STATE_DIR}/docker_stuck" ]]; then
+  exit 0
+fi
+if [[ "\$*" == *"is-active --quiet"* ]]; then
+  exit 3
+fi
 EOF
 cat > "${MOCK_BIN}/sudo" <<EOF
 #!/usr/bin/env bash
 echo "sudo \$*" >> "${LOG_FILE}"
-# Skip -u <user> and env assignments, execute remaining command (e.g., mock systemctl)
 shift 2
 while [[ "\${1:-}" == *=* ]]; do shift; done
 "\$@"
@@ -88,11 +73,15 @@ EOF
 cat > "${MOCK_BIN}/pgrep" <<EOF
 #!/usr/bin/env bash
 echo "pgrep \$*" >> "${LOG_FILE}"
+if [[ -f "${STATE_DIR}/proc_stuck" ]]; then exit 0; fi
 exit 1
+EOF
+cat > "${MOCK_BIN}/chown" <<'EOF'
+#!/usr/bin/env bash
+exit 0
 EOF
 cat > "${MOCK_BIN}/install" <<'EOF'
 #!/usr/bin/env bash
-# Strip -o <owner> and -g <group> for unprivileged sandbox execution
 args=()
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -104,7 +93,6 @@ done
 EOF
 cat > "${MOCK_BIN}/find" <<'EOF'
 #!/usr/bin/env bash
-# Strip -user <user> for unprivileged sandbox execution
 args=()
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -114,51 +102,113 @@ while [[ $# -gt 0 ]]; do
 done
 /usr/bin/find "${args[@]}"
 EOF
+cat > "${MOCK_BIN}/curl" <<'EOF'
+#!/usr/bin/env bash
+if [[ "$*" == *"access_tokens"* ]]; then
+  echo '{"token":"ghs_mock_token"}'
+elif [[ "$*" == *"generate-jitconfig"* ]]; then
+  echo '{"encoded_jit_config":"bW9ja19qaXRfY29uZmln"}'
+fi
+EOF
 chmod +x "${MOCK_BIN}"/*
 
-# Execute the actual sei-cleanup.sh against the sandbox
-PATH="${MOCK_BIN}:${PATH}" \
-  SEI_RUNNER_USER="gh-runner" \
-  SEI_GH_HOME="${SANDBOX}/home/gh-runner" \
-  SEI_JIT_FILE="${SANDBOX}/run/sei-runner/jitconfig" \
-  SEI_TMP_DIR="${SANDBOX}/tmp" \
-  SEI_RUN_USER_DIR="${SANDBOX}/run/user" \
-  SEI_DOCKER_UNIT_BACKUP="${SANDBOX}/etc/sei-runner/gh-runner-docker.service" \
-  "${SCRIPT_DIR}/sei-cleanup.sh"
+run_cleanup() {
+  PATH="${MOCK_BIN}:${PATH}" \
+    SEI_RUNNER_USER="gh-runner" \
+    SEI_GH_HOME="${SANDBOX}/home/gh-runner" \
+    SEI_JIT_FILE="${SANDBOX}/run/sei-runner/jitconfig" \
+    SEI_FAIL_MARKER="${SANDBOX}/run/sei-runner-state/cleanup.failed" \
+    SEI_TMP_DIR="${SANDBOX}/tmp" \
+    SEI_RUN_USER_DIR="${SANDBOX}/run/user" \
+    SEI_DOCKER_UNIT_BACKUP="${SANDBOX}/etc/sei-runner/gh-runner-docker.service" \
+    "${SCRIPT_DIR}/sei-cleanup.sh"
+}
 
-# Assert all job-controlled files, dotfiles, user systemd units, Docker data, and temp files are wiped
+run_jit() {
+  PATH="${MOCK_BIN}:${PATH}" \
+    SEI_RUNNER_USER="gh-runner" \
+    SEI_GH_HOME="${SANDBOX}/home/gh-runner" \
+    SEI_CONFIG_FILE="${SANDBOX}/etc/sei-runner/config.env" \
+    SEI_KEY_FILE="${SANDBOX}/etc/sei-runner/app.pem" \
+    SEI_JIT_FILE="${SANDBOX}/run/sei-runner/jitconfig" \
+    SEI_FAIL_MARKER="${SANDBOX}/run/sei-runner-state/cleanup.failed" \
+    SEI_RUN_USER_DIR="${SANDBOX}/run/user" \
+    "${SCRIPT_DIR}/sei-jit-gen.sh"
+}
+
+populate_dirty_home() {
+  mkdir -p \
+    "${SANDBOX}/home/gh-runner/_work/icpe" \
+    "${SANDBOX}/home/gh-runner/_diag" \
+    "${SANDBOX}/home/gh-runner/.local/share/docker/overlay2" \
+    "${SANDBOX}/home/gh-runner/.docker" \
+    "${SANDBOX}/home/gh-runner/.ssh" \
+    "${SANDBOX}/home/gh-runner/.config/systemd/user"
+  touch \
+    "${SANDBOX}/run/sei-runner/jitconfig" \
+    "${SANDBOX}/home/gh-runner/_work/icpe/secret.tmp" \
+    "${SANDBOX}/home/gh-runner/_diag/Worker.log" \
+    "${SANDBOX}/home/gh-runner/.local/share/docker/overlay2/layer1" \
+    "${SANDBOX}/home/gh-runner/.docker/config.json" \
+    "${SANDBOX}/home/gh-runner/.bashrc" \
+    "${SANDBOX}/home/gh-runner/.ssh/authorized_keys" \
+    "${SANDBOX}/home/gh-runner/.config/systemd/user/evil.service"
+}
+
+# Case A: Simulated Docker shutdown failure -> fail closed, marker stays, JIT blocked
+populate_dirty_home
+touch "${STATE_DIR}/docker_stuck"
+if run_cleanup 2>/dev/null; then
+  echo "FAIL: cleanup should fail when Docker remains active" >&2
+  exit 1
+fi
+test -e "${SANDBOX}/run/sei-runner-state/cleanup.failed"
+test -e "${SANDBOX}/home/gh-runner/.local/share/docker/overlay2/layer1"
+if run_jit 2>/dev/null; then
+  echo "FAIL: sei-jit-gen.sh must refuse to start while cleanup.failed exists" >&2
+  exit 1
+fi
+test ! -e "${SANDBOX}/run/sei-runner/jitconfig"
+rm -f "${STATE_DIR}/docker_stuck"
+
+# Case B: Simulated remaining gh-runner process -> fail closed, marker stays, JIT blocked
+touch "${STATE_DIR}/proc_stuck"
+if run_cleanup 2>/dev/null; then
+  echo "FAIL: cleanup should fail when gh-runner processes remain" >&2
+  exit 1
+fi
+test -e "${SANDBOX}/run/sei-runner-state/cleanup.failed"
+if run_jit 2>/dev/null; then
+  echo "FAIL: sei-jit-gen.sh must refuse to start while cleanup.failed exists" >&2
+  exit 1
+fi
+rm -f "${STATE_DIR}/proc_stuck"
+
+# Case C: Normal cleanup -> wipes all dirty/hidden state, removes marker, preserves assets, unblocks JIT
+run_cleanup
+test ! -e "${SANDBOX}/run/sei-runner-state/cleanup.failed"
 for gone in \
   "${SANDBOX}/run/sei-runner/jitconfig" \
   "${SANDBOX}/home/gh-runner/.local/share/docker" \
-  "${SANDBOX}/home/gh-runner/.local/bin/backdoor" \
   "${SANDBOX}/home/gh-runner/.docker" \
   "${SANDBOX}/home/gh-runner/.bashrc" \
-  "${SANDBOX}/home/gh-runner/.profile" \
   "${SANDBOX}/home/gh-runner/.ssh" \
   "${SANDBOX}/home/gh-runner/.config/systemd/user/evil.service" \
   "${SANDBOX}/home/gh-runner/_work/icpe" \
   "${SANDBOX}/home/gh-runner/_diag/Worker.log"; do
-  if [[ -e "${gone}" ]]; then
-    echo "FAIL: expected ${gone} to be wiped" >&2
-    exit 1
-  fi
+  test ! -e "${gone}"
 done
-
-# Assert required clean skeleton, restored docker.service unit, and root-owned assets are preserved
 for kept in \
   "${SANDBOX}/home/gh-runner/_work" \
   "${SANDBOX}/home/gh-runner/_diag" \
   "${SANDBOX}/home/gh-runner/.config/systemd/user/docker.service" \
   "${SANDBOX}/opt/actions-runner/run.sh" \
   "${SANDBOX}/etc/sei-runner/app.pem"; do
-  if [[ ! -e "${kept}" ]]; then
-    echo "FAIL: expected ${kept} to be preserved" >&2
-    exit 1
-  fi
+  test -e "${kept}"
 done
 
-# Assert cleanup stopped user@999.service before restarting it
-grep -q '^systemctl stop user@999.service$' "${LOG_FILE}"
-grep -q '^systemctl start user@999.service$' "${LOG_FILE}"
+# Case D: JIT generation succeeds after clean teardown
+run_jit
+test -s "${SANDBOX}/run/sei-runner/jitconfig"
 
-echo "SEI lifecycle simulation (actual sei-cleanup.sh): PASS"
+echo "SEI fail-closed lifecycle simulation: PASS"

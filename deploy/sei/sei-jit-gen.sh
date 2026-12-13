@@ -3,9 +3,24 @@
 # Runs as root via systemd ExecStartPre=+ and reads /etc/sei-runner/app.pem directly (root-only).
 set -euo pipefail
 
-CONFIG_FILE="/etc/sei-runner/config.env"
-KEY_FILE="/etc/sei-runner/app.pem"
-JIT_FILE="/run/sei-runner/jitconfig"
+CONFIG_FILE="${SEI_CONFIG_FILE:-/etc/sei-runner/config.env}"
+KEY_FILE="${SEI_KEY_FILE:-/etc/sei-runner/app.pem}"
+JIT_FILE="${SEI_JIT_FILE:-/run/sei-runner/jitconfig}"
+FAIL_MARKER="${SEI_FAIL_MARKER:-/run/sei-runner-state/cleanup.failed}"
+GH_USER="${SEI_RUNNER_USER:-gh-runner}"
+GH_HOME="${SEI_GH_HOME:-/home/gh-runner}"
+RUN_USER_DIR="${SEI_RUN_USER_DIR:-/run/user}"
+
+# Fail-closed gate: never start a new runner if previous cleanup failed
+if [[ -e "${FAIL_MARKER}" ]]; then
+  echo "ERROR: Cleanup failure marker present (${FAIL_MARKER}); refusing to generate JIT config" >&2
+  exit 1
+fi
+
+if [[ -e "${JIT_FILE}" ]]; then
+  echo "ERROR: Stale JIT config present (${JIT_FILE}); refusing to start" >&2
+  exit 1
+fi
 
 if [[ ! -f "${CONFIG_FILE}" ]]; then
   echo "ERROR: Missing ${CONFIG_FILE}" >&2
@@ -17,8 +32,9 @@ if [[ ! -f "${KEY_FILE}" ]]; then
 fi
 
 # Enforce strict root-only permissions on /etc/sei-runner
-chown -R root:root /etc/sei-runner
-chmod 0700 /etc/sei-runner
+SEI_ETC_DIR="$(dirname "${CONFIG_FILE}")"
+chown -R root:root "${SEI_ETC_DIR}"
+chmod 0700 "${SEI_ETC_DIR}"
 chmod 0600 "${CONFIG_FILE}"
 chmod 0400 "${KEY_FILE}"
 
@@ -31,13 +47,13 @@ source "${CONFIG_FILE}"
 : "${RUNNER_NAME:=sei-vm-1}"
 : "${RUNNER_GROUP_ID:=1}"
 
-GH_UID=$(id -u gh-runner)
+GH_UID=$(id -u "${GH_USER}")
 
 # Ensure clean workspace & diag dirs and active Rootless Docker user session
-install -d -m 0700 -o gh-runner -g gh-runner /home/gh-runner/_work /home/gh-runner/_diag
+install -d -m 0700 -o "${GH_USER}" -g "${GH_USER}" "${GH_HOME}/_work" "${GH_HOME}/_diag"
 systemctl start "user@${GH_UID}.service"
-sudo -u gh-runner XDG_RUNTIME_DIR="/run/user/${GH_UID}" \
-  DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/${GH_UID}/bus" \
+sudo -u "${GH_USER}" XDG_RUNTIME_DIR="${RUN_USER_DIR}/${GH_UID}" \
+  DBUS_SESSION_BUS_ADDRESS="unix:path=${RUN_USER_DIR}/${GH_UID}/bus" \
   systemctl --user start docker.service
 
 # Base64url helper
@@ -82,8 +98,8 @@ if [[ -z "${jit_config}" || "${jit_config}" == "null" ]]; then
   exit 1
 fi
 
-install -d -m 0750 -o root -g gh-runner /run/sei-runner
+install -d -m 0750 -o root -g "${GH_USER}" "$(dirname "${JIT_FILE}")"
 umask 0337
 printf '%s' "${jit_config}" > "${JIT_FILE}"
-chown root:gh-runner "${JIT_FILE}"
+chown root:"${GH_USER}" "${JIT_FILE}"
 chmod 0440 "${JIT_FILE}"

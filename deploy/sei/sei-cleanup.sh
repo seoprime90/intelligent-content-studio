@@ -1,17 +1,12 @@
 #!/usr/bin/env bash
-# Mandatory Post-Job Teardown: runs as root via systemd ExecStopPost=+
-# Order:
-#   1. Shred JIT config
-#   2. Stop Rootless Docker cleanly
-#   3. Stop user@<uid>.service, pkill -KILL, and verify zero remaining processes
-#   4. Wipe ALL contents of /home/gh-runner (including dotfiles/systemd units) & /tmp entries
-#   5. Recreate required clean directories (+ rootless docker.service unit) and restart Docker
-#   (Preserves /opt/actions-runner and /etc/sei-runner)
+# Mandatory Post-Job Teardown (Fail-Closed): runs as root via systemd ExecStopPost=+
+# Creates root-owned failure marker at start and removes it ONLY if every step succeeds.
 set -euo pipefail
 
 GH_USER="${SEI_RUNNER_USER:-gh-runner}"
 GH_HOME="${SEI_GH_HOME:-/home/gh-runner}"
 JIT_FILE="${SEI_JIT_FILE:-/run/sei-runner/jitconfig}"
+FAIL_MARKER="${SEI_FAIL_MARKER:-/run/sei-runner-state/cleanup.failed}"
 TMP_DIR="${SEI_TMP_DIR:-/tmp}"
 RUN_USER_DIR="${SEI_RUN_USER_DIR:-/run/user}"
 DOCKER_UNIT_BACKUP="${SEI_DOCKER_UNIT_BACKUP:-/etc/sei-runner/gh-runner-docker.service}"
@@ -20,6 +15,11 @@ if [[ -z "${GH_HOME}" || "${GH_HOME}" == "/" ]]; then
   echo "ERROR: Invalid GH_HOME=${GH_HOME}" >&2
   exit 1
 fi
+
+# Fail-closed: arm root-owned failure marker immediately before any teardown
+install -d -m 0700 -o root -g root "$(dirname "${FAIL_MARKER}")"
+touch "${FAIL_MARKER}"
+chmod 0600 "${FAIL_MARKER}"
 
 GH_UID=$(id -u "${GH_USER}")
 
@@ -32,17 +32,28 @@ if [[ -f "${JIT_FILE}" ]]; then
   fi
 fi
 
-# 2. Stop Rootless Docker gracefully before wiping its data root
+# 2. Stop Rootless Docker and verify it is stopped before deleting its data root
 if [[ -S "${RUN_USER_DIR}/${GH_UID}/bus" ]]; then
   sudo -u "${GH_USER}" XDG_RUNTIME_DIR="${RUN_USER_DIR}/${GH_UID}" \
     DBUS_SESSION_BUS_ADDRESS="unix:path=${RUN_USER_DIR}/${GH_UID}/bus" \
     systemctl --user stop docker.service docker.socket >/dev/null 2>&1 || true
+
+  if sudo -u "${GH_USER}" XDG_RUNTIME_DIR="${RUN_USER_DIR}/${GH_UID}" \
+    DBUS_SESSION_BUS_ADDRESS="unix:path=${RUN_USER_DIR}/${GH_UID}/bus" \
+    systemctl --user is-active --quiet docker.service 2>/dev/null; then
+    echo "ERROR: Rootless docker.service is still active; aborting data wipe" >&2
+    exit 1
+  fi
 fi
 
-# 3. Stop user systemd manager and terminate any remaining gh-runner processes
+# 3. Stop user systemd manager, kill any remaining gh-runner processes, and verify zero remain
 systemctl stop "user@${GH_UID}.service" >/dev/null 2>&1 || true
-pkill -KILL -u "${GH_USER}" 2>/dev/null || true
+if systemctl is-active --quiet "user@${GH_UID}.service" 2>/dev/null; then
+  echo "ERROR: user@${GH_UID}.service is still active; aborting wipe" >&2
+  exit 1
+fi
 
+pkill -KILL -u "${GH_USER}" 2>/dev/null || true
 if pgrep -u "${GH_USER}" >/dev/null 2>&1; then
   echo "ERROR: Processes still running for ${GH_USER}; aborting wipe" >&2
   exit 1
@@ -70,3 +81,6 @@ if [[ -S "${RUN_USER_DIR}/${GH_UID}/bus" ]]; then
     DBUS_SESSION_BUS_ADDRESS="unix:path=${RUN_USER_DIR}/${GH_UID}/bus" \
     systemctl --user start docker.service
 fi
+
+# 7. Disarm failure marker only after all cleanup and Docker restoration steps succeed
+rm -f "${FAIL_MARKER}"
