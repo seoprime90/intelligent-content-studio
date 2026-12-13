@@ -54,9 +54,15 @@ source "${CONFIG_FILE}"
 
 GH_UID=$(id -u "${GH_USER}")
 
-# 2. Reboot-safe clean-state verification (strict allowlist + ownership/mode check)
+# 2. Reboot-safe clean-state verification (strict allowlist + non-symlink + ownership/mode check)
 check_entry() {
-  local path="$1" expected_mode="$2"
+  local path="$1" expected_type="$2" expected_mode="$3"
+  [[ ! -L "${path}" ]] || return 1
+  if [[ "${expected_type}" == "dir" ]]; then
+    [[ -d "${path}" ]] || return 1
+  else
+    [[ -f "${path}" ]] || return 1
+  fi
   local actual
   actual=$(stat -c '%U:%G %a' "${path}" 2>/dev/null || true)
   [[ "${actual}" == "${EXPECT_OWNER} ${expected_mode}" ]]
@@ -64,10 +70,10 @@ check_entry() {
 
 home_is_clean() {
   [[ -f "${CLEAN_MARKER}" ]] || return 1
-  [[ -d "${GH_HOME}/_work" && -d "${GH_HOME}/_diag" ]] || return 1
+  [[ ! -L "${GH_HOME}" && -d "${GH_HOME}" ]] || return 1
 
-  check_entry "${GH_HOME}/_work" "700" || return 1
-  check_entry "${GH_HOME}/_diag" "700" || return 1
+  check_entry "${GH_HOME}/_work" "dir" "700" || return 1
+  check_entry "${GH_HOME}/_diag" "dir" "700" || return 1
   [[ -z "$(ls -A "${GH_HOME}/_work" 2>/dev/null || true)" ]] || return 1
   [[ -z "$(ls -A "${GH_HOME}/_diag" 2>/dev/null || true)" ]] || return 1
 
@@ -78,8 +84,7 @@ home_is_clean() {
       ! -name "_work" ! -name "_diag" ! -name ".config" 2>/dev/null || true)
     [[ -z "${top_unexpected}" ]] || return 1
 
-    # Only .config/systemd/user/docker.service is permitted under .config
-    [[ -f "${GH_HOME}/.config/systemd/user/docker.service" ]] || return 1
+    # Only .config/systemd/user/docker.service is permitted under .config (no symlinks)
     local cfg_unexpected
     cfg_unexpected=$(find "${GH_HOME}/.config" -mindepth 1 \
       ! -path "${GH_HOME}/.config/systemd" \
@@ -87,10 +92,10 @@ home_is_clean() {
       ! -path "${GH_HOME}/.config/systemd/user/docker.service" 2>/dev/null || true)
     [[ -z "${cfg_unexpected}" ]] || return 1
 
-    check_entry "${GH_HOME}/.config" "755" || return 1
-    check_entry "${GH_HOME}/.config/systemd" "755" || return 1
-    check_entry "${GH_HOME}/.config/systemd/user" "755" || return 1
-    check_entry "${GH_HOME}/.config/systemd/user/docker.service" "644" || return 1
+    check_entry "${GH_HOME}/.config" "dir" "755" || return 1
+    check_entry "${GH_HOME}/.config/systemd" "dir" "755" || return 1
+    check_entry "${GH_HOME}/.config/systemd/user" "dir" "755" || return 1
+    check_entry "${GH_HOME}/.config/systemd/user/docker.service" "file" "644" || return 1
   else
     top_unexpected=$(find "${GH_HOME}" -mindepth 1 -maxdepth 1 \
       ! -name "_work" ! -name "_diag" 2>/dev/null || true)

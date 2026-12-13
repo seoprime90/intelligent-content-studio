@@ -279,4 +279,28 @@ test ! -e "${SEI_GH_HOME}/.config/evil.conf"
 test ! -e "${SEI_GH_HOME}/.local"
 test -e "${SEI_GH_HOME}/.config/systemd/user/docker.service"
 
+# Case G: Symlink in permitted paths (_work and docker.service) must fail clean-state check
+# G1) _work replaced with symlink -> if recovery fails, JIT is blocked
+rm -f "${SEI_JIT_FILE}"
+run_cleanup
+rmdir "${SEI_GH_HOME}/_work"
+mkdir -p "${SANDBOX}/tmp/symlink-target"
+chmod 700 "${SANDBOX}/tmp/symlink-target"
+ln -s "${SANDBOX}/tmp/symlink-target" "${SEI_GH_HOME}/_work"
+touch "${STATE_DIR}/docker_unhealthy"
+if run_jit 2>/dev/null; then
+  echo "FAIL: symlinked _work must fail clean-state check" >&2; exit 1
+fi
+test ! -e "${SEI_JIT_FILE}"
+rm -f "${STATE_DIR}/docker_unhealthy" "${SEI_FAIL_MARKER}"
+
+# G2) docker.service replaced with symlink -> triggers recovery (replaces symlink with regular file) and issues JIT
+run_cleanup
+rm -f "${SEI_GH_HOME}/.config/systemd/user/docker.service"
+ln -s "${SANDBOX}/etc/sei-runner/gh-runner-docker.service" "${SEI_GH_HOME}/.config/systemd/user/docker.service"
+run_jit
+test -s "${SEI_JIT_FILE}"
+test ! -L "${SEI_GH_HOME}/.config/systemd/user/docker.service"
+test -f "${SEI_GH_HOME}/.config/systemd/user/docker.service"
+
 echo "SEI reboot-safe fail-closed lifecycle simulation: PASS"
