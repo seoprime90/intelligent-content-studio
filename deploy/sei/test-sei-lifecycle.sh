@@ -143,6 +143,8 @@ export SEI_CLEANUP_SCRIPT="${SCRIPT_DIR}/sei-cleanup.sh"
 export SEI_TMP_DIR="${SANDBOX}/tmp"
 export SEI_RUN_USER_DIR="${SANDBOX}/run/user"
 export SEI_DOCKER_UNIT_BACKUP="${SANDBOX}/etc/sei-runner/gh-runner-docker.service"
+SEI_EXPECT_OWNER="$(/usr/bin/id -un):$(/usr/bin/id -gn)"
+export SEI_EXPECT_OWNER
 
 run_cleanup() {
   PATH="${MOCK_BIN}:${PATH}" "${SCRIPT_DIR}/sei-cleanup.sh"
@@ -250,5 +252,31 @@ rm -f "${SEI_FAIL_MARKER}"
 run_jit
 test -s "${SEI_JIT_FILE}"
 test ! -e "${SEI_CLEAN_MARKER}"  # Disarmed while job is active
+
+# Case F: Dirty .config and .local even when home.clean exists -> must reject clean state and force recovery
+# First restore clean state, then plant dirty files in .config and .local
+rm -f "${SEI_JIT_FILE}"
+run_cleanup
+test -e "${SEI_CLEAN_MARKER}"
+
+# F1) Unexpected file in .local -> if recovery fails (docker_unhealthy), JIT must be blocked
+mkdir -p "${SEI_GH_HOME}/.local/share"
+touch "${SEI_GH_HOME}/.local/share/leaked.txt"
+touch "${STATE_DIR}/docker_unhealthy"
+if run_jit 2>/dev/null; then
+  echo "FAIL: dirty .local must fail clean-state check and trigger recovery" >&2; exit 1
+fi
+test ! -e "${SEI_JIT_FILE}"
+rm -f "${STATE_DIR}/docker_unhealthy" "${SEI_FAIL_MARKER}"
+
+# F2) Unexpected file in .config -> triggers recovery, wipes .config/evil.conf and .local, then issues JIT
+run_cleanup
+mkdir -p "${SEI_GH_HOME}/.local/bin"
+touch "${SEI_GH_HOME}/.config/evil.conf" "${SEI_GH_HOME}/.local/bin/persist"
+run_jit
+test -s "${SEI_JIT_FILE}"
+test ! -e "${SEI_GH_HOME}/.config/evil.conf"
+test ! -e "${SEI_GH_HOME}/.local"
+test -e "${SEI_GH_HOME}/.config/systemd/user/docker.service"
 
 echo "SEI reboot-safe fail-closed lifecycle simulation: PASS"
