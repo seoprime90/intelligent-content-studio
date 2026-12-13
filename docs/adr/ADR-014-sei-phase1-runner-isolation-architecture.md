@@ -26,7 +26,7 @@ An architecture review of the initial proposal identified critical threat-model 
 4. **Runner Lifecycle (No Compromised-State Reuse):**
    - One sequential job at a time (`Concurrency = 1`).
    - Each unit run executes **one** ephemeral JIT job and exits.
-   - `ExecStopPost=+` runs as `root` regardless of job exit status (including crashes/timeouts/cancellations), terminates all `gh-runner` processes, wipes `/home/gh-runner` writable state and Rootless Docker state, and only then allows `systemd` (`Restart=on-failure` / controlled restart with `StartLimitBurst`) to start a fresh instance.
+   - `ExecStopPost=+` runs as `root` regardless of job exit status (including crashes/timeouts/cancellations), stops Rootless Docker and `user@<uid>.service`, terminates all `gh-runner` processes (verifying zero processes remain), wipes **all** `/home/gh-runner` contents (including dotfiles, user systemd units, `.ssh`, and Rootless Docker data) while preserving `/opt/actions-runner` and `/etc/sei-runner`, restores the root-owned `docker.service` user unit, and only then allows `systemd` (`Restart=always` with `StartLimitBurst`) to start a fresh instance.
 5. **Network & Fork Boundary:**
    - Zero new inbound ports; `ufw` (IPv4 + IPv6) default-deny incoming, `22/tcp` preserved (pending PO approval).
    - Untrusted fork PRs remain strictly blocked from self-hosted runners.

@@ -48,6 +48,9 @@ install -d -m 0700 -o root -g root /etc/sei-runner
 chown -R root:root /etc/sei-runner
 [[ -f /etc/sei-runner/app.pem ]] && chmod 0400 /etc/sei-runner/app.pem
 [[ -f /etc/sei-runner/config.env ]] && chmod 0600 /etc/sei-runner/config.env
+if [[ -f /home/gh-runner/.config/systemd/user/docker.service && ! -f /etc/sei-runner/gh-runner-docker.service ]]; then
+  install -m 0644 -o root -g root /home/gh-runner/.config/systemd/user/docker.service /etc/sei-runner/gh-runner-docker.service
+fi
 if [[ ! -f /etc/sei-runner/config.env ]]; then
   cat <<'CONF' > /etc/sei-runner/config.env.example
 GITHUB_APP_ID=REPLACE_WITH_APP_ID

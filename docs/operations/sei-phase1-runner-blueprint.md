@@ -63,8 +63,8 @@ Even if `ci.yml` uses `container:`, a collaborator with PR branch access can edi
 3. **Mandatory Teardown (`ExecStopPost=+`, as `root` — runs on success, failure, cancellation, timeout, or SIGTERM):**
    - `shred -u /run/sei-runner/jitconfig 2>/dev/null || rm -f /run/sei-runner/jitconfig` (credential cleanup).
    - Stop Rootless Docker (`docker.service`, `docker.socket`), stop `user@<uid>.service`, and `pkill -KILL -u gh-runner`.
-   - Wipe `/home/gh-runner/.local/share/docker`, `.docker`, `_work`, `_diag`, and `/tmp` files owned by `gh-runner` (full Docker image/cache/volume/workspace wipe while preserving `/opt/actions-runner` and `/etc/sei-runner`).
-   - Recreate clean `_work`/`_diag` skeleton and restart Rootless Docker cleanly.
+   - Wipe **100%** of `/home/gh-runner` (including all hidden files, `.bashrc`, `.ssh`, `.config/systemd/user`, and `.local/share/docker`) and `/tmp` files owned by `gh-runner`, failing loudly if any `gh-runner` process remains (`pgrep` check) or cleanup fails, while preserving `/opt/actions-runner` and `/etc/sei-runner`.
+   - Recreate clean `_work`/`_diag` skeleton, restore `docker.service` user unit from root-owned backup `/etc/sei-runner/gh-runner-docker.service`, and restart Rootless Docker cleanly.
 4. **Restart Policy:** `Restart=always`, `RestartSec=5s`, `StartLimitIntervalSec=300`, `StartLimitBurst=5` (prevents tight crash loops if GitHub API is unreachable).
 5. **Cancellation, Failure & Reboot Behavior:**
    - *Cancellation / Failure:* `TimeoutStopSec=60s` + `KillMode=control-group` stops the runner; `ExecStopPost=+` runs unconditionally to kill all `gh-runner` processes, delete `jitconfig`, and wipe workspace/containers before any restart.
