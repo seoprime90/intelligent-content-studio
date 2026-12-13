@@ -1,12 +1,16 @@
 #!/usr/bin/env bash
-# Mandatory Post-Job Teardown (Fail-Closed): runs as root via systemd ExecStopPost=+
-# Creates root-owned failure marker at start and removes it ONLY if every step succeeds.
+# Mandatory Post-Job Teardown & Recovery (Fail-Closed): runs as root
+# - Arms /run/sei-runner-state/cleanup.failed at start and removes /var/lib/sei-runner/home.clean.
+# - Verifies Docker & all gh-runner processes are stopped before wiping /home/gh-runner.
+# - Restarts Rootless Docker and verifies real daemon responsiveness (docker info).
+# - Marks /var/lib/sei-runner/home.clean and removes cleanup.failed ONLY on 100% success.
 set -euo pipefail
 
 GH_USER="${SEI_RUNNER_USER:-gh-runner}"
 GH_HOME="${SEI_GH_HOME:-/home/gh-runner}"
 JIT_FILE="${SEI_JIT_FILE:-/run/sei-runner/jitconfig}"
 FAIL_MARKER="${SEI_FAIL_MARKER:-/run/sei-runner-state/cleanup.failed}"
+CLEAN_MARKER="${SEI_CLEAN_MARKER:-/var/lib/sei-runner/home.clean}"
 TMP_DIR="${SEI_TMP_DIR:-/tmp}"
 RUN_USER_DIR="${SEI_RUN_USER_DIR:-/run/user}"
 DOCKER_UNIT_BACKUP="${SEI_DOCKER_UNIT_BACKUP:-/etc/sei-runner/gh-runner-docker.service}"
@@ -16,8 +20,9 @@ if [[ -z "${GH_HOME}" || "${GH_HOME}" == "/" ]]; then
   exit 1
 fi
 
-# Fail-closed: arm root-owned failure marker immediately before any teardown
-install -d -m 0700 -o root -g root "$(dirname "${FAIL_MARKER}")"
+# Fail-closed: disarm clean proof and arm failure marker immediately
+install -d -m 0700 -o root -g root "$(dirname "${FAIL_MARKER}")" "$(dirname "${CLEAN_MARKER}")"
+rm -f "${CLEAN_MARKER}"
 touch "${FAIL_MARKER}"
 chmod 0600 "${FAIL_MARKER}"
 
@@ -74,13 +79,36 @@ if [[ -f "${DOCKER_UNIT_BACKUP}" ]]; then
     "${DOCKER_UNIT_BACKUP}" "${GH_HOME}/.config/systemd/user/docker.service"
 fi
 
-# 6. Restart user systemd manager and Rootless Docker cleanly
+# 6. Restart user systemd manager & Rootless Docker, then verify real daemon health
 systemctl start "user@${GH_UID}.service"
 if [[ -S "${RUN_USER_DIR}/${GH_UID}/bus" ]]; then
   sudo -u "${GH_USER}" XDG_RUNTIME_DIR="${RUN_USER_DIR}/${GH_UID}" \
     DBUS_SESSION_BUS_ADDRESS="unix:path=${RUN_USER_DIR}/${GH_UID}/bus" \
     systemctl --user start docker.service
+
+  if ! sudo -u "${GH_USER}" XDG_RUNTIME_DIR="${RUN_USER_DIR}/${GH_UID}" \
+    DBUS_SESSION_BUS_ADDRESS="unix:path=${RUN_USER_DIR}/${GH_UID}/bus" \
+    systemctl --user is-active --quiet docker.service 2>/dev/null; then
+    echo "ERROR: Rootless docker.service failed active check after restart" >&2
+    exit 1
+  fi
+
+  docker_ready=0
+  for _ in 1 2 3 4 5; do
+    if sudo -u "${GH_USER}" DOCKER_HOST="unix://${RUN_USER_DIR}/${GH_UID}/docker.sock" \
+      docker info >/dev/null 2>&1; then
+      docker_ready=1
+      break
+    fi
+    sleep 1
+  done
+  if [[ "${docker_ready}" -ne 1 ]]; then
+    echo "ERROR: Rootless Docker daemon did not respond to docker info" >&2
+    exit 1
+  fi
 fi
 
-# 7. Disarm failure marker only after all cleanup and Docker restoration steps succeed
+# 7. Record persistent clean-state proof and disarm failure marker
+touch "${CLEAN_MARKER}"
+chmod 0600 "${CLEAN_MARKER}"
 rm -f "${FAIL_MARKER}"

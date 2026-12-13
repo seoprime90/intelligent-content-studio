@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Simulated fail-closed lifecycle & cleanup verification exercising the actual
-# sei-cleanup.sh and sei-jit-gen.sh scripts in an isolated sandbox.
+# Simulated fail-closed lifecycle, reboot-safe recovery & Docker health verification
+# exercising the actual sei-cleanup.sh and sei-jit-gen.sh scripts in an isolated sandbox.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -29,6 +29,7 @@ mkdir -p \
   "${SANDBOX}/etc/sei-runner" \
   "${SANDBOX}/run/sei-runner" \
   "${SANDBOX}/run/sei-runner-state" \
+  "${SANDBOX}/var/lib/sei-runner" \
   "${SANDBOX}/run/user/999" \
   "${SANDBOX}/tmp"
 
@@ -52,12 +53,31 @@ EOF
 cat > "${MOCK_BIN}/systemctl" <<EOF
 #!/usr/bin/env bash
 echo "systemctl \$*" >> "${LOG_FILE}"
-if [[ "\$*" == *"is-active --quiet docker.service"* && -f "${STATE_DIR}/docker_stuck" ]]; then
+if [[ "\$*" == *"is-active --quiet docker.service"* ]]; then
+  if [[ -f "${STATE_DIR}/docker_stuck" ]]; then exit 0; fi
+  if [[ -f "${STATE_DIR}/docker_down_after_start" ]]; then exit 3; fi
+  if [[ -f "${STATE_DIR}/docker_started" ]]; then exit 0; fi
+  exit 3
+fi
+if [[ "\$*" == *"--user start docker.service"* ]]; then
+  touch "${STATE_DIR}/docker_started"
+  exit 0
+fi
+if [[ "\$*" == *"--user stop docker.service"* ]]; then
+  rm -f "${STATE_DIR}/docker_started"
   exit 0
 fi
 if [[ "\$*" == *"is-active --quiet"* ]]; then
   exit 3
 fi
+EOF
+cat > "${MOCK_BIN}/docker" <<EOF
+#!/usr/bin/env bash
+echo "docker \$*" >> "${LOG_FILE}"
+if [[ "\$1" == "info" && -f "${STATE_DIR}/docker_unhealthy" ]]; then
+  exit 1
+fi
+exit 0
 EOF
 cat > "${MOCK_BIN}/sudo" <<EOF
 #!/usr/bin/env bash
@@ -112,103 +132,123 @@ fi
 EOF
 chmod +x "${MOCK_BIN}"/*
 
+export SEI_RUNNER_USER="gh-runner"
+export SEI_GH_HOME="${SANDBOX}/home/gh-runner"
+export SEI_CONFIG_FILE="${SANDBOX}/etc/sei-runner/config.env"
+export SEI_KEY_FILE="${SANDBOX}/etc/sei-runner/app.pem"
+export SEI_JIT_FILE="${SANDBOX}/run/sei-runner/jitconfig"
+export SEI_FAIL_MARKER="${SANDBOX}/run/sei-runner-state/cleanup.failed"
+export SEI_CLEAN_MARKER="${SANDBOX}/var/lib/sei-runner/home.clean"
+export SEI_CLEANUP_SCRIPT="${SCRIPT_DIR}/sei-cleanup.sh"
+export SEI_TMP_DIR="${SANDBOX}/tmp"
+export SEI_RUN_USER_DIR="${SANDBOX}/run/user"
+export SEI_DOCKER_UNIT_BACKUP="${SANDBOX}/etc/sei-runner/gh-runner-docker.service"
+
 run_cleanup() {
-  PATH="${MOCK_BIN}:${PATH}" \
-    SEI_RUNNER_USER="gh-runner" \
-    SEI_GH_HOME="${SANDBOX}/home/gh-runner" \
-    SEI_JIT_FILE="${SANDBOX}/run/sei-runner/jitconfig" \
-    SEI_FAIL_MARKER="${SANDBOX}/run/sei-runner-state/cleanup.failed" \
-    SEI_TMP_DIR="${SANDBOX}/tmp" \
-    SEI_RUN_USER_DIR="${SANDBOX}/run/user" \
-    SEI_DOCKER_UNIT_BACKUP="${SANDBOX}/etc/sei-runner/gh-runner-docker.service" \
-    "${SCRIPT_DIR}/sei-cleanup.sh"
+  PATH="${MOCK_BIN}:${PATH}" "${SCRIPT_DIR}/sei-cleanup.sh"
 }
 
 run_jit() {
-  PATH="${MOCK_BIN}:${PATH}" \
-    SEI_RUNNER_USER="gh-runner" \
-    SEI_GH_HOME="${SANDBOX}/home/gh-runner" \
-    SEI_CONFIG_FILE="${SANDBOX}/etc/sei-runner/config.env" \
-    SEI_KEY_FILE="${SANDBOX}/etc/sei-runner/app.pem" \
-    SEI_JIT_FILE="${SANDBOX}/run/sei-runner/jitconfig" \
-    SEI_FAIL_MARKER="${SANDBOX}/run/sei-runner-state/cleanup.failed" \
-    SEI_RUN_USER_DIR="${SANDBOX}/run/user" \
-    "${SCRIPT_DIR}/sei-jit-gen.sh"
+  PATH="${MOCK_BIN}:${PATH}" "${SCRIPT_DIR}/sei-jit-gen.sh"
 }
 
 populate_dirty_home() {
   mkdir -p \
-    "${SANDBOX}/home/gh-runner/_work/icpe" \
-    "${SANDBOX}/home/gh-runner/_diag" \
-    "${SANDBOX}/home/gh-runner/.local/share/docker/overlay2" \
-    "${SANDBOX}/home/gh-runner/.docker" \
-    "${SANDBOX}/home/gh-runner/.ssh" \
-    "${SANDBOX}/home/gh-runner/.config/systemd/user"
+    "${SEI_GH_HOME}/_work/icpe" \
+    "${SEI_GH_HOME}/_diag" \
+    "${SEI_GH_HOME}/.local/share/docker/overlay2" \
+    "${SEI_GH_HOME}/.docker" \
+    "${SEI_GH_HOME}/.ssh" \
+    "${SEI_GH_HOME}/.config/systemd/user"
   touch \
-    "${SANDBOX}/run/sei-runner/jitconfig" \
-    "${SANDBOX}/home/gh-runner/_work/icpe/secret.tmp" \
-    "${SANDBOX}/home/gh-runner/_diag/Worker.log" \
-    "${SANDBOX}/home/gh-runner/.local/share/docker/overlay2/layer1" \
-    "${SANDBOX}/home/gh-runner/.docker/config.json" \
-    "${SANDBOX}/home/gh-runner/.bashrc" \
-    "${SANDBOX}/home/gh-runner/.ssh/authorized_keys" \
-    "${SANDBOX}/home/gh-runner/.config/systemd/user/evil.service"
+    "${SEI_JIT_FILE}" \
+    "${SEI_GH_HOME}/_work/icpe/secret.tmp" \
+    "${SEI_GH_HOME}/_diag/Worker.log" \
+    "${SEI_GH_HOME}/.local/share/docker/overlay2/layer1" \
+    "${SEI_GH_HOME}/.docker/config.json" \
+    "${SEI_GH_HOME}/.bashrc" \
+    "${SEI_GH_HOME}/.ssh/authorized_keys" \
+    "${SEI_GH_HOME}/.config/systemd/user/evil.service"
 }
 
-# Case A: Simulated Docker shutdown failure -> fail closed, marker stays, JIT blocked
+# Case A: Simulated Docker stop failure -> fail closed, marker stays, JIT blocked
 populate_dirty_home
 touch "${STATE_DIR}/docker_stuck"
 if run_cleanup 2>/dev/null; then
-  echo "FAIL: cleanup should fail when Docker remains active" >&2
-  exit 1
+  echo "FAIL: cleanup should fail when Docker remains active" >&2; exit 1
 fi
-test -e "${SANDBOX}/run/sei-runner-state/cleanup.failed"
-test -e "${SANDBOX}/home/gh-runner/.local/share/docker/overlay2/layer1"
+test -e "${SEI_FAIL_MARKER}"
+test ! -e "${SEI_CLEAN_MARKER}"
 if run_jit 2>/dev/null; then
-  echo "FAIL: sei-jit-gen.sh must refuse to start while cleanup.failed exists" >&2
-  exit 1
+  echo "FAIL: sei-jit-gen.sh must refuse to start while cleanup.failed exists" >&2; exit 1
 fi
-test ! -e "${SANDBOX}/run/sei-runner/jitconfig"
+test ! -e "${SEI_JIT_FILE}"
 rm -f "${STATE_DIR}/docker_stuck"
 
 # Case B: Simulated remaining gh-runner process -> fail closed, marker stays, JIT blocked
 touch "${STATE_DIR}/proc_stuck"
 if run_cleanup 2>/dev/null; then
-  echo "FAIL: cleanup should fail when gh-runner processes remain" >&2
-  exit 1
+  echo "FAIL: cleanup should fail when gh-runner processes remain" >&2; exit 1
 fi
-test -e "${SANDBOX}/run/sei-runner-state/cleanup.failed"
+test -e "${SEI_FAIL_MARKER}"
 if run_jit 2>/dev/null; then
-  echo "FAIL: sei-jit-gen.sh must refuse to start while cleanup.failed exists" >&2
-  exit 1
+  echo "FAIL: sei-jit-gen.sh must refuse to start while cleanup.failed exists" >&2; exit 1
 fi
 rm -f "${STATE_DIR}/proc_stuck"
 
-# Case C: Normal cleanup -> wipes all dirty/hidden state, removes marker, preserves assets, unblocks JIT
+# Case C: Simulated Docker health check failure (docker info fails after restart) -> marker stays, JIT blocked
+touch "${STATE_DIR}/docker_unhealthy"
+if run_cleanup 2>/dev/null; then
+  echo "FAIL: cleanup should fail when docker info fails" >&2; exit 1
+fi
+test -e "${SEI_FAIL_MARKER}"
+test ! -e "${SEI_CLEAN_MARKER}"
+if run_jit 2>/dev/null; then
+  echo "FAIL: sei-jit-gen.sh must refuse to start when cleanup.failed exists" >&2; exit 1
+fi
+rm -f "${STATE_DIR}/docker_unhealthy"
+
+# Case D: Normal cleanup -> wipes dirty state, verifies docker info, sets home.clean, removes cleanup.failed
 run_cleanup
-test ! -e "${SANDBOX}/run/sei-runner-state/cleanup.failed"
+test ! -e "${SEI_FAIL_MARKER}"
+test -e "${SEI_CLEAN_MARKER}"
 for gone in \
-  "${SANDBOX}/run/sei-runner/jitconfig" \
-  "${SANDBOX}/home/gh-runner/.local/share/docker" \
-  "${SANDBOX}/home/gh-runner/.docker" \
-  "${SANDBOX}/home/gh-runner/.bashrc" \
-  "${SANDBOX}/home/gh-runner/.ssh" \
-  "${SANDBOX}/home/gh-runner/.config/systemd/user/evil.service" \
-  "${SANDBOX}/home/gh-runner/_work/icpe" \
-  "${SANDBOX}/home/gh-runner/_diag/Worker.log"; do
+  "${SEI_JIT_FILE}" \
+  "${SEI_GH_HOME}/.local/share/docker" \
+  "${SEI_GH_HOME}/.docker" \
+  "${SEI_GH_HOME}/.bashrc" \
+  "${SEI_GH_HOME}/.ssh" \
+  "${SEI_GH_HOME}/.config/systemd/user/evil.service" \
+  "${SEI_GH_HOME}/_work/icpe" \
+  "${SEI_GH_HOME}/_diag/Worker.log"; do
   test ! -e "${gone}"
 done
 for kept in \
-  "${SANDBOX}/home/gh-runner/_work" \
-  "${SANDBOX}/home/gh-runner/_diag" \
-  "${SANDBOX}/home/gh-runner/.config/systemd/user/docker.service" \
+  "${SEI_GH_HOME}/_work" \
+  "${SEI_GH_HOME}/_diag" \
+  "${SEI_GH_HOME}/.config/systemd/user/docker.service" \
   "${SANDBOX}/opt/actions-runner/run.sh" \
   "${SANDBOX}/etc/sei-runner/app.pem"; do
   test -e "${kept}"
 done
 
-# Case D: JIT generation succeeds after clean teardown
-run_jit
-test -s "${SANDBOX}/run/sei-runner/jitconfig"
+# Case E: Reboot scenario — /run wiped (no cleanup.failed), home.clean missing, dirty home remains
+# 1) If recovery fails (docker_unhealthy), JIT MUST NOT be generated and cleanup.failed is armed
+rm -rf "${SANDBOX}/run/sei-runner-state"/* "${SEI_CLEAN_MARKER}"
+populate_dirty_home
+rm -f "${SEI_JIT_FILE}"
+touch "${STATE_DIR}/docker_unhealthy"
+if run_jit 2>/dev/null; then
+  echo "FAIL: JIT must not be generated when reboot recovery fails" >&2; exit 1
+fi
+test ! -e "${SEI_JIT_FILE}"
+test -e "${SEI_FAIL_MARKER}"
+rm -f "${STATE_DIR}/docker_unhealthy"
 
-echo "SEI fail-closed lifecycle simulation: PASS"
+# 2) Clear failure marker after operator recovery -> reboot with missing home.clean auto-recovers and issues JIT
+rm -f "${SEI_FAIL_MARKER}"
+run_jit
+test -s "${SEI_JIT_FILE}"
+test ! -e "${SEI_CLEAN_MARKER}"  # Disarmed while job is active
+
+echo "SEI reboot-safe fail-closed lifecycle simulation: PASS"

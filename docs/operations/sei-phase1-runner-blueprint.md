@@ -60,13 +60,9 @@ Even if `ci.yml` uses `container:`, a collaborator with PR branch access can edi
 
 1. **Pre-Start (`ExecStartPre=+`, as `root`):** Verify clean `/home/gh-runner`, generate single-use `jitconfig` in `/run/sei-runner/jitconfig`.
 2. **Execution (`ExecStart`, as `gh-runner`):** `run.sh --jitconfig` connects, runs **exactly one** job (`--ephemeral` behavior is built into JIT config), and exits.
-3. **Mandatory Fail-Closed Teardown (`ExecStopPost=+`, as `root` — runs on success, failure, cancellation, timeout, or SIGTERM):**
-   - Arm `/run/sei-runner-state/cleanup.failed` (`0600 root:root` outside `RuntimeDirectory=sei-runner` so it persists across `systemd` restarts) at the start of teardown.
-   - `shred -u /run/sei-runner/jitconfig` (credential cleanup).
-   - Stop Rootless Docker (`docker.service`, `docker.socket`) and verify `docker.service` is inactive; stop `user@<uid>.service` and `pkill -KILL -u gh-runner`, verifying zero `gh-runner` processes remain via `pgrep`. Any failure aborts wipe and preserves `cleanup.failed`.
-   - Wipe **100%** of `/home/gh-runner` (including all hidden files, `.bashrc`, `.ssh`, `.config/systemd/user`, and `.local/share/docker`) and `/tmp` files owned by `gh-runner`, while preserving `/opt/actions-runner` and `/etc/sei-runner`.
-   - Recreate clean `_work`/`_diag` skeleton, restore `docker.service` user unit from `/etc/sei-runner/gh-runner-docker.service`, restart Rootless Docker cleanly, and remove `cleanup.failed` **only** after all steps succeed.
-   - `ExecStartPre=+` (`sei-jit-gen.sh`) refuses to generate a JIT config while `cleanup.failed` exists; `systemd` hits `StartLimitBurst=5` and halts safely until operator recovery.
+3. **Mandatory Fail-Closed & Reboot-Safe Teardown (`ExecStopPost=+` & `ExecStartPre=+`):**
+   - **Cleanup (`ExecStopPost=+`, as `root`):** Immediately removes `/var/lib/sei-runner/home.clean` and arms `/run/sei-runner-state/cleanup.failed` (`0600 root:root` outside `RuntimeDirectory=sei-runner`); shreds `jitconfig`; stops Rootless Docker and `user@<uid>.service` (verifying inactive); kills all `gh-runner` processes (`pgrep` verified zero); wipes **100%** of `/home/gh-runner` (including dotfiles, `.ssh`, `.config/systemd/user`, and `.local/share/docker`) and `/tmp` entries while preserving `/opt/actions-runner` and `/etc/sei-runner`; restores `docker.service` user unit; restarts Rootless Docker and verifies `systemctl --user is-active docker.service` + `docker info`; and **only then** writes `home.clean` and removes `cleanup.failed`.
+   - **Pre-Start Gate (`ExecStartPre=+`, `sei-jit-gen.sh`):** Refuses to start if `cleanup.failed` exists (`StartLimitBurst=5` halts safely). If `home.clean` is missing or `/home/gh-runner` is dirty (e.g., after a reboot where `/run` was cleared), automatically executes `sei-cleanup.sh` recovery and verifies `docker info` before disarming `home.clean` and generating a JIT config.
 4. **Restart Policy:** `Restart=always`, `RestartSec=5s`, `StartLimitIntervalSec=300`, `StartLimitBurst=5` (prevents tight crash loops if GitHub API is unreachable).
 5. **Cancellation, Failure & Reboot Behavior:**
    - *Cancellation / Failure:* `TimeoutStopSec=60s` + `KillMode=control-group` stops the runner; `ExecStopPost=+` runs unconditionally to kill all `gh-runner` processes, delete `jitconfig`, and wipe workspace/containers before any restart.

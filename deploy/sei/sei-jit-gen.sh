@@ -1,17 +1,20 @@
 #!/usr/bin/env bash
 # Trusted Controller: generates a single-use GitHub Actions JIT runner config
 # Runs as root via systemd ExecStartPre=+ and reads /etc/sei-runner/app.pem directly (root-only).
+# Enforces reboot-safe recovery if /var/lib/sei-runner/home.clean is missing or home is dirty.
 set -euo pipefail
 
 CONFIG_FILE="${SEI_CONFIG_FILE:-/etc/sei-runner/config.env}"
 KEY_FILE="${SEI_KEY_FILE:-/etc/sei-runner/app.pem}"
 JIT_FILE="${SEI_JIT_FILE:-/run/sei-runner/jitconfig}"
 FAIL_MARKER="${SEI_FAIL_MARKER:-/run/sei-runner-state/cleanup.failed}"
+CLEAN_MARKER="${SEI_CLEAN_MARKER:-/var/lib/sei-runner/home.clean}"
+CLEANUP_SCRIPT="${SEI_CLEANUP_SCRIPT:-/usr/local/sbin/sei-cleanup.sh}"
 GH_USER="${SEI_RUNNER_USER:-gh-runner}"
 GH_HOME="${SEI_GH_HOME:-/home/gh-runner}"
 RUN_USER_DIR="${SEI_RUN_USER_DIR:-/run/user}"
 
-# Fail-closed gate: never start a new runner if previous cleanup failed
+# 1. Fail-closed gate: never start if explicit cleanup failure marker exists
 if [[ -e "${FAIL_MARKER}" ]]; then
   echo "ERROR: Cleanup failure marker present (${FAIL_MARKER}); refusing to generate JIT config" >&2
   exit 1
@@ -49,12 +52,48 @@ source "${CONFIG_FILE}"
 
 GH_UID=$(id -u "${GH_USER}")
 
-# Ensure clean workspace & diag dirs and active Rootless Docker user session
-install -d -m 0700 -o "${GH_USER}" -g "${GH_USER}" "${GH_HOME}/_work" "${GH_HOME}/_diag"
-systemctl start "user@${GH_UID}.service"
-sudo -u "${GH_USER}" XDG_RUNTIME_DIR="${RUN_USER_DIR}/${GH_UID}" \
-  DBUS_SESSION_BUS_ADDRESS="unix:path=${RUN_USER_DIR}/${GH_UID}/bus" \
-  systemctl --user start docker.service
+# 2. Reboot-safe clean-state verification (independent of /run failure marker)
+home_is_clean() {
+  [[ -f "${CLEAN_MARKER}" ]] || return 1
+  [[ -d "${GH_HOME}/_work" && -d "${GH_HOME}/_diag" ]] || return 1
+  # Verify no unexpected top-level entries or non-empty _work/_diag
+  local unexpected
+  unexpected=$(find "${GH_HOME}" -mindepth 1 -maxdepth 1 \
+    ! -name "_work" ! -name "_diag" ! -name ".config" ! -name ".local" 2>/dev/null || true)
+  [[ -z "${unexpected}" ]] || return 1
+  [[ -z "$(ls -A "${GH_HOME}/_work" 2>/dev/null || true)" ]] || return 1
+  [[ -z "$(ls -A "${GH_HOME}/_diag" 2>/dev/null || true)" ]] || return 1
+  return 0
+}
+
+if ! home_is_clean; then
+  echo "INFO: Clean-state proof missing or dirty home detected; running root-controlled recovery..." >&2
+  "${CLEANUP_SCRIPT}"
+fi
+
+# Re-verify clean state and Docker health after potential recovery
+if ! home_is_clean || [[ -e "${FAIL_MARKER}" ]]; then
+  echo "ERROR: Post-recovery clean-state verification failed; refusing JIT generation" >&2
+  exit 1
+fi
+
+if [[ -S "${RUN_USER_DIR}/${GH_UID}/bus" ]]; then
+  if ! sudo -u "${GH_USER}" XDG_RUNTIME_DIR="${RUN_USER_DIR}/${GH_UID}" \
+    DBUS_SESSION_BUS_ADDRESS="unix:path=${RUN_USER_DIR}/${GH_UID}/bus" \
+    systemctl --user is-active --quiet docker.service 2>/dev/null || \
+    ! sudo -u "${GH_USER}" DOCKER_HOST="unix://${RUN_USER_DIR}/${GH_UID}/docker.sock" \
+    docker info >/dev/null 2>&1; then
+    echo "ERROR: Rootless Docker failed health check before JIT generation" >&2
+    install -d -m 0700 -o root -g root "$(dirname "${FAIL_MARKER}")"
+    touch "${FAIL_MARKER}"
+    chmod 0600 "${FAIL_MARKER}"
+    rm -f "${CLEAN_MARKER}"
+    exit 1
+  fi
+fi
+
+# 3. Disarm clean-state proof right before issuing JIT (so mid-job crash/reboot forces recovery)
+rm -f "${CLEAN_MARKER}"
 
 # Base64url helper
 b64url() {
