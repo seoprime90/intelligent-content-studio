@@ -43,8 +43,11 @@ install -d -m 0700 -o gh-runner -g gh-runner /home/gh-runner/_work /home/gh-runn
 install -m 0700 -o root -g root "${SCRIPT_DIR}/sei-jit-gen.sh" /usr/local/sbin/sei-jit-gen.sh
 install -m 0700 -o root -g root "${SCRIPT_DIR}/sei-cleanup.sh" /usr/local/sbin/sei-cleanup.sh
 
-# 4. Prepare /etc/sei-runner (0700 root:root)
+# 4. Prepare /etc/sei-runner (0700 root:root) and enforce permissions on existing secrets
 install -d -m 0700 -o root -g root /etc/sei-runner
+chown -R root:root /etc/sei-runner
+[[ -f /etc/sei-runner/app.pem ]] && chmod 0400 /etc/sei-runner/app.pem
+[[ -f /etc/sei-runner/config.env ]] && chmod 0600 /etc/sei-runner/config.env
 if [[ ! -f /etc/sei-runner/config.env ]]; then
   cat <<'CONF' > /etc/sei-runner/config.env.example
 GITHUB_APP_ID=REPLACE_WITH_APP_ID

@@ -14,10 +14,9 @@ Environment=DOCKER_HOST=unix:///run/user/__GH_UID__/docker.sock
 Environment=XDG_RUNTIME_DIR=/run/user/__GH_UID__
 Environment=RUNNER_ALLOW_RUNASROOT=0
 
-# Trusted Controller credentials & tmpfs runtime dir
+# Trusted Controller tmpfs runtime dir (private key stays root-only in /etc/sei-runner/app.pem)
 RuntimeDirectory=sei-runner
 RuntimeDirectoryMode=0750
-LoadCredential=gh_app_key:/etc/sei-runner/app.pem
 
 # Lifecycle: generate JIT -> run 1 job -> full root teardown
 ExecStartPre=+/usr/local/sbin/sei-jit-gen.sh

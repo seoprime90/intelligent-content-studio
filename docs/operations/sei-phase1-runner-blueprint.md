@@ -49,7 +49,7 @@ Even if `ci.yml` uses `container:`, a collaborator with PR branch access can edi
 
 - **Minimum Repository Permission:** **Administration: Read & Write** scoped **only** to `seoprime90/intelligent-content-studio` (required by `POST /repos/seoprime90/intelligent-content-studio/actions/runners/generate-jitconfig`). No Contents write, Secrets, or Environments permissions.
 - **Trust Boundary & JIT File Handling:**
-  1. **Trusted Controller (`root`):** `sei-jit-gen.sh` runs via `ExecStartPre=+/usr/local/sbin/sei-jit-gen.sh` with `LoadCredential=gh_app_key:/etc/sei-runner/app.pem`. It signs a 10-minute JWT, exchanges it for a short-lived installation token (never persisted to disk), calls `generate-jitconfig`, writes the single-use `encoded_jit_config` to `/run/sei-runner/jitconfig` (`RuntimeDirectory=sei-runner`, `tmpfs` RAM-only, `0400 root:gh-runner`), and exits.
+  1. **Trusted Controller (`root`):** `sei-jit-gen.sh` runs as `root` via `ExecStartPre=+/usr/local/sbin/sei-jit-gen.sh` and reads `/etc/sei-runner/app.pem` (`0400 root:root` in `/etc/sei-runner` `0700 root:root`) directly — **never** passed via `LoadCredential` to `gh-runner`. It signs a 10-minute JWT, exchanges it for a short-lived installation token (never persisted to disk), calls `generate-jitconfig`, writes the single-use `encoded_jit_config` to `/run/sei-runner/jitconfig` (`RuntimeDirectory=sei-runner`, `tmpfs` RAM-only, `0440 root:gh-runner`), and exits.
   2. **Untrusted Execution (`gh-runner`):** `ExecStart` runs `/opt/actions-runner/run.sh --jitconfig "$(cat /run/sei-runner/jitconfig)"` as `gh-runner`. Runner binaries in `/opt/actions-runner` are `0755 root:root` (read-only to `gh-runner`). Because `/run/sei-runner` is on `tmpfs`, nothing survives a host reboot.
 
 ---
@@ -61,9 +61,10 @@ Even if `ci.yml` uses `container:`, a collaborator with PR branch access can edi
 1. **Pre-Start (`ExecStartPre=+`, as `root`):** Verify clean `/home/gh-runner`, generate single-use `jitconfig` in `/run/sei-runner/jitconfig`.
 2. **Execution (`ExecStart`, as `gh-runner`):** `run.sh --jitconfig` connects, runs **exactly one** job (`--ephemeral` behavior is built into JIT config), and exits.
 3. **Mandatory Teardown (`ExecStopPost=+`, as `root` — runs on success, failure, cancellation, timeout, or SIGTERM):**
-   - `pkill -KILL -u gh-runner` (kills any lingering background processes or Rootless Docker daemons).
    - `shred -u /run/sei-runner/jitconfig 2>/dev/null || rm -f /run/sei-runner/jitconfig` (credential cleanup).
-   - Wipe `/home/gh-runner` writable directories (`_work`, `.local/share/docker`, `/tmp` files owned by `gh-runner`) and recreate clean skeleton.
+   - Stop Rootless Docker (`docker.service`, `docker.socket`), stop `user@<uid>.service`, and `pkill -KILL -u gh-runner`.
+   - Wipe `/home/gh-runner/.local/share/docker`, `.docker`, `_work`, `_diag`, and `/tmp` files owned by `gh-runner` (full Docker image/cache/volume/workspace wipe while preserving `/opt/actions-runner` and `/etc/sei-runner`).
+   - Recreate clean `_work`/`_diag` skeleton and restart Rootless Docker cleanly.
 4. **Restart Policy:** `Restart=always`, `RestartSec=5s`, `StartLimitIntervalSec=300`, `StartLimitBurst=5` (prevents tight crash loops if GitHub API is unreachable).
 5. **Cancellation, Failure & Reboot Behavior:**
    - *Cancellation / Failure:* `TimeoutStopSec=60s` + `KillMode=control-group` stops the runner; `ExecStopPost=+` runs unconditionally to kill all `gh-runner` processes, delete `jitconfig`, and wipe workspace/containers before any restart.

@@ -1,20 +1,26 @@
 #!/usr/bin/env bash
 # Trusted Controller: generates a single-use GitHub Actions JIT runner config
-# Runs as root via systemd ExecStartPre=+ with LoadCredential=gh_app_key.
+# Runs as root via systemd ExecStartPre=+ and reads /etc/sei-runner/app.pem directly (root-only).
 set -euo pipefail
 
 CONFIG_FILE="/etc/sei-runner/config.env"
+KEY_FILE="/etc/sei-runner/app.pem"
 JIT_FILE="/run/sei-runner/jitconfig"
-KEY_FILE="${CREDENTIALS_DIRECTORY:-}/gh_app_key"
 
 if [[ ! -f "${CONFIG_FILE}" ]]; then
   echo "ERROR: Missing ${CONFIG_FILE}" >&2
   exit 1
 fi
-if [[ -z "${KEY_FILE}" || ! -r "${KEY_FILE}" ]]; then
-  echo "ERROR: Missing systemd credential gh_app_key" >&2
+if [[ ! -f "${KEY_FILE}" ]]; then
+  echo "ERROR: Missing ${KEY_FILE}" >&2
   exit 1
 fi
+
+# Enforce strict root-only permissions on /etc/sei-runner
+chown -R root:root /etc/sei-runner
+chmod 0700 /etc/sei-runner
+chmod 0600 "${CONFIG_FILE}"
+chmod 0400 "${KEY_FILE}"
 
 # shellcheck source=/dev/null
 source "${CONFIG_FILE}"

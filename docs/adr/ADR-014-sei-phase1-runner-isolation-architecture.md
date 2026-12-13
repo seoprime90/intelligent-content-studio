@@ -16,7 +16,7 @@ An architecture review of the initial proposal identified critical threat-model 
 ## Decision
 
 1. **Control Plane vs. Execution Plane Separation:**
-   - **Trusted Controller (`root`):** Owns `/etc/sei-runner/app.pem` (`0400 root:root`), `/opt/actions-runner` (immutable binaries, `0755 root:root`), and the `systemd` unit. Generates single-use Just-In-Time (JIT) runner configs via the GitHub App API (`ExecStartPre=+...`) and performs full post-job cleanup (`ExecStopPost=+...`).
+   - **Trusted Controller (`root`):** Owns `/etc/sei-runner/app.pem` (`0400 root:root`), `/opt/actions-runner` (immutable binaries, `0755 root:root`), and the `systemd` unit. Generates single-use Just-In-Time (JIT) runner configs directly from `/etc/sei-runner/app.pem` inside `ExecStartPre=+` (never exposed via `LoadCredential` to `gh-runner`) and performs full post-job cleanup (`ExecStopPost=+`).
    - **Unprivileged Execution User (`gh-runner`):** Runs `Runner.Listener` / `Runner.Worker` and Rootless Docker with zero `sudo` privileges, locked password, and no read access to `/etc/sei-runner` or `/home/amdci` (`0700`).
 2. **Isolation Model for Phase 1 (and Upgrade Path):**
    - **Phase 1:** Two-user separation (`root` controller + `gh-runner` executor) + Rootless Docker + `--ephemeral` JIT + `ExecStopPost=+` full process kill (`pkill -KILL -u gh-runner`) and writable-state/container wipe between sequential jobs.
