@@ -2,16 +2,22 @@
 
 from __future__ import annotations
 
+import contextlib
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, status
+from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from icpe.api.deps import get_site_repo
 from icpe.db import Site, SiteIntegration
 from icpe.events import DomainEventType, event_bus
 from icpe.integrations import GoogleSearchConsoleAdapter, WordPressRestAdapter
+from icpe.integrations.gsc import (
+    GscCredentialFormatError,
+    normalize_and_validate_service_account_info,
+)
 from icpe.repositories import SiteRepository
+from icpe.repositories.wp_capabilities import WordPressCapabilityRepository
 from icpe.schemas.sites import (
     GscIntegrationConfig,
     RankMathIntegrationConfig,
@@ -27,6 +33,7 @@ from icpe.security import (
     get_tenant_db,
     require_roles,
 )
+from icpe.services.wp_discovery_service import WordPressDiscoveryService
 
 router = APIRouter(prefix="/sites", tags=["sites"])
 
@@ -174,6 +181,22 @@ async def configure_wordpress(
         credentials_payload=creds_payload,
         last_error=None if check.ok else check.message,
     )
+    discovery_svc = WordPressDiscoveryService(
+        site_repo=repo,
+        capability_repo=WordPressCapabilityRepository(),
+    )
+    if check.ok:
+        with contextlib.suppress(HTTPException):
+            # WordPress itself is connected; discovery error is already recorded on rankmath
+            await discovery_svc.discover_site(db, tenant_id=ctx.tenant_id, site_id=site_id)
+    else:
+        await discovery_svc.sync_rankmath_integration_status(
+            db,
+            tenant_id=ctx.tenant_id,
+            site_id=site_id,
+            discovered=None,
+            error_message="WordPress connection unavailable",
+        )
     await db.commit()
     return _to_integration_read(integration)
 
@@ -207,9 +230,17 @@ async def configure_gsc(
     db: Annotated[AsyncSession, Depends(get_tenant_db)],
     repo: Annotated[SiteRepository, Depends(get_site_repo)],
 ) -> SiteIntegrationRead:
-    creds_payload = (
-        {"service_account_json": body.service_account_json} if body.service_account_json else None
-    )
+    normalized_sa: dict[str, object] | None = None
+    if body.service_account_json is not None:
+        try:
+            normalized_sa = normalize_and_validate_service_account_info(body.service_account_json)
+        except GscCredentialFormatError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=f"GSC credential format error: {exc}",
+            ) from exc
+
+    creds_payload = {"service_account_json": normalized_sa} if normalized_sa is not None else None
     existing = await repo.get_integration(
         db, tenant_id=ctx.tenant_id, site_id=site_id, provider="gsc"
     )
@@ -218,6 +249,21 @@ async def configure_gsc(
         service_account_info=effective_creds.get("service_account_json")
     )
     check = await adapter.test_connection(body.property_uri)
+
+    # Never overwrite valid existing credentials with invalid new credentials
+    err_kind = check.details.get("error_kind")
+    if (
+        creds_payload is not None
+        and not check.ok
+        and err_kind in {"credential_format", "oauth_error", "credential_error"}
+        and existing is not None
+        and existing.status == "connected"
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=check.message,
+        )
+
     integration = await repo.upsert_integration(
         db,
         tenant_id=ctx.tenant_id,

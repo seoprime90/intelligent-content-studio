@@ -6,6 +6,8 @@ import { AuthContext } from "@/features/auth/AuthContext";
 import type { AuthContextValue } from "@/features/auth/authTypes";
 import * as demoPolicyModule from "@/features/auth/demoPolicy";
 import { SiteProvider } from "@/features/keywords/SiteContext";
+import { KeywordDashboard } from "@/features/keywords/KeywordDashboard";
+import { ConnectionIndicators } from "@/features/keywords/ConnectionIndicators";
 import { KiDataProvider } from "@/features/keywords/ki/KiDataContext";
 import {
   KeywordDatabasePage,
@@ -354,6 +356,115 @@ describe("KI-01 Live Keyword Workspace", () => {
     const bands = ["1-3", "4-10", "11-20", "20+"] as const;
     for (const band of bands) {
       expect(matchesPositionBand(position, band)).toBe(band === expected);
+    }
+  });
+
+  it("triggers SEO Intelligence analysis and surfaces both success and error states in KeywordDashboard", async () => {
+    vi.spyOn(hydratedModule, "useHydrated").mockReturnValue(true);
+    vi.spyOn(demoPolicyModule, "isDemoModeAllowed").mockReturnValue(false);
+    vi.spyOn(icpeClient, "health").mockResolvedValue({
+      status: "ok",
+      database: "ok",
+      redis: "ok",
+      nine_router_configured: false,
+    });
+    vi.spyOn(icpeClient, "listSites").mockResolvedValue([
+      {
+        siteId: "site-live-1",
+        tenantId: "ten-1",
+        name: "سایت تست",
+        domain: "test.example",
+        status: "active",
+        connections: {
+          wordpress: "demo_connected",
+          rankmath: "demo_connected",
+          gsc: "demo_connected",
+        },
+        lastSyncAt: null,
+      },
+    ]);
+    vi.spyOn(icpeClient, "getSiteDashboard").mockResolvedValue({
+      kpis: {
+        indexed_pages: 5,
+        keywords: 12,
+        clusters: 2,
+        content_opportunities: 1,
+        update_opportunities: 0,
+        cannibalization_issues: 0,
+      },
+      trend: [],
+      recentSyncs: [],
+      topOpportunities: [],
+    });
+    const classifySpy = vi
+      .spyOn(icpeClient, "classifyIntents")
+      .mockResolvedValue({ classified: 12 });
+    const clusterSpy = vi.spyOn(icpeClient, "autoCluster").mockResolvedValue({});
+    const analyzeSpy = vi.spyOn(icpeClient, "runAnalysis").mockResolvedValue({ opportunities: 3 });
+
+    const { container } = renderWorkspace(<KeywordDashboard />);
+    await flushUi(10);
+
+    const btn = Array.from(container.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("تحلیل هوشمندی سئو"),
+    );
+    expect(btn).toBeTruthy();
+
+    await act(async () => {
+      btn!.click();
+    });
+    await flushUi(6);
+
+    expect(classifySpy).toHaveBeenCalledWith("site-live-1");
+    expect(clusterSpy).toHaveBeenCalledWith("site-live-1");
+    expect(analyzeSpy).toHaveBeenCalledWith("site-live-1");
+    expect(container.textContent).toContain("تحلیل هوشمندی سئو با موفقیت انجام شد");
+
+    // Failure case surfaces Persian error message
+    classifySpy.mockRejectedValueOnce(new Error("سرویس موقتاً در دسترس نیست"));
+    await act(async () => {
+      btn!.click();
+    });
+    await flushUi(6);
+
+    const alert = container.querySelector('[role="alert"]');
+    expect(alert).not.toBeNull();
+    expect(alert!.textContent).toContain("خطا در تحلیل هوشمندی سئو");
+  });
+
+  it("renders distinct Rank Math indicator states accurately in live mode", async () => {
+    const baseSite = {
+      siteId: "s-1",
+      tenantId: "t-1",
+      name: "Site",
+      domain: "example.com",
+      status: "active" as const,
+      lastSyncAt: null,
+    };
+
+    const cases = [
+      { rankmath: "demo_connected" as const, expected: "متصل" },
+      { rankmath: "unavailable" as const, expected: "پلاگین یافت نشد" },
+      { rankmath: "error" as const, expected: "خطای اتصال" },
+      { rankmath: "not_connected" as const, expected: "متصل نیست" },
+    ];
+
+    for (const c of cases) {
+      const { container } = renderWorkspace(
+        <ConnectionIndicators
+          mode="live"
+          site={{
+            ...baseSite,
+            connections: {
+              wordpress: "demo_connected",
+              rankmath: c.rankmath,
+              gsc: "not_connected",
+            },
+          }}
+        />,
+      );
+      await flushUi(2);
+      expect(container.textContent).toContain(c.expected);
     }
   });
 });

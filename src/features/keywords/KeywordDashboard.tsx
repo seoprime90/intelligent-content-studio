@@ -112,6 +112,10 @@ function KeywordDashboardContent() {
     null,
   );
   const [analyzing, setAnalyzing] = useState(false);
+  const [analysisStatus, setAnalysisStatus] = useState<{
+    tone: "success" | "error";
+    message: string;
+  } | null>(null);
   const timer = useRef<ReturnType<typeof setTimeout>>(undefined);
   useEffect(() => () => clearTimeout(timer.current), []);
 
@@ -139,13 +143,34 @@ function KeywordDashboardContent() {
   };
 
   const runAnalysis = async () => {
-    if (!activeSite || mode !== "live") return;
+    if (!activeSite || mode !== "live" || analyzing) return;
     setAnalyzing(true);
+    setAnalysisStatus(null);
     try {
-      await icpeClient.classifyIntents(activeSite.siteId);
+      const intentRes = await icpeClient.classifyIntents(activeSite.siteId);
       await icpeClient.autoCluster(activeSite.siteId);
-      await icpeClient.runAnalysis(activeSite.siteId);
+      const analysisRes = await icpeClient.runAnalysis(activeSite.siteId);
       await queryClient.invalidateQueries({ queryKey: ["icpe"] });
+      const totalFindings = Object.values(analysisRes ?? {}).reduce(
+        (acc, v) => acc + (typeof v === "number" ? v : 0),
+        0,
+      );
+      const classified = intentRes?.classified ?? 0;
+      setAnalysisStatus({
+        tone: "success",
+        message:
+          classified === 0 && totalFindings === 0
+            ? "تحلیل انجام شد، اما هنوز کلمه کلیدی یا صفحه همگام‌سازی‌شده‌ای برای تحلیل وجود ندارد. ابتدا همگام‌سازی سایت را اجرا کنید."
+            : `تحلیل هوشمندی سئو با موفقیت انجام شد (${faNumber(classified)} قصد جستجو، ${faNumber(totalFindings)} نتیجه/فرصت جدید).`,
+      });
+    } catch (err) {
+      setAnalysisStatus({
+        tone: "error",
+        message:
+          err instanceof Error && err.message
+            ? `خطا در تحلیل هوشمندی سئو: ${err.message}`
+            : "خطا در اجرای تحلیل هوشمندی سئو. لطفاً وضعیت اتصال بک‌اند و مجوز دسترسی را بررسی کنید.",
+      });
     } finally {
       setAnalyzing(false);
     }
@@ -225,6 +250,7 @@ function KeywordDashboardContent() {
                     variant="outline"
                     onClick={() => void runAnalysis()}
                     disabled={analyzing}
+                    aria-busy={analyzing}
                   >
                     {analyzing ? (
                       <Loader2 className="size-4 animate-spin" />
@@ -251,6 +277,18 @@ function KeywordDashboardContent() {
             }
           >
             <ConnectionIndicators site={activeSite} mode={mode} />
+            {analysisStatus && (
+              <div
+                role={analysisStatus.tone === "error" ? "alert" : "status"}
+                className={
+                  analysisStatus.tone === "error"
+                    ? "mt-3 rounded-lg border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive"
+                    : "mt-3 rounded-lg border border-success/40 bg-success-soft px-3 py-2 text-xs text-foreground"
+                }
+              >
+                {analysisStatus.message}
+              </div>
+            )}
             <div className="mt-3 flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
               <span>
                 آخرین همگام‌سازی: {activeSite.lastSyncAt ? faDate(activeSite.lastSyncAt) : "هرگز"}

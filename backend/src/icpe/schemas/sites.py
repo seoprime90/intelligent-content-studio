@@ -8,7 +8,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field, field_validator
 
 IntegrationProvider = Literal["wordpress", "rankmath", "gsc", "volume_provider"]
-IntegrationStatus = Literal["not_connected", "connected", "error"]
+IntegrationStatus = Literal["not_connected", "connected", "unavailable", "error"]
 SiteStatus = Literal["active", "inactive"]
 
 

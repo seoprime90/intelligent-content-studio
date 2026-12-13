@@ -10,7 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from icpe.db.models import Site, SiteIntegration
 from icpe.db.wp_models import WordPressSiteCapability
-from icpe.integrations.wordpress import WordPressRestAdapter
+from icpe.integrations.wordpress import WordPressDiscoveredCapabilities, WordPressRestAdapter
 from icpe.repositories.sites import SiteRepository
 from icpe.repositories.wp_capabilities import WordPressCapabilityRepository
 from icpe.schemas.wordpress import WordPressConnectionTestResponse
@@ -81,6 +81,56 @@ class WordPressDiscoveryService:
             details=redact_sensitive_dict(result.details),
         )
 
+    async def sync_rankmath_integration_status(
+        self,
+        db: AsyncSession,
+        *,
+        tenant_id: str,
+        site_id: str,
+        discovered: WordPressDiscoveredCapabilities | None,
+        error_message: str | None = None,
+    ) -> None:
+        """Persist accurate Rank Math integration status from WordPress capability discovery."""
+        existing = await self._site_repo.get_integration(
+            db, tenant_id=tenant_id, site_id=site_id, provider="rankmath"
+        )
+        cfg = dict(existing.config_json or {}) if existing is not None else {}
+        if error_message is not None or discovered is None:
+            await self._site_repo.upsert_integration(
+                db,
+                tenant_id=tenant_id,
+                site_id=site_id,
+                provider="rankmath",
+                status="error",
+                config_json=cfg,
+                last_error=error_message or "Rank Math capability discovery failed",
+            )
+            return
+
+        if discovered.rankmath_detected and discovered.rankmath_advertised_mode != "none":
+            rm_status = "connected"
+            rm_error = None
+        else:
+            rm_status = "unavailable"
+            rm_error = "Rank Math plugin/REST metadata not detected on WordPress site"
+
+        cfg.update(
+            {
+                "use_rest_meta": discovered.rankmath_advertised_mode == "rest_meta",
+                "use_get_head_fallback": True,
+                "advertised_mode": discovered.rankmath_advertised_mode,
+            }
+        )
+        await self._site_repo.upsert_integration(
+            db,
+            tenant_id=tenant_id,
+            site_id=site_id,
+            provider="rankmath",
+            status=rm_status,
+            config_json=cfg,
+            last_error=rm_error,
+        )
+
     async def discover_site(
         self,
         db: AsyncSession,
@@ -92,22 +142,43 @@ class WordPressDiscoveryService:
         try:
             discovered = await adapter.discover_capabilities()
         except SSRFError as exc:
+            await self.sync_rankmath_integration_status(
+                db,
+                tenant_id=tenant_id,
+                site_id=site_id,
+                discovered=None,
+                error_message=f"WordPress discovery blocked by SSRF policy: {exc}",
+            )
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail=f"WordPress discovery blocked by SSRF policy: {exc}",
             ) from exc
         except httpx.HTTPError as exc:
+            await self.sync_rankmath_integration_status(
+                db,
+                tenant_id=tenant_id,
+                site_id=site_id,
+                discovered=None,
+                error_message=f"WordPress discovery failed: {exc}",
+            )
             raise HTTPException(
                 status_code=status.HTTP_502_BAD_GATEWAY,
                 detail=f"WordPress discovery failed: {exc}",
             ) from exc
 
-        return await self._capability_repo.upsert_capability(
+        cap = await self._capability_repo.upsert_capability(
             db,
             tenant_id=tenant_id,
             site_id=site_id,
             discovered=discovered,
         )
+        await self.sync_rankmath_integration_status(
+            db,
+            tenant_id=tenant_id,
+            site_id=site_id,
+            discovered=discovered,
+        )
+        return cap
 
     async def get_capabilities(
         self,

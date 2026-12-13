@@ -11,12 +11,14 @@ const INTEGRATION_LABELS: Record<SiteIntegration, string> = {
 const DEMO_INDICATOR_META: Record<IntegrationIndicator, { label: string; tone: StatusTone }> = {
   demo_connected: { label: "متصل (نمایشی)", tone: "success" },
   not_connected: { label: "متصل نیست", tone: "neutral" },
+  unavailable: { label: "در دسترس نیست (نمایشی)", tone: "warning" },
   error: { label: "خطا (نمایشی)", tone: "danger" },
 };
 
 const LIVE_INDICATOR_META: Record<IntegrationIndicator, { label: string; tone: StatusTone }> = {
   demo_connected: { label: "متصل", tone: "success" },
   not_connected: { label: "متصل نیست", tone: "neutral" },
+  unavailable: { label: "پلاگین یافت نشد", tone: "warning" },
   error: { label: "خطای اتصال", tone: "danger" },
 };
 

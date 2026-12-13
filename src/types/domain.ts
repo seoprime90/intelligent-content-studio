@@ -52,7 +52,7 @@ export type SiteId = string;
 export type SiteStatus = "active" | "inactive";
 export type SiteIntegration = "wordpress" | "rankmath" | "gsc";
 /** Demo-only indicator. "demo_connected" never means a real connection exists. */
-export type IntegrationIndicator = "demo_connected" | "not_connected" | "error";
+export type IntegrationIndicator = "demo_connected" | "not_connected" | "unavailable" | "error";
 
 export interface Site {
   siteId: SiteId;
