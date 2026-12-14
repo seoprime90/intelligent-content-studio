@@ -1,0 +1,133 @@
+name: SEI PR85 Backend Validation
+
+# Dedicated push-only validation branch based on PR #85.
+# Never use pull_request events on the private self-hosted runner.
+on:
+  push:
+    branches:
+      - infra/sei-pr85-validation
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sei-pr85-backend-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  backend:
+    name: PR85 backend checks on ephemeral SEI runner
+    runs-on: [self-hosted, linux, x64, sei-ephemeral]
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: icpe
+          POSTGRES_PASSWORD: icpe_ci_test_password
+          POSTGRES_DB: icpe_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U icpe -d icpe_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      # CI-only values; no production credentials or repository secrets.
+      ICPE_ENV: test
+      ICPE_AUTH_MODE: dev_header
+      ICPE_CREDENTIAL_ENCRYPTION_KEY: ""
+      ICPE_TEST_DATABASE_URL: postgresql+asyncpg://icpe:icpe_ci_test_password@localhost:5432/icpe_test
+      REDIS_URL: redis://localhost:6379/0
+      MINIO_ENDPOINT: localhost:9000
+      MINIO_ACCESS_KEY: icpe_minio_ci
+      MINIO_SECRET_KEY: icpe_minio_ci_password
+      MINIO_BUCKET: icpe-media-ci
+      MINIO_USE_SSL: "false"
+    steps:
+      - name: Checkout exact validation commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Setup uv and Python 3.13
+        uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
+        with:
+          python-version: "3.13"
+
+      - name: Install backend dependencies
+        working-directory: backend
+        run: uv sync --frozen --dev
+
+      - name: Run Ruff format check
+        working-directory: backend
+        run: uv run ruff format --check src tests
+
+      - name: Run Ruff lint check
+        working-directory: backend
+        run: uv run ruff check src tests
+
+      - name: Run mypy strict type check
+        working-directory: backend
+        run: uv run mypy src
+
+      - name: Validate Alembic upgrade and downgrade cycle
+        working-directory: backend
+        env:
+          MIG_ADMIN_URL: postgresql://icpe:icpe_ci_test_password@localhost:5432/icpe_test
+          DATABASE_URL_SYNC: postgresql+psycopg://icpe:icpe_ci_test_password@localhost:5432/icpe_mig_ci
+          DATABASE_URL: postgresql+asyncpg://icpe:icpe_ci_test_password@localhost:5432/icpe_mig_ci
+        run: |
+          uv run python -c "
+          import os, psycopg
+          with psycopg.connect(os.environ['MIG_ADMIN_URL'], autocommit=True) as conn:
+              conn.execute('DROP DATABASE IF EXISTS icpe_mig_ci')
+              conn.execute('CREATE DATABASE icpe_mig_ci OWNER icpe')
+          "
+          uv run alembic upgrade head
+          uv run alembic downgrade base
+          uv run alembic upgrade head
+
+      - name: Drop temporary Alembic validation database
+        if: always()
+        working-directory: backend
+        env:
+          MIG_ADMIN_URL: postgresql://icpe:icpe_ci_test_password@localhost:5432/icpe_test
+        run: |
+          uv run python -c "
+          import os, psycopg
+          with psycopg.connect(os.environ['MIG_ADMIN_URL'], autocommit=True) as conn:
+              conn.execute('DROP DATABASE IF EXISTS icpe_mig_ci WITH (FORCE)')
+          "
+
+      - name: Start isolated MinIO CI service
+        run: |
+          docker run -d --name icpe-ci-minio \
+            -p 127.0.0.1:9000:9000 \
+            -e MINIO_ROOT_USER=icpe_minio_ci \
+            -e MINIO_ROOT_PASSWORD=icpe_minio_ci_password \
+            cgr.dev/chainguard/minio@sha256:a297e7c5e7f9f28dc7915cccf952f9a0acda26a1e22f667a502b1c751eee7096 server /data
+          for i in $(seq 1 30); do
+            if curl -sf http://127.0.0.1:9000/minio/health/live; then
+              exit 0
+            fi
+            sleep 1
+          done
+          docker logs icpe-ci-minio
+          exit 1
+
+      - name: Run pytest suite against isolated PostgreSQL and MinIO
+        working-directory: backend
+        run: uv run pytest -v
+
+      - name: Stop isolated MinIO CI service
+        if: always()
+        run: docker rm -f icpe-ci-minio || true
