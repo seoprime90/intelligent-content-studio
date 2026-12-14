@@ -1,0 +1,36 @@
+name: SEI Runner Smoke Test
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: sei-runner-smoke
+  cancel-in-progress: false
+
+jobs:
+  smoke:
+    name: Verify ephemeral SEI runner
+    runs-on:
+      - self-hosted
+      - linux
+      - x64
+      - sei-ephemeral
+    timeout-minutes: 5
+    steps:
+      - name: Verify runner identity and isolated workspace
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "SEI runner smoke test: started"
+          echo "Runner name: ${RUNNER_NAME}"
+          echo "Runner OS: ${RUNNER_OS}"
+          echo "Runner architecture: ${RUNNER_ARCH}"
+          echo "Workspace: ${GITHUB_WORKSPACE}"
+          echo "Runner temp: ${RUNNER_TEMP}"
+          id
+          uname -srm
+          test -d "${RUNNER_TEMP}"
+          df -h "${RUNNER_TEMP}"
+          echo "SEI runner smoke test: PASSED"
