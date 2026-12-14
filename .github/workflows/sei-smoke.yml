@@ -1,6 +1,9 @@
 name: SEI Runner Smoke Test
 
 on:
+  push:
+    branches:
+      - test/sei-runner-smoke
   workflow_dispatch:
 
 permissions: {}
