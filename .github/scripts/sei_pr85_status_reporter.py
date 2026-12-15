@@ -404,9 +404,7 @@ def _validate_workflow_integrity(
             f"Validation {kind} workflow must run on [self-hosted, linux, x64, sei-ephemeral]",
         )
 
-    required_cmds = (
-        _BACKEND_REQUIRED_COMMANDS if kind == "backend" else _FRONTEND_REQUIRED_COMMANDS
-    )
+    required_cmds = _BACKEND_REQUIRED_COMMANDS if kind == "backend" else _FRONTEND_REQUIRED_COMMANDS
     for cmd in required_cmds:
         if cmd not in active_text:
             return False, f"Validation {kind} workflow is missing required check {cmd!r}"
