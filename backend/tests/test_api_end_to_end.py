@@ -23,6 +23,41 @@ async def test_end_to_end_site_config_secret_redaction_and_sync(api_client: Asyn
     # 2. Configure WordPress integration (mock WP site) & verify password is NEVER returned
     base = "https://e2e-wp.example"
     with respx.mock(assert_all_called=False) as mock:
+        # WordPress capability discovery runs during integration setup.
+        mock.get(f"{base}/wp-json/").mock(
+            return_value=httpx.Response(200, json={"namespaces": ["wp/v2"], "routes": {}})
+        )
+        mock.get(f"{base}/wp-json/wp/v2/types?context=edit").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "post": {
+                        "name": "Posts",
+                        "rest_base": "posts",
+                        "supports": {"editor": True},
+                    }
+                },
+            )
+        )
+        mock.get(f"{base}/wp-json/wp/v2/categories?per_page=100").mock(
+            return_value=httpx.Response(200, json=[])
+        )
+        mock.get(f"{base}/wp-json/wp/v2/tags?per_page=100").mock(
+            return_value=httpx.Response(200, json=[])
+        )
+        mock.get(f"{base}/wp-json/wp/v2/users/me?context=edit").mock(
+            return_value=httpx.Response(200, json={"capabilities": {"upload_files": True}})
+        )
+        mock.options(f"{base}/wp-json/wp/v2/posts").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "schema": {
+                        "properties": {"meta": {"properties": {"rank_math_focus_keyword": {}}}}
+                    }
+                },
+            )
+        )
         mock.get(f"{base}/wp-json/wp/v2/users/me").mock(
             return_value=httpx.Response(200, json={"name": "editor"})
         )
