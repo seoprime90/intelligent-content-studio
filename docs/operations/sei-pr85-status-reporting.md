@@ -1,0 +1,69 @@
+# SEI PR #85 Commit Status Reporting
+
+This document describes the `workflow_run`-based status reporter implemented in
+[`.github/workflows/sei-pr85-status-reporter.yml`](../../.github/workflows/sei-pr85-status-reporter.yml)
+and
+[`.github/scripts/sei_pr85_status_reporter.py`](../../.github/scripts/sei_pr85_status_reporter.py).
+
+## Purpose
+
+PR #85 (`fix/gsc-seo-rankmath-integrations` -> `main`) is validated on the ephemeral
+SEI self-hosted runner (`[self-hosted, linux, x64, sei-ephemeral]`) via push-only
+workflows (`SEI PR85 Backend Validation` and `SEI PR85 Frontend Validation`) on the
+dedicated validation branch `infra/sei-pr85-validation`. Because those workflows run
+on `infra/sei-pr85-validation` rather than directly on `pull_request` events, their
+results are not automatically attached to PR #85's head commit.
+
+The reporter bridges completed `SEI PR85 Backend Validation` and
+`SEI PR85 Frontend Validation` runs to GitHub commit statuses on PR #85's current
+head SHA using three contexts:
+
+- `SEI / PR85 Backend`
+- `SEI / PR85 Frontend`
+- `SEI / PR85 Validation` (combined gate)
+
+## Activation Requirement (`main` Default Branch)
+
+GitHub Actions `workflow_run` workflows only execute once the workflow definition is
+present on the repository's default branch (`main`). Until this implementation is
+merged to `main` and a validation run completes on `infra/sei-pr85-validation`,
+GitHub will not automatically trigger `SEI PR85 Status Reporter`.
+
+## Least-Privilege Permission Model
+
+The reporter job uses only `${{ secrets.GITHUB_TOKEN }}` (no Personal Access Token
+or custom repository secret) with explicit minimal permissions:
+
+| Permission | Scope / Reason |
+| --- | --- |
+| `contents: read` | Check out the trusted reporter script from `main`. |
+| `actions: read` | Query workflow runs on `infra/sei-pr85-validation` for the same `head_sha`. |
+| `pull-requests: read` | Verify PR #85 is `open` and read its current `head.sha`. |
+| `statuses: write` | Publish commit statuses onto PR #85's head SHA. |
+
+## Security Assumptions & Provenance Guards
+
+1. **Trusted code execution only:** The `workflow_run` job runs from `main`, checks out
+   only `main`, never checks out `infra/sei-pr85-validation` or PR branch code, and
+   never downloads or parses workflow artifacts.
+2. **Strict allowlists:** Both the workflow YAML `if:` filter and the Python reporter
+   require:
+   - Repository `seoprime90/intelligent-content-studio` (no fork `head_repository`).
+   - Exact workflow name & path pairs (`SEI PR85 Backend Validation` /
+     `.github/workflows/sei-pr85-backend.yml` and `SEI PR85 Frontend Validation` /
+     `.github/workflows/sei-pr85-frontend.yml`).
+   - `event == "push"` and `head_branch == "infra/sei-pr85-validation"`.
+   - PR `#85` is `open`, targets `main`, and originates from
+     `fix/gsc-seo-rankmath-integrations` in the same repository.
+3. **Commit lineage & anti-staleness check:** Uses GitHub's `compare` API between
+   PR #85's current `head.sha` and the validation `head_sha` to require
+   `behind_by == 0` (`status` in `{"identical", "ahead"}`) and verify any changed
+   files between them are limited to `.github/workflows/sei-pr85-backend.yml` and
+   `.github/workflows/sei-pr85-frontend.yml`.
+4. **Fail-closed combined state:** `SEI / PR85 Validation` is marked `success` only
+   when **both** backend and frontend runs exist on the **exact same validation
+   `head_sha`** with `status == "completed"` and `conclusion == "success"`. Any
+   non-success conclusion (`failure`, `cancelled`, `timed_out`, etc.) maps to
+   `failure`; missing or in-progress runs map to `pending`.
+5. **No token/secret exposure:** `GITHUB_TOKEN` is passed via `env:` rather than
+   shell string interpolation, and API error messages redact/omit request headers.
