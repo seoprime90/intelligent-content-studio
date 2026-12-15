@@ -73,6 +73,43 @@ async def test_complete_10_step_e2e_seo_workflow_with_mocked_externals(
     base = "https://mount-test.example"
     prop = "sc-domain:mount-test.example"
     with respx.mock(assert_all_called=False) as mock:
+        # WordPress capability discovery runs during integration setup.
+        mock.get(f"{base}/wp-json/").mock(
+            return_value=httpx.Response(200, json={"namespaces": ["wp/v2"], "routes": {}})
+        )
+        mock.get(f"{base}/wp-json/wp/v2/types?context=edit").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "post": {
+                        "name": "Posts",
+                        "rest_base": "posts",
+                        "supports": {"editor": True},
+                    }
+                },
+            )
+        )
+        mock.get(f"{base}/wp-json/wp/v2/categories?per_page=100").mock(
+            return_value=httpx.Response(200, json=[])
+        )
+        mock.get(f"{base}/wp-json/wp/v2/tags?per_page=100").mock(
+            return_value=httpx.Response(200, json=[])
+        )
+        mock.get(f"{base}/wp-json/wp/v2/users/me?context=edit").mock(
+            return_value=httpx.Response(200, json={"capabilities": {"upload_files": True}})
+        )
+        mock.options(f"{base}/wp-json/wp/v2/posts").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "schema": {
+                        "properties": {
+                            "meta": {"properties": {"rank_math_focus_keyword": {}}}
+                        }
+                    }
+                },
+            )
+        )
         # Mock WP auth + paginated posts & pages + Rank Math getHead
         mock.get(f"{base}/wp-json/wp/v2/users/me").mock(
             return_value=httpx.Response(200, json={"name": "wp-reader"})
