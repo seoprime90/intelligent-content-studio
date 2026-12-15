@@ -1,0 +1,73 @@
+name: SEI PR87 Validation
+
+# Temporary push-only validation workflow for PR #87 (`687f926e800a4ae55810fe61acdb859499d613f6`).
+# Never trigger on pull_request and never expose secrets, PATs, or Docker sockets.
+on:
+  push:
+    branches:
+      - infra/sei-pr87-validation
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sei-pr87-validation-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  validate-pr87:
+    name: PR #87 checks on ephemeral SEI runner
+    runs-on: [self-hosted, linux, x64, sei-ephemeral]
+    timeout-minutes: 15
+    env:
+      ICPE_ENV: test
+      ICPE_AUTH_MODE: dev_header
+      ICPE_CREDENTIAL_ENCRYPTION_KEY: ""
+    steps:
+      - name: Checkout exact PR #87 validation commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Inspect Python and pre-installed tools
+        run: |
+          python3 --version
+          for tool in python3 uv ruff mypy pytest; do
+            if command -v "${tool}" >/dev/null 2>&1; then
+              echo "${tool}: $(command -v "${tool}")"
+            else
+              echo "${tool}: not pre-installed"
+            fi
+          done
+
+      - name: Run PR #87 unit tests with system Python
+        run: python3 -m unittest backend/tests/test_sei_pr85_status_reporter.py -v
+
+      - name: Setup ephemeral uv and Python 3.13 in job workspace
+        uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
+        with:
+          python-version: "3.13"
+
+      - name: Install backend dev dependencies into ephemeral workspace venv
+        working-directory: backend
+        run: uv sync --frozen --dev
+
+      - name: Run Ruff format check
+        working-directory: backend
+        run: |
+          uv run ruff format --check src tests
+          uv run ruff format --check ../.github/scripts/sei_pr85_status_reporter.py
+
+      - name: Run Ruff lint check
+        working-directory: backend
+        run: |
+          uv run ruff check src tests
+          uv run ruff check ../.github/scripts/sei_pr85_status_reporter.py
+
+      - name: Run mypy strict type check
+        working-directory: backend
+        run: |
+          uv run mypy src
+          uv run mypy --strict ../.github/scripts/sei_pr85_status_reporter.py
+
+      - name: Run PR #87 tests via pytest
+        working-directory: backend
+        run: uv run pytest tests/test_sei_pr85_status_reporter.py -v
