@@ -72,6 +72,42 @@ def _make_event(run: dict[str, Any], *, repo: str = _REPO) -> dict[str, Any]:
     }
 
 
+_VALID_BACKEND_YAML = """name: SEI PR85 Backend Validation
+on:
+  push:
+    branches:
+      - infra/sei-pr85-validation
+permissions:
+  contents: read
+jobs:
+  backend:
+    runs-on: [self-hosted, linux, x64, sei-ephemeral]
+    steps:
+      - run: uv run ruff format --check src tests
+      - run: uv run ruff check src tests
+      - run: uv run mypy src
+      - run: uv run alembic upgrade head
+      - run: uv run pytest -v
+"""
+
+_VALID_FRONTEND_YAML = """name: SEI PR85 Frontend Validation
+on:
+  push:
+    branches:
+      - infra/sei-pr85-validation
+permissions:
+  contents: read
+jobs:
+  frontend:
+    runs-on: [self-hosted, linux, x64, sei-ephemeral]
+    steps:
+      - run: bun run lint
+      - run: bunx tsc --noEmit
+      - run: bun run test
+      - run: bun run build
+"""
+
+
 class _FakeGitHubClient:
     def __init__(
         self,
@@ -79,6 +115,7 @@ class _FakeGitHubClient:
         pr: dict[str, Any] | None = None,
         compare: dict[str, Any] | None = None,
         runs: list[dict[str, Any]] | None = None,
+        files: dict[str, tuple[str, str | None]] | None = None,
     ) -> None:
         self.pr = pr or {
             "number": 85,
@@ -94,11 +131,23 @@ class _FakeGitHubClient:
             "status": "ahead",
             "behind_by": 0,
             "files": [
-                {"filename": ".github/workflows/sei-pr85-backend.yml", "status": "added"},
-                {"filename": ".github/workflows/sei-pr85-frontend.yml", "status": "added"},
+                {
+                    "filename": ".github/workflows/sei-pr85-backend.yml",
+                    "status": "added",
+                    "sha": "blob-backend-1",
+                },
+                {
+                    "filename": ".github/workflows/sei-pr85-frontend.yml",
+                    "status": "added",
+                    "sha": "blob-frontend-1",
+                },
             ],
         }
         self.runs = runs or []
+        self.files = files or {
+            ".github/workflows/sei-pr85-backend.yml": (_VALID_BACKEND_YAML, "blob-backend-1"),
+            ".github/workflows/sei-pr85-frontend.yml": (_VALID_FRONTEND_YAML, "blob-frontend-1"),
+        }
         self.published_statuses: list[Any] = []
 
     def get_pull_request(self, pr_number: int) -> dict[str, Any]:
@@ -109,6 +158,10 @@ class _FakeGitHubClient:
         assert base_sha == _PR_HEAD_SHA
         assert head_sha == _VAL_SHA
         return self.compare
+
+    def get_file_content(self, path: str, *, ref: str) -> tuple[str, str | None]:
+        assert ref == _VAL_SHA
+        return self.files[path]
 
     def list_workflow_runs(self, *, branch: str, head_sha: str) -> list[dict[str, Any]]:
         return [
@@ -471,6 +524,67 @@ class SeiPr85StatusReporterTests(unittest.TestCase):
         self.assertEqual(by_ctx_pending[STATUS_CONTEXT_BACKEND].state, "success")
         self.assertEqual(by_ctx_pending[STATUS_CONTEXT_FRONTEND].state, "pending")
         self.assertEqual(by_ctx_pending[STATUS_CONTEXT_COMBINED].state, "pending")
+
+    def test_rejects_tampered_or_weakened_validation_workflows(self) -> None:
+        backend_run = _make_run(
+            run_id=601,
+            name="SEI PR85 Backend Validation",
+            path=".github/workflows/sei-pr85-backend.yml",
+        )
+        tampered_backends = [
+            _VALID_BACKEND_YAML.replace("uv run pytest -v", "echo ok # uv run pytest -v"),
+            _VALID_BACKEND_YAML.replace(
+                "[self-hosted, linux, x64, sei-ephemeral]",
+                "ubuntu-latest",
+            ),
+            _VALID_BACKEND_YAML.replace("push:", "pull_request:\n  push:"),
+            _VALID_BACKEND_YAML.replace("contents: read", "contents: read\n  statuses: write"),
+            _VALID_BACKEND_YAML + "\n      - run: ls /var/run/docker.sock\n",
+        ]
+        for bad_yaml in tampered_backends:
+            client = _FakeGitHubClient(
+                runs=[backend_run],
+                files={
+                    ".github/workflows/sei-pr85-backend.yml": (bad_yaml, "blob-backend-1"),
+                    ".github/workflows/sei-pr85-frontend.yml": (
+                        _VALID_FRONTEND_YAML,
+                        "blob-frontend-1",
+                    ),
+                },
+            )
+            res = evaluate_and_report(_make_event(backend_run), client)
+            self.assertFalse(res.published)
+            self.assertEqual(client.published_statuses, [])
+
+        # Tampered frontend workflow (missing build check) must also fail closed.
+        bad_fe_client = _FakeGitHubClient(
+            runs=[backend_run],
+            files={
+                ".github/workflows/sei-pr85-backend.yml": (_VALID_BACKEND_YAML, "blob-backend-1"),
+                ".github/workflows/sei-pr85-frontend.yml": (
+                    _VALID_FRONTEND_YAML.replace("bun run build", "echo skipped"),
+                    "blob-frontend-1",
+                ),
+            },
+        )
+        res_fe = evaluate_and_report(_make_event(backend_run), bad_fe_client)
+        self.assertFalse(res_fe.published)
+        self.assertEqual(bad_fe_client.published_statuses, [])
+
+        # Blob SHA mismatch between compare and contents API must fail closed.
+        sha_mismatch_client = _FakeGitHubClient(
+            runs=[backend_run],
+            files={
+                ".github/workflows/sei-pr85-backend.yml": (_VALID_BACKEND_YAML, "blob-tampered"),
+                ".github/workflows/sei-pr85-frontend.yml": (
+                    _VALID_FRONTEND_YAML,
+                    "blob-frontend-1",
+                ),
+            },
+        )
+        res_sha = evaluate_and_report(_make_event(backend_run), sha_mismatch_client)
+        self.assertFalse(res_sha.published)
+        self.assertEqual(sha_mismatch_client.published_statuses, [])
 
     def test_http_errors_never_leak_token(self) -> None:
         secret_token = "ghs_super_secret_token_never_log"

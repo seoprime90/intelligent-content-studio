@@ -8,6 +8,7 @@ current head SHA without checking out or trusting PR/validation branch code.
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import re
@@ -71,6 +72,8 @@ class GitHubApiClient(Protocol):
     def get_pull_request(self, pr_number: int) -> dict[str, Any]: ...
 
     def compare_commits(self, base_sha: str, head_sha: str) -> dict[str, Any]: ...
+
+    def get_file_content(self, path: str, *, ref: str) -> tuple[str, str | None]: ...
 
     def list_workflow_runs(self, *, branch: str, head_sha: str) -> list[dict[str, Any]]: ...
 
@@ -139,6 +142,19 @@ class UrllibGitHubClient:
         if not isinstance(data, dict):
             raise RuntimeError("Unexpected compare payload type from GitHub API")
         return data
+
+    def get_file_content(self, path: str, *, ref: str) -> tuple[str, str | None]:
+        encoded_path = urllib.parse.quote(path, safe="/")
+        encoded_ref = urllib.parse.quote(ref, safe="")
+        api_path = f"/repos/{self._repo}/contents/{encoded_path}?ref={encoded_ref}"
+        data = self._request("GET", api_path)
+        if not isinstance(data, dict) or data.get("type") != "file":
+            raise RuntimeError(f"Unexpected contents payload for {path!r}")
+        if data.get("encoding") != "base64" or not isinstance(data.get("content"), str):
+            raise RuntimeError(f"Unsupported contents encoding for {path!r}")
+        decoded = base64.b64decode(data["content"]).decode("utf-8")
+        blob_sha = data.get("sha")
+        return decoded, blob_sha if isinstance(blob_sha, str) else None
 
     def list_workflow_runs(self, *, branch: str, head_sha: str) -> list[dict[str, Any]]:
         query = urllib.parse.urlencode(
@@ -311,6 +327,123 @@ def _compare_covers_pr_head(
     return True, "ok"
 
 
+_BACKEND_REQUIRED_COMMANDS = (
+    "uv run ruff format --check",
+    "uv run ruff check",
+    "uv run mypy",
+    "uv run alembic upgrade head",
+    "uv run pytest",
+)
+_FRONTEND_REQUIRED_COMMANDS = (
+    "bun run lint",
+    "bunx tsc --noEmit",
+    "bun run test",
+    "bun run build",
+)
+_FORBIDDEN_WORKFLOW_MARKERS = (
+    "pull_request:",
+    "pull_request_target:",
+    "workflow_dispatch:",
+    "schedule:",
+    "write-all",
+    "docker.sock",
+    "privileged: true",
+)
+
+
+def _strip_yaml_comments(content: str) -> str:
+    kept: list[str] = []
+    for raw_line in content.splitlines():
+        without_comment = raw_line.split("#", 1)[0].rstrip()
+        if not without_comment.strip():
+            continue
+        kept.append(without_comment)
+    return "\n".join(kept)
+
+
+def _validate_workflow_integrity(
+    content: str,
+    *,
+    kind: Literal["backend", "frontend"],
+    config: ReporterConfig,
+) -> tuple[bool, str]:
+    """Fail-closed check that validation workflows remain push-only, isolated, and intact."""
+    active_text = _strip_yaml_comments(content)
+    if not active_text:
+        return False, f"Validation {kind} workflow content is empty"
+
+    expected_name = (
+        config.backend_workflow_name if kind == "backend" else config.frontend_workflow_name
+    )
+    normalized_lines = [line.strip() for line in active_text.splitlines()]
+    if f"name: {expected_name}" not in normalized_lines:
+        return False, f"Validation {kind} workflow missing expected name {expected_name!r}"
+
+    lowered = active_text.lower()
+    for marker in _FORBIDDEN_WORKFLOW_MARKERS:
+        if marker in lowered:
+            return False, f"Validation {kind} workflow contains forbidden directive {marker!r}"
+
+    if ": write" in lowered:
+        return False, f"Validation {kind} workflow grants forbidden write permission"
+
+    if "contents: read" not in normalized_lines:
+        return False, f"Validation {kind} workflow must declare 'contents: read' permission"
+
+    if "push:" not in normalized_lines or f"- {config.validation_branch}" not in normalized_lines:
+        msg = f"Validation {kind} workflow must restrict push to {config.validation_branch!r}"
+        return False, msg
+
+    runs_on_ok = any(
+        " ".join(line.split()) == "runs-on: [self-hosted, linux, x64, sei-ephemeral]"
+        for line in normalized_lines
+    )
+    if not runs_on_ok:
+        return (
+            False,
+            f"Validation {kind} workflow must run on [self-hosted, linux, x64, sei-ephemeral]",
+        )
+
+    required_cmds = (
+        _BACKEND_REQUIRED_COMMANDS if kind == "backend" else _FRONTEND_REQUIRED_COMMANDS
+    )
+    for cmd in required_cmds:
+        if cmd not in active_text:
+            return False, f"Validation {kind} workflow is missing required check {cmd!r}"
+
+    return True, "ok"
+
+
+def _verify_validation_workflows(
+    client: GitHubApiClient,
+    *,
+    compare: dict[str, Any],
+    validation_sha: str,
+    config: ReporterConfig,
+) -> tuple[bool, str]:
+    compare_blob_shas: dict[str, str] = {}
+    for entry in compare.get("files") or []:
+        if isinstance(entry, dict):
+            fn = entry.get("filename")
+            blob_sha = entry.get("sha")
+            if isinstance(fn, str) and isinstance(blob_sha, str) and blob_sha:
+                compare_blob_shas[fn] = blob_sha
+
+    targets: tuple[tuple[Literal["backend", "frontend"], str], ...] = (
+        ("backend", config.backend_workflow_path),
+        ("frontend", config.frontend_workflow_path),
+    )
+    for kind, path in targets:
+        content, fetched_sha = client.get_file_content(path, ref=validation_sha)
+        expected_sha = compare_blob_shas.get(path)
+        if expected_sha is not None and fetched_sha != expected_sha:
+            return False, f"Blob SHA mismatch for workflow {path!r}"
+        ok, reason = _validate_workflow_integrity(content, kind=kind, config=config)
+        if not ok:
+            return False, reason
+    return True, "ok"
+
+
 def evaluate_and_report(
     event_payload: dict[str, Any],
     client: GitHubApiClient,
@@ -445,6 +578,20 @@ def evaluate_and_report(
         return ReportOutcome(
             published=False,
             reason=compare_reason,
+            pr_head_sha=pr_head_sha,
+            validation_sha=validation_sha,
+        )
+
+    workflows_ok, workflow_reason = _verify_validation_workflows(
+        client,
+        compare=compare,
+        validation_sha=validation_sha,
+        config=cfg,
+    )
+    if not workflows_ok:
+        return ReportOutcome(
+            published=False,
+            reason=workflow_reason,
             pr_head_sha=pr_head_sha,
             validation_sha=validation_sha,
         )
