@@ -103,9 +103,7 @@ async def test_complete_10_step_e2e_seo_workflow_with_mocked_externals(
                 200,
                 json={
                     "schema": {
-                        "properties": {
-                            "meta": {"properties": {"rank_math_focus_keyword": {}}}
-                        }
+                        "properties": {"meta": {"properties": {"rank_math_focus_keyword": {}}}}
                     }
                 },
             )

@@ -53,9 +53,7 @@ async def test_end_to_end_site_config_secret_redaction_and_sync(api_client: Asyn
                 200,
                 json={
                     "schema": {
-                        "properties": {
-                            "meta": {"properties": {"rank_math_focus_keyword": {}}}
-                        }
+                        "properties": {"meta": {"properties": {"rank_math_focus_keyword": {}}}}
                     }
                 },
             )
