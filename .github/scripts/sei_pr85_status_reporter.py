@@ -478,8 +478,7 @@ def evaluate_and_report(
             context=STATUS_CONTEXT_BACKEND,
             state=backend_state,
             description=(
-                f"Backend validation {backend_state} on {short_val} "
-                f"(run {backend_run.get('id')})"
+                f"Backend validation {backend_state} on {short_val} (run {backend_run.get('id')})"
                 if backend_run is not None
                 else f"Waiting for SEI backend validation on {short_val}"
             ),
