@@ -172,19 +172,27 @@ def _is_valid_sha(value: Any) -> bool:
     return isinstance(value, str) and bool(_HEX_SHA_RE.match(value))
 
 
+def _repo_full_name(container: dict[str, Any], key: str) -> str | None:
+    repo_obj = container.get(key)
+    if not isinstance(repo_obj, dict):
+        return None
+    full_name = repo_obj.get("full_name")
+    if not isinstance(full_name, str) or not full_name.strip():
+        return None
+    return full_name
+
+
 def _workflow_kind(
     *,
     name: Any,
     path: Any,
     config: ReporterConfig,
 ) -> Literal["backend", "frontend"] | None:
-    if name == config.backend_workflow_name:
-        if path is not None and path != config.backend_workflow_path:
-            return None
+    if not isinstance(path, str) or not path:
+        return None
+    if name == config.backend_workflow_name and path == config.backend_workflow_path:
         return "backend"
-    if name == config.frontend_workflow_name:
-        if path is not None and path != config.frontend_workflow_path:
-            return None
+    if name == config.frontend_workflow_name and path == config.frontend_workflow_path:
         return "frontend"
     return None
 
@@ -215,11 +223,9 @@ def _select_latest_run(
             continue
         if run.get("head_sha") != validation_sha:
             continue
-        run_repo = run.get("repository", {}).get("full_name")
-        if run_repo is not None and run_repo != config.expected_repo:
+        if _repo_full_name(run, "repository") != config.expected_repo:
             continue
-        head_repo = run.get("head_repository", {}).get("full_name")
-        if head_repo is not None and head_repo != config.expected_repo:
+        if _repo_full_name(run, "head_repository") != config.expected_repo:
             continue
         if _workflow_kind(name=run.get("name"), path=run.get("path"), config=config) != kind:
             continue
@@ -259,7 +265,12 @@ def _compare_covers_pr_head(
 ) -> tuple[bool, str]:
     status = compare.get("status")
     behind_by = compare.get("behind_by")
-    if status not in ("identical", "ahead") or behind_by != 0:
+    if (
+        status != "ahead"
+        or isinstance(behind_by, bool)
+        or not isinstance(behind_by, int)
+        or behind_by != 0
+    ):
         return (
             False,
             f"Validation commit is stale or diverged from PR head (status={status!r}, "
@@ -267,18 +278,36 @@ def _compare_covers_pr_head(
         )
 
     files = compare.get("files")
-    if isinstance(files, list):
-        allowed_diff_paths = {config.backend_workflow_path, config.frontend_workflow_path}
-        unexpected = [
-            f.get("filename")
-            for f in files
-            if isinstance(f, dict) and f.get("filename") not in allowed_diff_paths
-        ]
-        if unexpected:
+    if not isinstance(files, list) or not files:
+        return (
+            False,
+            "Compare API response is missing or has empty 'files' data",
+        )
+
+    expected_paths = {config.backend_workflow_path, config.frontend_workflow_path}
+    seen_paths: set[str] = set()
+    for entry in files:
+        if not isinstance(entry, dict):
+            return False, "Compare API 'files' contains a malformed non-dict entry"
+        filename = entry.get("filename")
+        file_status = entry.get("status")
+        if not isinstance(filename, str) or not filename.strip():
+            return False, "Compare API 'files' entry is missing a valid 'filename'"
+        if file_status not in ("added", "modified"):
             return (
                 False,
-                f"Validation commit differs from PR head outside SEI workflows: {unexpected!r}",
+                f"Compare API 'files' entry {filename!r} has invalid status {file_status!r}",
             )
+        if filename in seen_paths:
+            return False, f"Compare API 'files' contains duplicate entry {filename!r}"
+        seen_paths.add(filename)
+
+    if seen_paths != expected_paths:
+        return (
+            False,
+            "Validation commit diff must contain exactly the two SEI workflow files "
+            f"(got {sorted(seen_paths)!r})",
+        )
     return True, "ok"
 
 
@@ -290,21 +319,28 @@ def evaluate_and_report(
     """Validate event provenance and publish SEI commit statuses onto PR #85's head SHA."""
     cfg = config or ReporterConfig()
 
-    repo_full = (event_payload.get("repository") or {}).get("full_name")
+    repo_full = _repo_full_name(event_payload, "repository")
     if repo_full != cfg.expected_repo:
         return ReportOutcome(
             published=False,
-            reason=f"Rejected unexpected repository: {repo_full!r}",
+            reason=f"Rejected unexpected or missing repository: {repo_full!r}",
         )
 
     trigger_run = event_payload.get("workflow_run")
     if not isinstance(trigger_run, dict):
         return ReportOutcome(published=False, reason="Missing workflow_run payload")
 
-    workflow_obj = event_payload.get("workflow") or {}
-    trigger_path = trigger_run.get("path") or (
-        workflow_obj.get("path") if isinstance(workflow_obj, dict) else None
-    )
+    raw_workflow = event_payload.get("workflow")
+    if raw_workflow is not None and not isinstance(raw_workflow, dict):
+        return ReportOutcome(published=False, reason="Malformed workflow payload")
+    run_path = trigger_run.get("path")
+    wf_path = raw_workflow.get("path") if isinstance(raw_workflow, dict) else None
+    if run_path is not None and wf_path is not None and run_path != wf_path:
+        return ReportOutcome(
+            published=False,
+            reason=f"Workflow path mismatch between workflow_run and workflow: {run_path!r}",
+        )
+    trigger_path = run_path if run_path is not None else wf_path
     trigger_kind = _workflow_kind(
         name=trigger_run.get("name"),
         path=trigger_path,
@@ -313,21 +349,24 @@ def evaluate_and_report(
     if trigger_kind is None:
         return ReportOutcome(
             published=False,
-            reason=f"Rejected unexpected workflow: {trigger_run.get('name')!r}",
+            reason=(
+                "Rejected missing or unexpected workflow/path: "
+                f"name={trigger_run.get('name')!r}, path={trigger_path!r}"
+            ),
         )
 
-    trigger_repo = (trigger_run.get("repository") or {}).get("full_name")
-    if trigger_repo is not None and trigger_repo != cfg.expected_repo:
+    trigger_repo = _repo_full_name(trigger_run, "repository")
+    if trigger_repo != cfg.expected_repo:
         return ReportOutcome(
             published=False,
-            reason=f"Rejected workflow_run repository mismatch: {trigger_repo!r}",
+            reason=f"Rejected missing or mismatched workflow_run repository: {trigger_repo!r}",
         )
 
-    head_repo = (trigger_run.get("head_repository") or {}).get("full_name")
-    if head_repo is not None and head_repo != cfg.expected_repo:
+    head_repo = _repo_full_name(trigger_run, "head_repository")
+    if head_repo != cfg.expected_repo:
         return ReportOutcome(
             published=False,
-            reason=f"Rejected fork/unexpected head repository: {head_repo!r}",
+            reason=f"Rejected missing or unexpected head_repository: {head_repo!r}",
         )
 
     if trigger_run.get("event") != "push":
@@ -362,14 +401,19 @@ def evaluate_and_report(
             reason=f"PR #{cfg.pr_number} is not open (state={pr.get('state')!r})",
         )
 
-    pr_head = pr.get("head") or {}
-    pr_base = pr.get("base") or {}
+    pr_head = pr.get("head")
+    pr_base = pr.get("base")
+    if not isinstance(pr_head, dict) or not isinstance(pr_base, dict):
+        return ReportOutcome(
+            published=False,
+            reason=f"PR #{cfg.pr_number} is missing head or base metadata",
+        )
     if pr_head.get("ref") != cfg.pr_head_branch:
         return ReportOutcome(
             published=False,
             reason=f"PR #{cfg.pr_number} head branch mismatch: {pr_head.get('ref')!r}",
         )
-    pr_head_repo = (pr_head.get("repo") or {}).get("full_name")
+    pr_head_repo = _repo_full_name(pr_head, "repo")
     if pr_head_repo != cfg.expected_repo:
         return ReportOutcome(
             published=False,
@@ -379,6 +423,12 @@ def evaluate_and_report(
         return ReportOutcome(
             published=False,
             reason=f"PR #{cfg.pr_number} base branch mismatch: {pr_base.get('ref')!r}",
+        )
+    pr_base_repo = _repo_full_name(pr_base, "repo")
+    if pr_base_repo != cfg.expected_repo:
+        return ReportOutcome(
+            published=False,
+            reason=f"PR #{cfg.pr_number} base repository mismatch: {pr_base_repo!r}",
         )
 
     pr_head_sha = pr_head.get("sha")

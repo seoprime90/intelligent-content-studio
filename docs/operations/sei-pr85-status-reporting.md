@@ -47,19 +47,22 @@ or custom repository secret) with explicit minimal permissions:
    only `main`, never checks out `infra/sei-pr85-validation` or PR branch code, and
    never downloads or parses workflow artifacts.
 2. **Strict allowlists:** Both the workflow YAML `if:` filter and the Python reporter
-   require:
-   - Repository `seoprime90/intelligent-content-studio` (no fork `head_repository`).
-   - Exact workflow name & path pairs (`SEI PR85 Backend Validation` /
+   require (fail-closed on missing or mismatched fields):
+   - Repository `seoprime90/intelligent-content-studio` across `event.repository`,
+     `workflow_run.repository`, `workflow_run.head_repository`, and PR `head.repo` /
+     `base.repo` (missing identity fields or forks are rejected).
+   - Exact workflow name & non-empty path pairs (`SEI PR85 Backend Validation` /
      `.github/workflows/sei-pr85-backend.yml` and `SEI PR85 Frontend Validation` /
-     `.github/workflows/sei-pr85-frontend.yml`).
+     `.github/workflows/sei-pr85-frontend.yml`); missing or spoofed paths are rejected.
    - `event == "push"` and `head_branch == "infra/sei-pr85-validation"`.
    - PR `#85` is `open`, targets `main`, and originates from
      `fix/gsc-seo-rankmath-integrations` in the same repository.
 3. **Commit lineage & anti-staleness check:** Uses GitHub's `compare` API between
    PR #85's current `head.sha` and the validation `head_sha` to require
-   `behind_by == 0` (`status` in `{"identical", "ahead"}`) and verify any changed
-   files between them are limited to `.github/workflows/sei-pr85-backend.yml` and
-   `.github/workflows/sei-pr85-frontend.yml`.
+   `status == "ahead"`, `behind_by == 0`, and non-empty valid `files` data whose
+   changed files match **exactly** `.github/workflows/sei-pr85-backend.yml` and
+   `.github/workflows/sei-pr85-frontend.yml` (`added` or `modified`) with no extra,
+   missing, or malformed entries.
 4. **Fail-closed combined state:** `SEI / PR85 Validation` is marked `success` only
    when **both** backend and frontend runs exist on the **exact same validation
    `head_sha`** with `status == "completed"` and `conclusion == "success"`. Any

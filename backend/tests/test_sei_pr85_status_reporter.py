@@ -88,14 +88,14 @@ class _FakeGitHubClient:
                 "sha": _PR_HEAD_SHA,
                 "repo": {"full_name": _REPO},
             },
-            "base": {"ref": "main"},
+            "base": {"ref": "main", "repo": {"full_name": _REPO}},
         }
         self.compare = compare or {
             "status": "ahead",
             "behind_by": 0,
             "files": [
-                {"filename": ".github/workflows/sei-pr85-backend.yml"},
-                {"filename": ".github/workflows/sei-pr85-frontend.yml"},
+                {"filename": ".github/workflows/sei-pr85-backend.yml", "status": "added"},
+                {"filename": ".github/workflows/sei-pr85-frontend.yml", "status": "added"},
             ],
         }
         self.runs = runs or []
@@ -156,7 +156,7 @@ class SeiPr85StatusReporterTests(unittest.TestCase):
         )
         self.assertEqual(by_ctx[STATUS_CONTEXT_COMBINED].state, "success")
 
-    def test_rejects_invalid_workflow_name_and_spoofed_path(self) -> None:
+    def test_rejects_invalid_workflow_name_and_missing_or_spoofed_path(self) -> None:
         invalid_name_run = _make_run(
             run_id=101,
             name="Arbitrary Workflow",
@@ -177,7 +177,47 @@ class SeiPr85StatusReporterTests(unittest.TestCase):
         self.assertFalse(res_b.published)
         self.assertEqual(client_b.published_statuses, [])
 
-    def test_rejects_wrong_branch_event_and_repository(self) -> None:
+        # Missing workflow path in both workflow_run and workflow must fail closed.
+        missing_path_run = _make_run(
+            run_id=103,
+            name="SEI PR85 Backend Validation",
+            path="",
+        )
+        missing_path_run.pop("path")
+        missing_path_event = _make_event(
+            _make_run(
+                run_id=103,
+                name="SEI PR85 Backend Validation",
+                path=".github/workflows/sei-pr85-backend.yml",
+            )
+        )
+        missing_path_event["workflow_run"] = missing_path_run
+        missing_path_event["workflow"] = {"name": "SEI PR85 Backend Validation"}
+        client_c = _FakeGitHubClient()
+        res_c = evaluate_and_report(missing_path_event, client_c)
+        self.assertFalse(res_c.published)
+        self.assertEqual(client_c.published_statuses, [])
+
+        # Listed sibling run missing path must be ignored (pending, never success).
+        ok_backend = _make_run(
+            run_id=104,
+            name="SEI PR85 Backend Validation",
+            path=".github/workflows/sei-pr85-backend.yml",
+        )
+        frontend_no_path = _make_run(
+            run_id=105,
+            name="SEI PR85 Frontend Validation",
+            path="",
+        )
+        frontend_no_path.pop("path")
+        client_d = _FakeGitHubClient(runs=[ok_backend, frontend_no_path])
+        res_d = evaluate_and_report(_make_event(ok_backend), client_d)
+        self.assertTrue(res_d.published)
+        by_ctx = {s.context: s for s in client_d.published_statuses}
+        self.assertEqual(by_ctx[STATUS_CONTEXT_FRONTEND].state, "pending")
+        self.assertEqual(by_ctx[STATUS_CONTEXT_COMBINED].state, "pending")
+
+    def test_rejects_missing_or_wrong_repository_identity_branch_and_event(self) -> None:
         wrong_branch = _make_run(
             run_id=201,
             name="SEI PR85 Backend Validation",
@@ -212,6 +252,46 @@ class SeiPr85StatusReporterTests(unittest.TestCase):
         res_d = evaluate_and_report(_make_event(wrong_repo_run, repo="evil/fork-repo"), client_d)
         self.assertFalse(res_d.published)
         self.assertEqual(client_d.published_statuses, [])
+
+        # Missing workflow_run.repository or workflow_run.head_repository must fail closed.
+        missing_run_repo = _make_run(
+            run_id=204,
+            name="SEI PR85 Backend Validation",
+            path=".github/workflows/sei-pr85-backend.yml",
+        )
+        missing_run_repo.pop("repository")
+        client_e = _FakeGitHubClient()
+        self.assertFalse(evaluate_and_report(_make_event(missing_run_repo), client_e).published)
+        self.assertEqual(client_e.published_statuses, [])
+
+        missing_head_repo = _make_run(
+            run_id=205,
+            name="SEI PR85 Backend Validation",
+            path=".github/workflows/sei-pr85-backend.yml",
+        )
+        missing_head_repo.pop("head_repository")
+        client_f = _FakeGitHubClient()
+        self.assertFalse(evaluate_and_report(_make_event(missing_head_repo), client_f).published)
+        self.assertEqual(client_f.published_statuses, [])
+
+        # Listed sibling run missing repository identity must be rejected (pending, never success).
+        valid_backend = _make_run(
+            run_id=206,
+            name="SEI PR85 Backend Validation",
+            path=".github/workflows/sei-pr85-backend.yml",
+        )
+        frontend_no_head_repo = _make_run(
+            run_id=207,
+            name="SEI PR85 Frontend Validation",
+            path=".github/workflows/sei-pr85-frontend.yml",
+        )
+        frontend_no_head_repo.pop("head_repository")
+        client_g = _FakeGitHubClient(runs=[valid_backend, frontend_no_head_repo])
+        res_g = evaluate_and_report(_make_event(valid_backend), client_g)
+        self.assertTrue(res_g.published)
+        by_ctx_g = {s.context: s for s in client_g.published_statuses}
+        self.assertEqual(by_ctx_g[STATUS_CONTEXT_FRONTEND].state, "pending")
+        self.assertEqual(by_ctx_g[STATUS_CONTEXT_COMBINED].state, "pending")
 
     def test_mismatched_validation_commits_never_publish_combined_success(self) -> None:
         backend_run = _make_run(
@@ -250,12 +330,52 @@ class SeiPr85StatusReporterTests(unittest.TestCase):
             compare={
                 "status": "ahead",
                 "behind_by": 0,
-                "files": [{"filename": "backend/src/icpe/main.py"}],
+                "files": [
+                    {"filename": ".github/workflows/sei-pr85-backend.yml", "status": "added"},
+                    {"filename": ".github/workflows/sei-pr85-frontend.yml", "status": "added"},
+                    {"filename": "backend/src/icpe/main.py", "status": "modified"},
+                ],
             },
         )
         res_c = evaluate_and_report(_make_event(backend_run), client_c)
         self.assertFalse(res_c.published)
         self.assertEqual(client_c.published_statuses, [])
+
+        # Missing, malformed, or incomplete compare API files must fail closed.
+        invalid_compares: list[dict[str, Any]] = [
+            {"status": "ahead", "behind_by": 0},
+            {"status": "ahead", "behind_by": 0, "files": []},
+            {"status": "ahead", "behind_by": 0, "files": "not-a-list"},
+            {"status": "ahead", "behind_by": 0, "files": ["bad-entry"]},
+            {
+                "status": "ahead",
+                "behind_by": 0,
+                "files": [
+                    {"filename": ".github/workflows/sei-pr85-backend.yml", "status": "added"},
+                ],
+            },
+            {
+                "status": "ahead",
+                "behind_by": 0,
+                "files": [
+                    {"filename": ".github/workflows/sei-pr85-backend.yml", "status": "added"},
+                    {"filename": ".github/workflows/sei-pr85-backend.yml", "status": "added"},
+                ],
+            },
+            {
+                "status": "ahead",
+                "behind_by": 0,
+                "files": [
+                    {"filename": ".github/workflows/sei-pr85-backend.yml", "status": "removed"},
+                    {"filename": ".github/workflows/sei-pr85-frontend.yml", "status": "added"},
+                ],
+            },
+        ]
+        for bad_compare in invalid_compares:
+            bad_client = _FakeGitHubClient(runs=[backend_run], compare=bad_compare)
+            res_bad = evaluate_and_report(_make_event(backend_run), bad_client)
+            self.assertFalse(res_bad.published, f"Expected rejection for {bad_compare!r}")
+            self.assertEqual(bad_client.published_statuses, [])
 
     def test_rejects_closed_or_mismatched_pr(self) -> None:
         backend_run = _make_run(
@@ -272,7 +392,7 @@ class SeiPr85StatusReporterTests(unittest.TestCase):
                     "sha": _PR_HEAD_SHA,
                     "repo": {"full_name": _REPO},
                 },
-                "base": {"ref": "main"},
+                "base": {"ref": "main", "repo": {"full_name": _REPO}},
             }
         )
         res_closed = evaluate_and_report(_make_event(backend_run), closed_pr_client)
@@ -288,7 +408,7 @@ class SeiPr85StatusReporterTests(unittest.TestCase):
                     "sha": _PR_HEAD_SHA,
                     "repo": {"full_name": _REPO},
                 },
-                "base": {"ref": "main"},
+                "base": {"ref": "main", "repo": {"full_name": _REPO}},
             }
         )
         res_wrong = evaluate_and_report(_make_event(backend_run), wrong_branch_pr_client)
