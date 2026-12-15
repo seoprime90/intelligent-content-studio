@@ -351,9 +351,7 @@ def _validate_workflow_integrity(
         return False, f"Validation {kind} workflow content is empty"
 
     expected_sha256 = (
-        config.backend_workflow_sha256
-        if kind == "backend"
-        else config.frontend_workflow_sha256
+        config.backend_workflow_sha256 if kind == "backend" else config.frontend_workflow_sha256
     )
     if not _SHA256_RE.match(expected_sha256):
         return False, f"Configured approved SHA-256 for {kind} workflow is invalid"
