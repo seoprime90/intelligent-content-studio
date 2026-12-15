@@ -23,6 +23,7 @@ STATUS_CONTEXT_BACKEND = _MOD.STATUS_CONTEXT_BACKEND
 STATUS_CONTEXT_COMBINED = _MOD.STATUS_CONTEXT_COMBINED
 STATUS_CONTEXT_FRONTEND = _MOD.STATUS_CONTEXT_FRONTEND
 UrllibGitHubClient = _MOD.UrllibGitHubClient
+_merge_trigger_run = _MOD._merge_trigger_run
 evaluate_and_report = _MOD.evaluate_and_report
 
 _REPO = "seoprime90/intelligent-content-studio"
@@ -307,7 +308,7 @@ class _FakeGitHubClient:
         prs_by_number: dict[int, dict[str, Any]] | None = None,
         open_prs: list[dict[str, Any]] | None = None,
         compare: dict[str, Any] | None = None,
-        runs: list[dict[str, Any]] | None = None,
+        runs: list[Any] | None = None,
         files: dict[str, tuple[str, str | None]] | None = None,
         existing_statuses: dict[str, tuple[str, str, str | None]] | None = None,
     ) -> None:
@@ -350,7 +351,10 @@ class _FakeGitHubClient:
 
     def list_workflow_runs(self, *, branch: str, head_sha: str) -> list[dict[str, Any]]:
         return [
-            r for r in self.runs if r.get("head_branch") == branch and r.get("head_sha") == head_sha
+            r
+            for r in self.runs
+            if not isinstance(r, dict)
+            or (r.get("head_branch") == branch and r.get("head_sha") == head_sha)
         ]
 
     def get_commit_statuses(self, sha: str) -> dict[str, tuple[str, str, str | None]]:
@@ -769,6 +773,158 @@ class SeiPrStatusReporterTests(unittest.TestCase):
             api_client.get_file_content(".github/workflows/sei-backend-ci.yml", ref="main")
         self.assertIn("Invalid contents payload", str(bad_b64_ctx.exception))
         self.assertNotIn(secret_token, str(bad_b64_ctx.exception))
+
+        malformed_runs_payload = b'{"workflow_runs": ["not-a-dict"]}'
+        with (
+            patch("urllib.request.urlopen", return_value=_BadResp(malformed_runs_payload)),
+            self.assertRaises(RuntimeError) as bad_runs_ctx,
+        ):
+            api_client.list_workflow_runs(branch="feat/example-pr", head_sha=_PR99_HEAD_SHA)
+        self.assertIn("Malformed run entry", str(bad_runs_ctx.exception))
+        self.assertNotIn(secret_token, str(bad_runs_ctx.exception))
+
+    def test_rejects_missing_or_non_completed_trigger_run_status(self) -> None:
+        valid_be = _make_run(
+            run_id=7501,
+            name="SEI Backend CI",
+            path=".github/workflows/sei-backend-ci.yml",
+        )
+        valid_fe = _make_run(
+            run_id=7502,
+            name="SEI Frontend CI",
+            path=".github/workflows/sei-frontend-ci.yml",
+        )
+
+        # Missing or None/empty trigger_run.status fails closed.
+        missing_status_run = _make_run(
+            run_id=7503,
+            name="SEI Backend CI",
+            path=".github/workflows/sei-backend-ci.yml",
+        )
+        missing_status_run.pop("status")
+        for bad_trigger in (
+            missing_status_run,
+            dict(valid_be, status=None),
+            dict(valid_be, status=""),
+        ):
+            client = _FakeGitHubClient(runs=[valid_be, valid_fe])
+            res = evaluate_and_report(_make_event(bad_trigger), client)
+            self.assertFalse(res.published)
+            self.assertEqual(client.published_statuses, [])
+
+        # Non-completed trigger_run.status fails closed even when event.action is omitted.
+        for non_completed_status in ("in_progress", "queued", "requested"):
+            trigger = dict(valid_be, status=non_completed_status, conclusion=None)
+            for include_action in (True, False):
+                event = _make_event(trigger)
+                if not include_action:
+                    event.pop("action")
+                client = _FakeGitHubClient(runs=[valid_be, valid_fe])
+                res = evaluate_and_report(event, client)
+                self.assertFalse(res.published)
+                self.assertEqual(client.published_statuses, [])
+            with self.assertRaises(ValueError):
+                _merge_trigger_run(valid_be, trigger)
+
+    def test_rejects_invalid_run_id_run_number_run_attempt_and_malformed_runs(self) -> None:
+        valid_be = _make_run(
+            run_id=7601,
+            name="SEI Backend CI",
+            path=".github/workflows/sei-backend-ci.yml",
+        )
+        valid_fe = _make_run(
+            run_id=7602,
+            name="SEI Frontend CI",
+            path=".github/workflows/sei-frontend-ci.yml",
+        )
+
+        no_id_run = dict(valid_be)
+        no_id_run.pop("id")
+        no_num_run = dict(valid_be)
+        no_num_run.pop("run_number")
+
+        invalid_triggers: list[dict[str, Any]] = [
+            no_id_run,
+            dict(valid_be, id=0),
+            dict(valid_be, id=-1),
+            dict(valid_be, id=True),
+            dict(valid_be, id="7601"),
+            no_num_run,
+            dict(valid_be, run_number=0),
+            dict(valid_be, run_number=-2),
+            dict(valid_be, run_number=False),
+            dict(valid_be, run_number="1"),
+            dict(valid_be, run_attempt=0),
+            dict(valid_be, run_attempt=-1),
+            dict(valid_be, run_attempt=True),
+            dict(valid_be, run_attempt="2"),
+            dict(valid_be, run_attempt=None),
+        ]
+        for bad_trigger in invalid_triggers:
+            client = _FakeGitHubClient(runs=[valid_be, valid_fe])
+            res = evaluate_and_report(_make_event(bad_trigger), client)
+            self.assertFalse(res.published)
+            self.assertEqual(client.published_statuses, [])
+
+        # Listed API responses containing malformed run objects also fail closed.
+        malformed_listed_cases: list[list[Any]] = [
+            ["not-a-dict"],
+            [valid_be, None],
+            [valid_be, dict(valid_fe, id=0)],
+            [valid_be, dict(valid_fe, run_number=0)],
+            [valid_be, dict(valid_fe, run_attempt=0)],
+            [valid_be, dict(valid_fe, status="bogus")],
+            [valid_be, dict(valid_fe, conclusion=123)],
+        ]
+        for bad_runs in malformed_listed_cases:
+            client_bad_api = _FakeGitHubClient(runs=bad_runs)
+            res = evaluate_and_report(_make_event(valid_be), client_bad_api)
+            self.assertFalse(res.published)
+            self.assertEqual(client_bad_api.published_statuses, [])
+
+    def test_out_of_order_events_after_newer_successful_attempt_do_not_regress(self) -> None:
+        attempt1_failed = _make_run(
+            run_id=7701,
+            run_number=3,
+            name="SEI Backend CI",
+            path=".github/workflows/sei-backend-ci.yml",
+            conclusion="failure",
+        )
+        attempt1_failed["run_attempt"] = 1
+        attempt2_passed = dict(attempt1_failed, run_attempt=2, conclusion="success")
+        fe_run = _make_run(
+            run_id=7702,
+            run_number=3,
+            name="SEI Frontend CI",
+            path=".github/workflows/sei-frontend-ci.yml",
+        )
+
+        # Reporter publishes success on attempt 2, then delayed attempt 1 event arrives.
+        client = _FakeGitHubClient(runs=[attempt2_passed, fe_run])
+        newer = evaluate_and_report(_make_event(attempt2_passed), client)
+        self.assertTrue(newer.published)
+        self.assertEqual(len(client.published_statuses), 3)
+
+        delayed_older = evaluate_and_report(_make_event(attempt1_failed), client)
+        self.assertTrue(delayed_older.published)
+        self.assertEqual(delayed_older.skipped_duplicates, 3)
+        self.assertEqual(len(client.published_statuses), 3)
+        self.assertEqual(client.existing_statuses[STATUS_CONTEXT_BACKEND][0], "success")
+        self.assertEqual(client.existing_statuses[STATUS_CONTEXT_COMBINED][0], "success")
+
+        # Delayed failed attempt 1 cannot replace an active in_progress attempt 2.
+        attempt2_running = dict(
+            attempt1_failed,
+            run_attempt=2,
+            status="in_progress",
+            conclusion=None,
+        )
+        client_running = _FakeGitHubClient(runs=[attempt2_running, fe_run])
+        res_running = evaluate_and_report(_make_event(attempt1_failed), client_running)
+        self.assertTrue(res_running.published)
+        by_ctx = {s.context: s for s in client_running.published_statuses}
+        self.assertEqual(by_ctx[STATUS_CONTEXT_BACKEND].state, "pending")
+        self.assertEqual(by_ctx[STATUS_CONTEXT_COMBINED].state, "pending")
 
 
 if __name__ == "__main__":

@@ -32,6 +32,9 @@ _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _VALIDATION_BRANCH_RE = re.compile(
     r"^(?:infra/sei-validation/pr-(\d+)|infra/sei-pr(\d+)-validation)$"
 )
+_VALID_RUN_STATUSES = frozenset(
+    {"queued", "in_progress", "completed", "requested", "waiting", "pending"}
+)
 
 STATUS_CONTEXT_BACKEND = "SEI / Backend"
 STATUS_CONTEXT_FRONTEND = "SEI / Frontend"
@@ -245,7 +248,12 @@ class UrllibGitHubClient:
         runs = data.get("workflow_runs")
         if not isinstance(runs, list):
             raise RuntimeError("Missing workflow_runs list in GitHub API response")
-        return [r for r in runs if isinstance(r, dict)]
+        validated: list[dict[str, Any]] = []
+        for item in runs:
+            if not isinstance(item, dict):
+                raise RuntimeError("Malformed run entry in workflow_runs GitHub API response")
+            validated.append(item)
+        return validated
 
     def get_commit_statuses(self, sha: str) -> dict[str, tuple[str, str, str | None]]:
         data = self._request("GET", f"/repos/{self._repo}/commits/{sha}/status?per_page=100")
@@ -327,6 +335,36 @@ def map_run_state(run: dict[str, Any] | None) -> CommitState:
     return "failure"
 
 
+def _is_positive_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 1
+
+
+def _validate_run_metadata(
+    run: Any,
+    *,
+    require_completed: bool = False,
+) -> tuple[bool, str]:
+    if not isinstance(run, dict):
+        return False, "Malformed workflow_run object (expected dict)"
+    run_id = run.get("id")
+    if not _is_positive_int(run_id):
+        return False, f"Rejected invalid workflow_run id: {run_id!r}"
+    run_number = run.get("run_number")
+    if not _is_positive_int(run_number):
+        return False, f"Rejected invalid workflow_run run_number: {run_number!r}"
+    if "run_attempt" in run and not _is_positive_int(run.get("run_attempt")):
+        return False, f"Rejected invalid workflow_run run_attempt: {run.get('run_attempt')!r}"
+    status = run.get("status")
+    if not isinstance(status, str) or status not in _VALID_RUN_STATUSES:
+        return False, f"Rejected invalid workflow_run status: {status!r}"
+    if require_completed and status != "completed":
+        return False, f"Rejected non-completed trigger workflow_run status: {status!r}"
+    conclusion = run.get("conclusion")
+    if conclusion is not None and not isinstance(conclusion, str):
+        return False, f"Rejected malformed workflow_run conclusion: {conclusion!r}"
+    return True, "ok"
+
+
 def _safe_nonneg_int(value: Any, *, default: int = 0) -> int:
     if isinstance(value, bool):
         return default
@@ -354,6 +392,9 @@ def _select_latest_run(
 ) -> dict[str, Any] | None:
     matching: list[dict[str, Any]] = []
     for run in runs:
+        meta_ok, _ = _validate_run_metadata(run)
+        if not meta_ok:
+            continue
         if run.get("event") != "push":
             continue
         if run.get("head_branch") != validation_branch:
@@ -377,6 +418,8 @@ def _merge_trigger_run(
     listed: dict[str, Any] | None,
     trigger_run: dict[str, Any],
 ) -> dict[str, Any]:
+    if trigger_run.get("status") != "completed":
+        raise ValueError("Cannot merge non-completed trigger workflow_run")
     if listed is None:
         return trigger_run
     listed_key = _run_sort_key(listed)
@@ -656,6 +699,9 @@ def evaluate_and_report(
     trigger_run = event_payload.get("workflow_run")
     if not isinstance(trigger_run, dict):
         return ReportOutcome(published=False, reason="Missing workflow_run payload")
+    trigger_ok, trigger_reason = _validate_run_metadata(trigger_run, require_completed=True)
+    if not trigger_ok:
+        return ReportOutcome(published=False, reason=trigger_reason)
 
     raw_workflow = event_payload.get("workflow")
     if raw_workflow is not None and not isinstance(raw_workflow, dict):
@@ -752,6 +798,16 @@ def evaluate_and_report(
         )
 
     runs = client.list_workflow_runs(branch=head_branch, head_sha=validation_sha)
+    for listed_run in runs:
+        listed_ok, listed_reason = _validate_run_metadata(listed_run)
+        if not listed_ok:
+            return ReportOutcome(
+                published=False,
+                reason=listed_reason,
+                pr_number=pr_num,
+                pr_head_sha=pr_head_sha,
+                validation_sha=validation_sha,
+            )
     backend_run = _select_latest_run(
         runs,
         pair=pair,
