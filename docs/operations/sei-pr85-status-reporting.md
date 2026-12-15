@@ -1,26 +1,28 @@
-# SEI PR #85 Commit Status Reporting
+# SEI PR Commit Status Reporting
 
-This document describes the `workflow_run`-based status reporter implemented in
-[`.github/workflows/sei-pr85-status-reporter.yml`](../../.github/workflows/sei-pr85-status-reporter.yml)
-and
-[`.github/scripts/sei_pr85_status_reporter.py`](../../.github/scripts/sei_pr85_status_reporter.py).
+> **Superseded / Generalized:** PR #85-only reporting was generalized in
+> [ADR-015](../adr/ADR-015-generalized-sei-pr-ci-and-status-reporting.md) into
+> [`.github/workflows/sei-pr-status-reporter.yml`](../../.github/workflows/sei-pr-status-reporter.yml)
+> and
+> [`.github/scripts/sei_pr_status_reporter.py`](../../.github/scripts/sei_pr_status_reporter.py),
+> which support all PR branches (via [`sei-backend-ci.yml`](../../.github/workflows/sei-backend-ci.yml)
+> and [`sei-frontend-ci.yml`](../../.github/workflows/sei-frontend-ci.yml)) while
+> preserving backwards-compatible validation for `infra/sei-pr85-validation`.
 
 ## Purpose
 
-PR #85 (`fix/gsc-seo-rankmath-integrations` -> `main`) is validated on the ephemeral
-SEI self-hosted runner (`[self-hosted, linux, x64, sei-ephemeral]`) via push-only
-workflows (`SEI PR85 Backend Validation` and `SEI PR85 Frontend Validation`) on the
-dedicated validation branch `infra/sei-pr85-validation`. Because those workflows run
-on `infra/sei-pr85-validation` rather than directly on `pull_request` events, their
-results are not automatically attached to PR #85's head commit.
+PR validation on the ephemeral SEI self-hosted runner
+(`[self-hosted, linux, x64, sei-ephemeral]`) runs via push-only workflows
+(`SEI Backend CI`, `SEI Frontend CI`, and legacy `SEI PR85 Backend Validation` /
+`SEI PR85 Frontend Validation`) rather than `pull_request` events.
 
-The reporter bridges completed `SEI PR85 Backend Validation` and
-`SEI PR85 Frontend Validation` runs to GitHub commit statuses on PR #85's current
-head SHA using three contexts:
+The trusted `workflow_run` reporter bridges completed validation runs to GitHub
+commit statuses on the corresponding open PR's exact current head SHA using three
+standard contexts:
 
-- `SEI / PR85 Backend`
-- `SEI / PR85 Frontend`
-- `SEI / PR85 Validation` (combined gate)
+- `SEI / Backend`
+- `SEI / Frontend`
+- `SEI / Validation` (aggregate fail-closed gate)
 
 ## Activation Requirement (`main` Default Branch)
 
@@ -51,34 +53,29 @@ or custom repository secret) with explicit minimal permissions:
    - Repository `seoprime90/intelligent-content-studio` across `event.repository`,
      `workflow_run.repository`, `workflow_run.head_repository`, and PR `head.repo` /
      `base.repo` (missing identity fields or forks are rejected).
-   - Exact workflow name & non-empty path pairs (`SEI PR85 Backend Validation` /
-     `.github/workflows/sei-pr85-backend.yml` and `SEI PR85 Frontend Validation` /
-     `.github/workflows/sei-pr85-frontend.yml`); missing or spoofed paths are rejected.
-   - `event == "push"` and `head_branch == "infra/sei-pr85-validation"`.
-   - PR `#85` is `open`, targets `main`, and originates from
-     `fix/gsc-seo-rankmath-integrations` in the same repository.
-3. **Commit lineage & anti-staleness check:** Uses GitHub's `compare` API between
-   PR #85's current `head.sha` and the validation `head_sha` to require
-   `status == "ahead"`, `behind_by == 0`, and non-empty valid `files` data whose
-   changed files match **exactly** `.github/workflows/sei-pr85-backend.yml` and
-   `.github/workflows/sei-pr85-frontend.yml` (`added` or `modified`) with no extra,
-   missing, or malformed entries.
+   - Exact workflow name & non-empty path pairs (`SEI Backend CI` /
+     `.github/workflows/sei-backend-ci.yml`, `SEI Frontend CI` /
+     `.github/workflows/sei-frontend-ci.yml`, or legacy PR #85 pairs); missing or
+     spoofed paths are rejected.
+   - `event == "push"` and non-`main` `head_branch`.
+   - Target PR is `open`, targets `main`, and resides in the same repository.
+3. **Commit lineage & anti-staleness check:**
+   - Direct PR branch pushes require `validation_sha == pr.head.sha`.
+   - Dedicated validation branches (`infra/sei-validation/pr-<N>` or
+     `infra/sei-pr<N>-validation`) use GitHub's `compare` API between `pr.head.sha`
+     and `validation_sha` to require `behind_by == 0` and diff restricted to the
+     paired SEI workflow files.
 4. **Validation workflow content & SHA-256 allowlist integrity:** Using
-   `contents: read` at `validation_sha`, the reporter fetches both
-   `.github/workflows/sei-pr85-backend.yml` and `.github/workflows/sei-pr85-frontend.yml`,
-   checks blob SHA parity against the `compare` response when provided, and
-   verifies exact constant-time SHA-256 equality (`hmac.compare_digest`) against
-   the approved workflow digests pinned in
-   [`.github/scripts/sei_pr85_status_reporter.py`](../../.github/scripts/sei_pr85_status_reporter.py).
-   Any modification to either validation workflow (including moving checks into
-   `env` or `echo`, altering permissions, or changing runner/triggers) is rejected
-   fail-closed until the approved SHA-256 hashes are deliberately updated via PR
-   review.
-5. **Fail-closed combined state:** `SEI / PR85 Validation` is marked `success` only
-   when **both** backend and frontend runs exist on the **exact same validation
-   `head_sha`** with `status == "completed"` and `conclusion == "success"`. Any
-   non-success conclusion (`failure`, `cancelled`, `timed_out`, etc.) maps to
-   `failure`; missing or in-progress runs map to `pending`.
+   `contents: read` at `validation_sha`, the reporter fetches both workflow files
+   and verifies constant-time SHA-256 equality (`hmac.compare_digest`) against
+   `main`'s checked-out `sei-backend-ci.yml` / `sei-frontend-ci.yml` baselines (or
+   the approved SHA-256 digests in
+   [`.github/scripts/sei_pr_status_reporter.py`](../../.github/scripts/sei_pr_status_reporter.py)
+   for legacy `infra/sei-pr85-validation`). Any tampering fails closed.
+5. **Fail-closed aggregate state & idempotency:** `SEI / Validation` is `success`
+   only when both backend and frontend runs exist on the exact same `validation_sha`
+   with `status == "completed"` and `conclusion == "success"`. Duplicate or
+   out-of-order deliveries never downgrade newer runs or re-post identical statuses.
 6. **No token/secret exposure:** `GITHUB_TOKEN` is passed via `env:` rather than
    shell string interpolation, and API error messages redact/omit request headers.
 
@@ -105,5 +102,5 @@ Based on [`deploy/sei/sei-actions-runner.service`](../../deploy/sei/sei-actions-
   access to `gh-runner`'s Rootless Docker socket and job-scoped `GITHUB_TOKEN`. Because
   Phase 1 does not yet provide per-job disposable Proxmox VM snapshots (deferred to
   Phase 2+ in ADR-014), untrusted `pull_request` code must never run on
-  `sei-ephemeral`. `sei-pr85-status-reporter.yml` complies by running via
+  `sei-ephemeral`. `sei-pr-status-reporter.yml` complies by running via
   `workflow_run` strictly from `main` without checking out PR or validation code.

@@ -1,9 +1,10 @@
-"""Secure GitHub commit status reporter for PR #85 SEI validation workflows.
+"""Generalized secure GitHub commit status reporter for SEI CI workflows.
 
 Triggered by `workflow_run` (`completed`) on the default branch (`main`). Reads only
-trusted GitHub REST API metadata using `GITHUB_TOKEN`, validates repository, workflow,
-branch, PR state, and commit lineage, and publishes commit statuses onto PR #85's
-current head SHA without checking out or trusting PR/validation branch code.
+trusted GitHub REST API metadata using `GITHUB_TOKEN`, validates repository, workflow
+identity & SHA-256 parity, branch, open PR association, and exact PR head SHA lineage,
+and publishes independent and aggregate commit statuses without checking out or
+trusting PR/validation branch code or workflow artifacts.
 """
 
 from __future__ import annotations
@@ -23,38 +24,75 @@ from pathlib import Path
 from typing import Any, Literal, Protocol
 
 CommitState = Literal["success", "failure", "pending"]
+WorkflowKind = Literal["backend", "frontend"]
 
 _HEX_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+_VALIDATION_BRANCH_RE = re.compile(
+    r"^(?:infra/sei-validation/pr-(\d+)|infra/sei-pr(\d+)-validation)$"
+)
 
-STATUS_CONTEXT_BACKEND = "SEI / PR85 Backend"
-STATUS_CONTEXT_FRONTEND = "SEI / PR85 Frontend"
-STATUS_CONTEXT_COMBINED = "SEI / PR85 Validation"
+STATUS_CONTEXT_BACKEND = "SEI / Backend"
+STATUS_CONTEXT_FRONTEND = "SEI / Frontend"
+STATUS_CONTEXT_COMBINED = "SEI / Validation"
 
-# Exact SHA-256 digests of approved push-only SEI validation workflows on infra/sei-pr85-validation.
-APPROVED_BACKEND_WORKFLOW_SHA256 = (
+# Legacy PR #85 validation workflow digests (used only on infra/sei-pr85-validation).
+APPROVED_PR85_BACKEND_WORKFLOW_SHA256 = (
     "67f1e46e5e14e345da8c30c085623dcb83146ff9d65252ba519e2f041dd1df1f"
 )
-APPROVED_FRONTEND_WORKFLOW_SHA256 = (
+APPROVED_PR85_FRONTEND_WORKFLOW_SHA256 = (
     "5115a5f4c4a451982bc5e338b0ea02c8afbe0470275451707417f0921923ff47"
 )
 
 
 @dataclass(frozen=True)
+class WorkflowPairSpec:
+    """Paired backend/frontend workflow names, paths, and expected SHA-256 digests."""
+
+    pair_id: Literal["general", "legacy_pr85"]
+    backend_name: str
+    backend_path: str
+    frontend_name: str
+    frontend_path: str
+    backend_sha256: str | None = None
+    frontend_sha256: str | None = None
+    required_branch: str | None = None
+
+
+@dataclass(frozen=True)
 class ReporterConfig:
-    """Immutable allowlist configuration for PR #85 SEI status reporting."""
+    """Immutable allowlist configuration for generalized SEI status reporting."""
 
     expected_repo: str = "seoprime90/intelligent-content-studio"
-    validation_branch: str = "infra/sei-pr85-validation"
-    pr_number: int = 85
-    pr_head_branch: str = "fix/gsc-seo-rankmath-integrations"
     pr_base_branch: str = "main"
-    backend_workflow_name: str = "SEI PR85 Backend Validation"
-    backend_workflow_path: str = ".github/workflows/sei-pr85-backend.yml"
-    backend_workflow_sha256: str = APPROVED_BACKEND_WORKFLOW_SHA256
-    frontend_workflow_name: str = "SEI PR85 Frontend Validation"
-    frontend_workflow_path: str = ".github/workflows/sei-pr85-frontend.yml"
-    frontend_workflow_sha256: str = APPROVED_FRONTEND_WORKFLOW_SHA256
+    repo_root: Path = Path(__file__).resolve().parents[2]
+    general_backend_sha256: str | None = None
+    general_frontend_sha256: str | None = None
+    legacy_pr85_backend_sha256: str = APPROVED_PR85_BACKEND_WORKFLOW_SHA256
+    legacy_pr85_frontend_sha256: str = APPROVED_PR85_FRONTEND_WORKFLOW_SHA256
+
+    def workflow_pairs(self) -> tuple[WorkflowPairSpec, ...]:
+        return (
+            WorkflowPairSpec(
+                pair_id="general",
+                backend_name="SEI Backend CI",
+                backend_path=".github/workflows/sei-backend-ci.yml",
+                frontend_name="SEI Frontend CI",
+                frontend_path=".github/workflows/sei-frontend-ci.yml",
+                backend_sha256=self.general_backend_sha256,
+                frontend_sha256=self.general_frontend_sha256,
+            ),
+            WorkflowPairSpec(
+                pair_id="legacy_pr85",
+                backend_name="SEI PR85 Backend Validation",
+                backend_path=".github/workflows/sei-pr85-backend.yml",
+                frontend_name="SEI PR85 Frontend Validation",
+                frontend_path=".github/workflows/sei-pr85-frontend.yml",
+                backend_sha256=self.legacy_pr85_backend_sha256,
+                frontend_sha256=self.legacy_pr85_frontend_sha256,
+                required_branch="infra/sei-pr85-validation",
+            ),
+        )
 
 
 @dataclass(frozen=True)
@@ -74,9 +112,11 @@ class ReportOutcome:
 
     published: bool
     reason: str
+    pr_number: int | None = None
     pr_head_sha: str | None = None
     validation_sha: str | None = None
     statuses: tuple[PublishedStatus, ...] = ()
+    skipped_duplicates: int = 0
 
 
 class GitHubApiClient(Protocol):
@@ -84,11 +124,15 @@ class GitHubApiClient(Protocol):
 
     def get_pull_request(self, pr_number: int) -> dict[str, Any]: ...
 
+    def list_open_pull_requests(self, *, head: str) -> list[dict[str, Any]]: ...
+
     def compare_commits(self, base_sha: str, head_sha: str) -> dict[str, Any]: ...
 
     def get_file_content(self, path: str, *, ref: str) -> tuple[str, str | None]: ...
 
     def list_workflow_runs(self, *, branch: str, head_sha: str) -> list[dict[str, Any]]: ...
+
+    def get_commit_statuses(self, sha: str) -> dict[str, tuple[str, str, str | None]]: ...
 
     def create_commit_status(self, status: PublishedStatus) -> None: ...
 
@@ -127,7 +171,7 @@ class UrllibGitHubClient:
                 "Accept": "application/vnd.github+json",
                 "Authorization": f"Bearer {self._token}",
                 "X-GitHub-Api-Version": "2022-11-28",
-                "User-Agent": "icpe-sei-pr85-status-reporter",
+                "User-Agent": "icpe-sei-pr-status-reporter",
                 **({"Content-Type": "application/json"} if body is not None else {}),
             },
         )
@@ -149,6 +193,13 @@ class UrllibGitHubClient:
         if not isinstance(data, dict):
             raise RuntimeError("Unexpected PR payload type from GitHub API")
         return data
+
+    def list_open_pull_requests(self, *, head: str) -> list[dict[str, Any]]:
+        query = urllib.parse.urlencode({"state": "open", "head": head, "per_page": "10"})
+        data = self._request("GET", f"/repos/{self._repo}/pulls?{query}")
+        if not isinstance(data, list):
+            raise RuntimeError("Unexpected pulls list payload type from GitHub API")
+        return [item for item in data if isinstance(item, dict)]
 
     def compare_commits(self, base_sha: str, head_sha: str) -> dict[str, Any]:
         data = self._request("GET", f"/repos/{self._repo}/compare/{base_sha}...{head_sha}")
@@ -186,6 +237,34 @@ class UrllibGitHubClient:
             raise RuntimeError("Missing workflow_runs list in GitHub API response")
         return [r for r in runs if isinstance(r, dict)]
 
+    def get_commit_statuses(self, sha: str) -> dict[str, tuple[str, str, str | None]]:
+        data = self._request("GET", f"/repos/{self._repo}/commits/{sha}/status")
+        if not isinstance(data, dict):
+            raise RuntimeError("Unexpected combined commit status payload type from GitHub API")
+        raw_statuses = data.get("statuses")
+        if not isinstance(raw_statuses, list):
+            return {}
+        latest: dict[str, tuple[str, str, str | None]] = {}
+        for item in raw_statuses:
+            if not isinstance(item, dict):
+                continue
+            ctx = item.get("context")
+            state = item.get("state")
+            desc = item.get("description")
+            target_url = item.get("target_url")
+            if (
+                isinstance(ctx, str)
+                and ctx not in latest
+                and isinstance(state, str)
+                and isinstance(desc, str)
+            ):
+                latest[ctx] = (
+                    state,
+                    desc,
+                    target_url if isinstance(target_url, str) else None,
+                )
+        return latest
+
     def create_commit_status(self, status: PublishedStatus) -> None:
         payload: dict[str, Any] = {
             "state": status.state,
@@ -211,18 +290,19 @@ def _repo_full_name(container: dict[str, Any], key: str) -> str | None:
     return full_name
 
 
-def _workflow_kind(
+def _match_workflow(
     *,
     name: Any,
     path: Any,
     config: ReporterConfig,
-) -> Literal["backend", "frontend"] | None:
+) -> tuple[WorkflowPairSpec, WorkflowKind] | None:
     if not isinstance(path, str) or not path:
         return None
-    if name == config.backend_workflow_name and path == config.backend_workflow_path:
-        return "backend"
-    if name == config.frontend_workflow_name and path == config.frontend_workflow_path:
-        return "frontend"
+    for pair in config.workflow_pairs():
+        if name == pair.backend_name and path == pair.backend_path:
+            return pair, "backend"
+        if name == pair.frontend_name and path == pair.frontend_path:
+            return pair, "frontend"
     return None
 
 
@@ -240,15 +320,17 @@ def map_run_state(run: dict[str, Any] | None) -> CommitState:
 def _select_latest_run(
     runs: list[dict[str, Any]],
     *,
-    kind: Literal["backend", "frontend"],
+    pair: WorkflowPairSpec,
+    kind: WorkflowKind,
     config: ReporterConfig,
+    validation_branch: str,
     validation_sha: str,
 ) -> dict[str, Any] | None:
     matching: list[dict[str, Any]] = []
     for run in runs:
         if run.get("event") != "push":
             continue
-        if run.get("head_branch") != config.validation_branch:
+        if run.get("head_branch") != validation_branch:
             continue
         if run.get("head_sha") != validation_sha:
             continue
@@ -256,7 +338,8 @@ def _select_latest_run(
             continue
         if _repo_full_name(run, "head_repository") != config.expected_repo:
             continue
-        if _workflow_kind(name=run.get("name"), path=run.get("path"), config=config) != kind:
+        matched = _match_workflow(name=run.get("name"), path=run.get("path"), config=config)
+        if matched is None or matched[0].pair_id != pair.pair_id or matched[1] != kind:
             continue
         matching.append(run)
     if not matching:
@@ -288,18 +371,69 @@ def _safe_target_url(run: dict[str, Any] | None, expected_repo: str) -> str | No
     return None
 
 
+def _parse_validation_pr_number(branch: str) -> int | None:
+    match = _VALIDATION_BRANCH_RE.match(branch)
+    if not match:
+        return None
+    raw_num = match.group(1) or match.group(2)
+    return int(raw_num) if raw_num is not None else None
+
+
+def _validate_pr_object(
+    pr: dict[str, Any],
+    *,
+    config: ReporterConfig,
+    expected_pr_number: int | None = None,
+    expected_head_branch: str | None = None,
+) -> tuple[bool, str, int | None, str | None]:
+    pr_num = pr.get("number")
+    if isinstance(pr_num, bool) or not isinstance(pr_num, int) or pr_num <= 0:
+        return False, f"Invalid PR number in payload: {pr_num!r}", None, None
+    if expected_pr_number is not None and pr_num != expected_pr_number:
+        return (
+            False,
+            f"PR number mismatch: expected {expected_pr_number}, got {pr_num!r}",
+            None,
+            None,
+        )
+    if pr.get("state") != "open":
+        return False, f"PR #{pr_num} is not open (state={pr.get('state')!r})", None, None
+
+    pr_head = pr.get("head")
+    pr_base = pr.get("base")
+    if not isinstance(pr_head, dict) or not isinstance(pr_base, dict):
+        return False, f"PR #{pr_num} is missing head or base metadata", None, None
+
+    head_ref = pr_head.get("ref")
+    if not isinstance(head_ref, str) or not head_ref:
+        return False, f"PR #{pr_num} has invalid head branch", None, None
+    if expected_head_branch is not None and head_ref != expected_head_branch:
+        return False, f"PR #{pr_num} head branch mismatch: {head_ref!r}", None, None
+
+    if _repo_full_name(pr_head, "repo") != config.expected_repo:
+        return False, f"PR #{pr_num} head repository mismatch", None, None
+    if pr_base.get("ref") != config.pr_base_branch:
+        return False, f"PR #{pr_num} base branch mismatch: {pr_base.get('ref')!r}", None, None
+    if _repo_full_name(pr_base, "repo") != config.expected_repo:
+        return False, f"PR #{pr_num} base repository mismatch", None, None
+
+    pr_head_sha = pr_head.get("sha")
+    if not _is_valid_sha(pr_head_sha):
+        return False, f"PR #{pr_num} has invalid head SHA: {pr_head_sha!r}", None, None
+    assert isinstance(pr_head_sha, str)
+    return True, "ok", pr_num, pr_head_sha
+
+
 def _compare_covers_pr_head(
     compare: dict[str, Any],
-    config: ReporterConfig,
+    *,
+    pr_head_sha: str,
+    validation_sha: str,
+    pair: WorkflowPairSpec,
 ) -> tuple[bool, str]:
     status = compare.get("status")
     behind_by = compare.get("behind_by")
-    if (
-        status != "ahead"
-        or isinstance(behind_by, bool)
-        or not isinstance(behind_by, int)
-        or behind_by != 0
-    ):
+    if isinstance(behind_by, bool) or not isinstance(behind_by, int) or behind_by != 0:
         return (
             False,
             f"Validation commit is stale or diverged from PR head (status={status!r}, "
@@ -307,13 +441,21 @@ def _compare_covers_pr_head(
         )
 
     files = compare.get("files")
-    if not isinstance(files, list) or not files:
+    if not isinstance(files, list):
+        return False, "Compare API response is missing valid 'files' list"
+
+    allowed_paths = {pair.backend_path, pair.frontend_path}
+    if status == "identical":
+        if pr_head_sha != validation_sha or files:
+            return False, "Compare API 'identical' status inconsistent with SHA or files"
+        return True, "ok"
+
+    if status != "ahead" or not files:
         return (
             False,
-            "Compare API response is missing or has empty 'files' data",
+            f"Validation commit compare check failed (status={status!r}, files={len(files)})",
         )
 
-    expected_paths = {config.backend_workflow_path, config.frontend_workflow_path}
     seen_paths: set[str] = set()
     for entry in files:
         if not isinstance(entry, dict):
@@ -331,65 +473,135 @@ def _compare_covers_pr_head(
             return False, f"Compare API 'files' contains duplicate entry {filename!r}"
         seen_paths.add(filename)
 
-    if seen_paths != expected_paths:
+    if pair.pair_id == "legacy_pr85" and seen_paths != allowed_paths:
         return (
             False,
-            "Validation commit diff must contain exactly the two SEI workflow files "
+            "Legacy PR #85 validation diff must contain exactly the two SEI workflow files "
             f"(got {sorted(seen_paths)!r})",
+        )
+    if not seen_paths.issubset(allowed_paths):
+        unexpected = sorted(seen_paths - allowed_paths)
+        return (
+            False,
+            f"Validation commit differs from PR head outside SEI workflows: {unexpected!r}",
         )
     return True, "ok"
 
 
-def _validate_workflow_integrity(
-    content: str,
+def _expected_workflow_sha256(
     *,
-    kind: Literal["backend", "frontend"],
+    pair: WorkflowPairSpec,
+    kind: WorkflowKind,
     config: ReporterConfig,
-) -> tuple[bool, str]:
-    """Fail-closed SHA-256 allowlist check of approved SEI validation workflow content."""
-    if not isinstance(content, str) or not content:
-        return False, f"Validation {kind} workflow content is empty"
-
-    expected_sha256 = (
-        config.backend_workflow_sha256 if kind == "backend" else config.frontend_workflow_sha256
-    )
-    if not _SHA256_RE.match(expected_sha256):
-        return False, f"Configured approved SHA-256 for {kind} workflow is invalid"
-
-    actual_sha256 = hashlib.sha256(content.encode("utf-8")).hexdigest()
-    if not hmac.compare_digest(actual_sha256, expected_sha256):
-        return False, f"Validation {kind} workflow SHA-256 mismatch (got {actual_sha256[:12]})"
-    return True, "ok"
+) -> str | None:
+    configured = pair.backend_sha256 if kind == "backend" else pair.frontend_sha256
+    if configured is not None:
+        return configured if _SHA256_RE.match(configured) else None
+    rel_path = pair.backend_path if kind == "backend" else pair.frontend_path
+    trusted_file = config.repo_root / rel_path
+    if not trusted_file.is_file():
+        return None
+    return hashlib.sha256(trusted_file.read_bytes()).hexdigest()
 
 
 def _verify_validation_workflows(
     client: GitHubApiClient,
     *,
-    compare: dict[str, Any],
+    pair: WorkflowPairSpec,
+    compare: dict[str, Any] | None,
     validation_sha: str,
     config: ReporterConfig,
 ) -> tuple[bool, str]:
     compare_blob_shas: dict[str, str] = {}
-    for entry in compare.get("files") or []:
-        if isinstance(entry, dict):
-            fn = entry.get("filename")
-            blob_sha = entry.get("sha")
-            if isinstance(fn, str) and isinstance(blob_sha, str) and blob_sha:
-                compare_blob_shas[fn] = blob_sha
+    if compare is not None:
+        for entry in compare.get("files") or []:
+            if isinstance(entry, dict):
+                fn = entry.get("filename")
+                blob_sha = entry.get("sha")
+                if isinstance(fn, str) and isinstance(blob_sha, str) and blob_sha:
+                    compare_blob_shas[fn] = blob_sha
 
-    targets: tuple[tuple[Literal["backend", "frontend"], str], ...] = (
-        ("backend", config.backend_workflow_path),
-        ("frontend", config.frontend_workflow_path),
+    targets: tuple[tuple[WorkflowKind, str], ...] = (
+        ("backend", pair.backend_path),
+        ("frontend", pair.frontend_path),
     )
     for kind, path in targets:
-        content, fetched_sha = client.get_file_content(path, ref=validation_sha)
-        expected_sha = compare_blob_shas.get(path)
-        if expected_sha is not None and fetched_sha != expected_sha:
+        expected_sha256 = _expected_workflow_sha256(pair=pair, kind=kind, config=config)
+        if expected_sha256 is None:
+            return False, f"Trusted baseline SHA-256 unavailable for {path!r}"
+
+        content, fetched_blob_sha = client.get_file_content(path, ref=validation_sha)
+        expected_blob_sha = compare_blob_shas.get(path)
+        if expected_blob_sha is not None and fetched_blob_sha != expected_blob_sha:
             return False, f"Blob SHA mismatch for workflow {path!r}"
-        ok, reason = _validate_workflow_integrity(content, kind=kind, config=config)
-        if not ok:
-            return False, reason
+
+        if not isinstance(content, str) or not content:
+            return False, f"Validation {kind} workflow content is empty"
+
+        actual_sha256 = hashlib.sha256(content.encode("utf-8")).hexdigest()
+        if not hmac.compare_digest(actual_sha256, expected_sha256):
+            return False, f"Validation {kind} workflow SHA-256 mismatch (got {actual_sha256[:12]})"
     return True, "ok"
+
+
+def _resolve_pr_and_lineage(
+    client: GitHubApiClient,
+    *,
+    pair: WorkflowPairSpec,
+    head_branch: str,
+    validation_sha: str,
+    config: ReporterConfig,
+) -> tuple[bool, str, int | None, str | None, dict[str, Any] | None]:
+    pr_num_from_branch = _parse_validation_pr_number(head_branch)
+    if pr_num_from_branch is not None:
+        pr = client.get_pull_request(pr_num_from_branch)
+        ok, reason, pr_num, pr_head_sha = _validate_pr_object(
+            pr,
+            config=config,
+            expected_pr_number=pr_num_from_branch,
+        )
+        if not ok or pr_num is None or pr_head_sha is None:
+            return False, reason, None, None, None
+
+        compare = client.compare_commits(pr_head_sha, validation_sha)
+        covers_ok, compare_reason = _compare_covers_pr_head(
+            compare,
+            pr_head_sha=pr_head_sha,
+            validation_sha=validation_sha,
+            pair=pair,
+        )
+        if not covers_ok:
+            return False, compare_reason, pr_num, pr_head_sha, None
+        return True, "ok", pr_num, pr_head_sha, compare
+
+    owner = config.expected_repo.split("/", 1)[0]
+    open_prs = client.list_open_pull_requests(head=f"{owner}:{head_branch}")
+    valid_prs: list[tuple[int, str]] = []
+    for candidate in open_prs:
+        ok, _reason, pr_num, pr_head_sha = _validate_pr_object(
+            candidate,
+            config=config,
+            expected_head_branch=head_branch,
+        )
+        if ok and pr_num is not None and pr_head_sha is not None:
+            valid_prs.append((pr_num, pr_head_sha))
+
+    if not valid_prs:
+        msg = f"No open PR targeting {config.pr_base_branch!r} for {head_branch!r}"
+        return False, msg, None, None, None
+    if len(valid_prs) > 1:
+        return False, f"Ambiguous open PRs ({len(valid_prs)}) for {head_branch!r}", None, None, None
+
+    pr_num, pr_head_sha = valid_prs[0]
+    if validation_sha != pr_head_sha:
+        return (
+            False,
+            f"Stale validation SHA {validation_sha[:7]} != PR #{pr_num} head {pr_head_sha[:7]}",
+            pr_num,
+            pr_head_sha,
+            None,
+        )
+    return True, "ok", pr_num, pr_head_sha, None
 
 
 def evaluate_and_report(
@@ -397,7 +609,7 @@ def evaluate_and_report(
     client: GitHubApiClient,
     config: ReporterConfig | None = None,
 ) -> ReportOutcome:
-    """Validate event provenance and publish SEI commit statuses onto PR #85's head SHA."""
+    """Validate event provenance and publish SEI commit statuses onto the PR's head SHA."""
     cfg = config or ReporterConfig()
 
     repo_full = _repo_full_name(event_payload, "repository")
@@ -422,12 +634,8 @@ def evaluate_and_report(
             reason=f"Workflow path mismatch between workflow_run and workflow: {run_path!r}",
         )
     trigger_path = run_path if run_path is not None else wf_path
-    trigger_kind = _workflow_kind(
-        name=trigger_run.get("name"),
-        path=trigger_path,
-        config=cfg,
-    )
-    if trigger_kind is None:
+    matched = _match_workflow(name=trigger_run.get("name"), path=trigger_path, config=cfg)
+    if matched is None:
         return ReportOutcome(
             published=False,
             reason=(
@@ -435,6 +643,7 @@ def evaluate_and_report(
                 f"name={trigger_run.get('name')!r}, path={trigger_path!r}"
             ),
         )
+    pair, trigger_kind = matched
 
     trigger_repo = _repo_full_name(trigger_run, "repository")
     if trigger_repo != cfg.expected_repo:
@@ -456,10 +665,16 @@ def evaluate_and_report(
             reason=f"Rejected non-push trigger event: {trigger_run.get('event')!r}",
         )
 
-    if trigger_run.get("head_branch") != cfg.validation_branch:
+    head_branch = trigger_run.get("head_branch")
+    if not isinstance(head_branch, str) or not head_branch.strip() or head_branch == "main":
         return ReportOutcome(
             published=False,
-            reason=f"Rejected wrong validation branch: {trigger_run.get('head_branch')!r}",
+            reason=f"Rejected invalid or default validation branch: {head_branch!r}",
+        )
+    if pair.required_branch is not None and head_branch != pair.required_branch:
+        return ReportOutcome(
+            published=False,
+            reason=f"Rejected wrong branch {head_branch!r} for {pair.pair_id}",
         )
 
     validation_sha = trigger_run.get("head_sha")
@@ -470,68 +685,25 @@ def evaluate_and_report(
         )
     assert isinstance(validation_sha, str)
 
-    pr = client.get_pull_request(cfg.pr_number)
-    if pr.get("number") != cfg.pr_number:
+    pr_ok, pr_reason, pr_num, pr_head_sha, compare = _resolve_pr_and_lineage(
+        client,
+        pair=pair,
+        head_branch=head_branch,
+        validation_sha=validation_sha,
+        config=cfg,
+    )
+    if not pr_ok or pr_num is None or pr_head_sha is None:
         return ReportOutcome(
             published=False,
-            reason=f"PR number mismatch: expected {cfg.pr_number}, got {pr.get('number')!r}",
-        )
-    if pr.get("state") != "open":
-        return ReportOutcome(
-            published=False,
-            reason=f"PR #{cfg.pr_number} is not open (state={pr.get('state')!r})",
-        )
-
-    pr_head = pr.get("head")
-    pr_base = pr.get("base")
-    if not isinstance(pr_head, dict) or not isinstance(pr_base, dict):
-        return ReportOutcome(
-            published=False,
-            reason=f"PR #{cfg.pr_number} is missing head or base metadata",
-        )
-    if pr_head.get("ref") != cfg.pr_head_branch:
-        return ReportOutcome(
-            published=False,
-            reason=f"PR #{cfg.pr_number} head branch mismatch: {pr_head.get('ref')!r}",
-        )
-    pr_head_repo = _repo_full_name(pr_head, "repo")
-    if pr_head_repo != cfg.expected_repo:
-        return ReportOutcome(
-            published=False,
-            reason=f"PR #{cfg.pr_number} head repository mismatch: {pr_head_repo!r}",
-        )
-    if pr_base.get("ref") != cfg.pr_base_branch:
-        return ReportOutcome(
-            published=False,
-            reason=f"PR #{cfg.pr_number} base branch mismatch: {pr_base.get('ref')!r}",
-        )
-    pr_base_repo = _repo_full_name(pr_base, "repo")
-    if pr_base_repo != cfg.expected_repo:
-        return ReportOutcome(
-            published=False,
-            reason=f"PR #{cfg.pr_number} base repository mismatch: {pr_base_repo!r}",
-        )
-
-    pr_head_sha = pr_head.get("sha")
-    if not _is_valid_sha(pr_head_sha):
-        return ReportOutcome(
-            published=False,
-            reason=f"PR #{cfg.pr_number} has invalid head SHA: {pr_head_sha!r}",
-        )
-    assert isinstance(pr_head_sha, str)
-
-    compare = client.compare_commits(pr_head_sha, validation_sha)
-    covers_ok, compare_reason = _compare_covers_pr_head(compare, cfg)
-    if not covers_ok:
-        return ReportOutcome(
-            published=False,
-            reason=compare_reason,
+            reason=pr_reason,
+            pr_number=pr_num,
             pr_head_sha=pr_head_sha,
             validation_sha=validation_sha,
         )
 
     workflows_ok, workflow_reason = _verify_validation_workflows(
         client,
+        pair=pair,
         compare=compare,
         validation_sha=validation_sha,
         config=cfg,
@@ -540,21 +712,34 @@ def evaluate_and_report(
         return ReportOutcome(
             published=False,
             reason=workflow_reason,
+            pr_number=pr_num,
             pr_head_sha=pr_head_sha,
             validation_sha=validation_sha,
         )
 
-    runs = client.list_workflow_runs(branch=cfg.validation_branch, head_sha=validation_sha)
+    runs = client.list_workflow_runs(branch=head_branch, head_sha=validation_sha)
     backend_run = _select_latest_run(
-        runs, kind="backend", config=cfg, validation_sha=validation_sha
+        runs,
+        pair=pair,
+        kind="backend",
+        config=cfg,
+        validation_branch=head_branch,
+        validation_sha=validation_sha,
     )
     frontend_run = _select_latest_run(
-        runs, kind="frontend", config=cfg, validation_sha=validation_sha
+        runs,
+        pair=pair,
+        kind="frontend",
+        config=cfg,
+        validation_branch=head_branch,
+        validation_sha=validation_sha,
     )
     if trigger_kind == "backend":
         backend_run = _merge_trigger_run(backend_run, trigger_run)
+        latest_trigger_run = backend_run
     else:
         frontend_run = _merge_trigger_run(frontend_run, trigger_run)
+        latest_trigger_run = frontend_run
 
     backend_state = map_run_state(backend_run)
     frontend_state = map_run_state(frontend_run)
@@ -596,22 +781,31 @@ def evaluate_and_report(
             context=STATUS_CONTEXT_COMBINED,
             state=combined_state,
             description=(
-                f"SEI PR #85 validation {combined_state} on {short_val} "
+                f"SEI PR #{pr_num} validation {combined_state} on {short_val} "
                 f"(backend={backend_state}, frontend={frontend_state})"
             ),
-            target_url=_safe_target_url(trigger_run, cfg.expected_repo),
+            target_url=_safe_target_url(latest_trigger_run, cfg.expected_repo),
         ),
     ]
 
+    existing = client.get_commit_statuses(pr_head_sha)
+    skipped_duplicates = 0
     for item in statuses:
+        current = existing.get(item.context)
+        desired = (item.state, item.description[:140], item.target_url)
+        if current == desired:
+            skipped_duplicates += 1
+            continue
         client.create_commit_status(item)
 
     return ReportOutcome(
         published=True,
         reason="Published SEI validation commit statuses",
+        pr_number=pr_num,
         pr_head_sha=pr_head_sha,
         validation_sha=validation_sha,
         statuses=tuple(statuses),
+        skipped_duplicates=skipped_duplicates,
     )
 
 
@@ -642,8 +836,9 @@ def main() -> int:
         return 0
 
     print(
-        f"Published {len(outcome.statuses)} commit statuses to PR #{cfg.pr_number} "
-        f"head {outcome.pr_head_sha} from validation commit {outcome.validation_sha}:"
+        f"Evaluated {len(outcome.statuses)} commit statuses for PR #{outcome.pr_number} "
+        f"head {outcome.pr_head_sha} from validation commit {outcome.validation_sha} "
+        f"(skipped_duplicates={outcome.skipped_duplicates}):"
     )
     for item in outcome.statuses:
         print(f"  - {item.context}: {item.state} ({item.description})")

@@ -1,10 +1,12 @@
-name: SEI PR85 Status Reporter
+name: SEI PR Status Reporter
 
 # Runs ONLY from the default branch (`main`) after SEI validation runs complete.
 # Never checks out PR or validation branch code and never parses workflow artifacts.
 on:
   workflow_run:
     workflows:
+      - "SEI Backend CI"
+      - "SEI Frontend CI"
       - "SEI PR85 Backend Validation"
       - "SEI PR85 Frontend Validation"
     types:
@@ -17,23 +19,23 @@ permissions:
   statuses: write
 
 concurrency:
-  group: sei-pr85-status-reporter-${{ github.event.workflow_run.head_sha }}
+  group: sei-pr-status-reporter-${{ github.event.workflow_run.head_sha }}
   cancel-in-progress: false
 
 jobs:
   report-status:
-    name: Publish SEI validation statuses to PR #85
+    name: Publish SEI validation statuses to PR
     if: >-
       github.repository == 'seoprime90/intelligent-content-studio' &&
       github.event.workflow_run.event == 'push' &&
-      github.event.workflow_run.head_branch == 'infra/sei-pr85-validation'
+      github.event.workflow_run.head_branch != 'main'
     runs-on: [self-hosted, linux, x64, sei-ephemeral]
     timeout-minutes: 5
     steps:
-      - name: Checkout trusted reporter from default branch
+      - name: Checkout trusted reporter and workflow baselines from main
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - name: Evaluate and publish PR #85 commit statuses
+      - name: Evaluate and publish PR commit statuses
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: python3 .github/scripts/sei_pr85_status_reporter.py
+        run: python3 .github/scripts/sei_pr_status_reporter.py
