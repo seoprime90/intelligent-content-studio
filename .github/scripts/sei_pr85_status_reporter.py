@@ -9,6 +9,8 @@ current head SHA without checking out or trusting PR/validation branch code.
 from __future__ import annotations
 
 import base64
+import hashlib
+import hmac
 import json
 import os
 import re
@@ -23,10 +25,19 @@ from typing import Any, Literal, Protocol
 CommitState = Literal["success", "failure", "pending"]
 
 _HEX_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
 STATUS_CONTEXT_BACKEND = "SEI / PR85 Backend"
 STATUS_CONTEXT_FRONTEND = "SEI / PR85 Frontend"
 STATUS_CONTEXT_COMBINED = "SEI / PR85 Validation"
+
+# Exact SHA-256 digests of approved push-only SEI validation workflows on infra/sei-pr85-validation.
+APPROVED_BACKEND_WORKFLOW_SHA256 = (
+    "67f1e46e5e14e345da8c30c085623dcb83146ff9d65252ba519e2f041dd1df1f"
+)
+APPROVED_FRONTEND_WORKFLOW_SHA256 = (
+    "5115a5f4c4a451982bc5e338b0ea02c8afbe0470275451707417f0921923ff47"
+)
 
 
 @dataclass(frozen=True)
@@ -40,8 +51,10 @@ class ReporterConfig:
     pr_base_branch: str = "main"
     backend_workflow_name: str = "SEI PR85 Backend Validation"
     backend_workflow_path: str = ".github/workflows/sei-pr85-backend.yml"
+    backend_workflow_sha256: str = APPROVED_BACKEND_WORKFLOW_SHA256
     frontend_workflow_name: str = "SEI PR85 Frontend Validation"
     frontend_workflow_path: str = ".github/workflows/sei-pr85-frontend.yml"
+    frontend_workflow_sha256: str = APPROVED_FRONTEND_WORKFLOW_SHA256
 
 
 @dataclass(frozen=True)
@@ -327,88 +340,27 @@ def _compare_covers_pr_head(
     return True, "ok"
 
 
-_BACKEND_REQUIRED_COMMANDS = (
-    "uv run ruff format --check",
-    "uv run ruff check",
-    "uv run mypy",
-    "uv run alembic upgrade head",
-    "uv run pytest",
-)
-_FRONTEND_REQUIRED_COMMANDS = (
-    "bun run lint",
-    "bunx tsc --noEmit",
-    "bun run test",
-    "bun run build",
-)
-_FORBIDDEN_WORKFLOW_MARKERS = (
-    "pull_request:",
-    "pull_request_target:",
-    "workflow_dispatch:",
-    "schedule:",
-    "write-all",
-    "docker.sock",
-    "privileged: true",
-)
-
-
-def _strip_yaml_comments(content: str) -> str:
-    kept: list[str] = []
-    for raw_line in content.splitlines():
-        without_comment = raw_line.split("#", 1)[0].rstrip()
-        if not without_comment.strip():
-            continue
-        kept.append(without_comment)
-    return "\n".join(kept)
-
-
 def _validate_workflow_integrity(
     content: str,
     *,
     kind: Literal["backend", "frontend"],
     config: ReporterConfig,
 ) -> tuple[bool, str]:
-    """Fail-closed check that validation workflows remain push-only, isolated, and intact."""
-    active_text = _strip_yaml_comments(content)
-    if not active_text:
+    """Fail-closed SHA-256 allowlist check of approved SEI validation workflow content."""
+    if not isinstance(content, str) or not content:
         return False, f"Validation {kind} workflow content is empty"
 
-    expected_name = (
-        config.backend_workflow_name if kind == "backend" else config.frontend_workflow_name
+    expected_sha256 = (
+        config.backend_workflow_sha256
+        if kind == "backend"
+        else config.frontend_workflow_sha256
     )
-    normalized_lines = [line.strip() for line in active_text.splitlines()]
-    if f"name: {expected_name}" not in normalized_lines:
-        return False, f"Validation {kind} workflow missing expected name {expected_name!r}"
+    if not _SHA256_RE.match(expected_sha256):
+        return False, f"Configured approved SHA-256 for {kind} workflow is invalid"
 
-    lowered = active_text.lower()
-    for marker in _FORBIDDEN_WORKFLOW_MARKERS:
-        if marker in lowered:
-            return False, f"Validation {kind} workflow contains forbidden directive {marker!r}"
-
-    if ": write" in lowered:
-        return False, f"Validation {kind} workflow grants forbidden write permission"
-
-    if "contents: read" not in normalized_lines:
-        return False, f"Validation {kind} workflow must declare 'contents: read' permission"
-
-    if "push:" not in normalized_lines or f"- {config.validation_branch}" not in normalized_lines:
-        msg = f"Validation {kind} workflow must restrict push to {config.validation_branch!r}"
-        return False, msg
-
-    runs_on_ok = any(
-        " ".join(line.split()) == "runs-on: [self-hosted, linux, x64, sei-ephemeral]"
-        for line in normalized_lines
-    )
-    if not runs_on_ok:
-        return (
-            False,
-            f"Validation {kind} workflow must run on [self-hosted, linux, x64, sei-ephemeral]",
-        )
-
-    required_cmds = _BACKEND_REQUIRED_COMMANDS if kind == "backend" else _FRONTEND_REQUIRED_COMMANDS
-    for cmd in required_cmds:
-        if cmd not in active_text:
-            return False, f"Validation {kind} workflow is missing required check {cmd!r}"
-
+    actual_sha256 = hashlib.sha256(content.encode("utf-8")).hexdigest()
+    if not hmac.compare_digest(actual_sha256, expected_sha256):
+        return False, f"Validation {kind} workflow SHA-256 mismatch (got {actual_sha256[:12]})"
     return True, "ok"
 
 

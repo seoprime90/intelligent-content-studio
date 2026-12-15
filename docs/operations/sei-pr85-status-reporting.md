@@ -63,17 +63,17 @@ or custom repository secret) with explicit minimal permissions:
    changed files match **exactly** `.github/workflows/sei-pr85-backend.yml` and
    `.github/workflows/sei-pr85-frontend.yml` (`added` or `modified`) with no extra,
    missing, or malformed entries.
-4. **Validation workflow content & blob-SHA integrity:** Using `contents: read` at
-   `validation_sha`, the reporter fetches both `.github/workflows/sei-pr85-backend.yml`
-   and `.github/workflows/sei-pr85-frontend.yml`, checks blob SHA parity against the
-   `compare` response when provided, strips YAML comments, and verifies fail-closed
-   invariants: exact workflow `name:`, push-only trigger on `infra/sei-pr85-validation`
-   (no `pull_request`, `pull_request_target`, `workflow_dispatch`, or `schedule`),
-   `contents: read`-only permissions (no `: write` / `write-all`),
-   `runs-on: [self-hosted, linux, x64, sei-ephemeral]`, no `docker.sock` or
-   `privileged: true`, and presence of all required backend (`ruff format --check`,
-   `ruff check`, `mypy`, `alembic upgrade head`, `pytest`) and frontend (`bun run lint`,
-   `bunx tsc --noEmit`, `bun run test`, `bun run build`) commands.
+4. **Validation workflow content & SHA-256 allowlist integrity:** Using
+   `contents: read` at `validation_sha`, the reporter fetches both
+   `.github/workflows/sei-pr85-backend.yml` and `.github/workflows/sei-pr85-frontend.yml`,
+   checks blob SHA parity against the `compare` response when provided, and
+   verifies exact constant-time SHA-256 equality (`hmac.compare_digest`) against
+   the approved workflow digests pinned in
+   [`.github/scripts/sei_pr85_status_reporter.py`](../../.github/scripts/sei_pr85_status_reporter.py).
+   Any modification to either validation workflow (including moving checks into
+   `env` or `echo`, altering permissions, or changing runner/triggers) is rejected
+   fail-closed until the approved SHA-256 hashes are deliberately updated via PR
+   review.
 5. **Fail-closed combined state:** `SEI / PR85 Validation` is marked `success` only
    when **both** backend and frontend runs exist on the **exact same validation
    `head_sha`** with `status == "completed"` and `conclusion == "success"`. Any
