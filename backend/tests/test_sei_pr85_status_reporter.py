@@ -72,40 +72,209 @@ def _make_event(run: dict[str, Any], *, repo: str = _REPO) -> dict[str, Any]:
     }
 
 
-_VALID_BACKEND_YAML = """name: SEI PR85 Backend Validation
-on:
-  push:
-    branches:
-      - infra/sei-pr85-validation
-permissions:
-  contents: read
-jobs:
-  backend:
-    runs-on: [self-hosted, linux, x64, sei-ephemeral]
-    steps:
-      - run: uv run ruff format --check src tests
-      - run: uv run ruff check src tests
-      - run: uv run mypy src
-      - run: uv run alembic upgrade head
-      - run: uv run pytest -v
-"""
+_VALID_BACKEND_YAML = "\n".join(
+    [
+        "name: SEI PR85 Backend Validation",
+        "",
+        "# Dedicated push-only validation branch based on PR #85.",
+        "# Never use pull_request events on the private self-hosted runner.",
+        "on:",
+        "  push:",
+        "    branches:",
+        "      - infra/sei-pr85-validation",
+        "",
+        "permissions:",
+        "  contents: read",
+        "",
+        "concurrency:",
+        "  group: sei-pr85-backend-${{ github.ref }}",
+        "  cancel-in-progress: false",
+        "",
+        "jobs:",
+        "  backend:",
+        "    name: PR85 backend checks on ephemeral SEI runner",
+        "    runs-on: [self-hosted, linux, x64, sei-ephemeral]",
+        "    timeout-minutes: 30",
+        "    services:",
+        "      postgres:",
+        "        image: postgres:17-alpine",
+        "        env:",
+        "          POSTGRES_USER: icpe",
+        "          POSTGRES_PASSWORD: icpe_ci_test_password",
+        "          POSTGRES_DB: icpe_test",
+        "        ports:",
+        "          - 5432:5432",
+        "        options: >-",
+        '          --health-cmd "pg_isready -U icpe -d icpe_test"',
+        "          --health-interval 5s",
+        "          --health-timeout 5s",
+        "          --health-retries 10",
+        "      redis:",
+        "        image: redis:7-alpine",
+        "        ports:",
+        "          - 6379:6379",
+        "        options: >-",
+        '          --health-cmd "redis-cli ping"',
+        "          --health-interval 5s",
+        "          --health-timeout 5s",
+        "          --health-retries 10",
+        "    env:",
+        "      # CI-only values; no production credentials or repository secrets.",
+        "      ICPE_ENV: test",
+        "      ICPE_AUTH_MODE: dev_header",
+        '      ICPE_CREDENTIAL_ENCRYPTION_KEY: ""',
+        (
+            "      ICPE_TEST_DATABASE_URL: postgresql+asyncpg://"
+            "icpe:icpe_ci_test_password@localhost:5432/icpe_test"
+        ),
+        "      REDIS_URL: redis://localhost:6379/0",
+        "      MINIO_ENDPOINT: localhost:9000",
+        "      MINIO_ACCESS_KEY: icpe_minio_ci",
+        "      MINIO_SECRET_KEY: icpe_minio_ci_password",
+        "      MINIO_BUCKET: icpe-media-ci",
+        '      MINIO_USE_SSL: "false"',
+        "    steps:",
+        "      - name: Checkout exact validation commit",
+        "        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4",
+        "",
+        "      - name: Setup uv and Python 3.13",
+        "        uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5",
+        "        with:",
+        '          python-version: "3.13"',
+        "",
+        "      - name: Install backend dependencies",
+        "        working-directory: backend",
+        "        run: uv sync --frozen --dev",
+        "",
+        "      - name: Run Ruff format check",
+        "        working-directory: backend",
+        "        run: uv run ruff format --check src tests",
+        "",
+        "      - name: Run Ruff lint check",
+        "        working-directory: backend",
+        "        run: uv run ruff check src tests",
+        "",
+        "      - name: Run mypy strict type check",
+        "        working-directory: backend",
+        "        run: uv run mypy src",
+        "",
+        "      - name: Validate Alembic upgrade and downgrade cycle",
+        "        working-directory: backend",
+        "        env:",
+        "          MIG_ADMIN_URL: postgresql://icpe:icpe_ci_test_password@localhost:5432/icpe_test",
+        (
+            "          DATABASE_URL_SYNC: postgresql+psycopg://"
+            "icpe:icpe_ci_test_password@localhost:5432/icpe_mig_ci"
+        ),
+        (
+            "          DATABASE_URL: postgresql+asyncpg://"
+            "icpe:icpe_ci_test_password@localhost:5432/icpe_mig_ci"
+        ),
+        "        run: |",
+        '          uv run python -c "',
+        "          import os, psycopg",
+        "          with psycopg.connect(os.environ['MIG_ADMIN_URL'], autocommit=True) as conn:",
+        "              conn.execute('DROP DATABASE IF EXISTS icpe_mig_ci')",
+        "              conn.execute('CREATE DATABASE icpe_mig_ci OWNER icpe')",
+        '          "',
+        "          uv run alembic upgrade head",
+        "          uv run alembic downgrade base",
+        "          uv run alembic upgrade head",
+        "",
+        "      - name: Drop temporary Alembic validation database",
+        "        if: always()",
+        "        working-directory: backend",
+        "        env:",
+        "          MIG_ADMIN_URL: postgresql://icpe:icpe_ci_test_password@localhost:5432/icpe_test",
+        "        run: |",
+        '          uv run python -c "',
+        "          import os, psycopg",
+        "          with psycopg.connect(os.environ['MIG_ADMIN_URL'], autocommit=True) as conn:",
+        "              conn.execute('DROP DATABASE IF EXISTS icpe_mig_ci WITH (FORCE)')",
+        '          "',
+        "",
+        "      - name: Start isolated MinIO CI service",
+        "        run: |",
+        "          docker run -d --name icpe-ci-minio \\",
+        "            -p 127.0.0.1:9000:9000 \\",
+        "            -e MINIO_ROOT_USER=icpe_minio_ci \\",
+        "            -e MINIO_ROOT_PASSWORD=icpe_minio_ci_password \\",
+        (
+            "            cgr.dev/chainguard/minio@sha256:a297e7c5e7f9f28dc7915c"
+            "ccf952f9a0acda26a1e22f667a502b1c751eee7096 server /data"
+        ),
+        "          for i in $(seq 1 30); do",
+        "            if curl -sf http://127.0.0.1:9000/minio/health/live; then",
+        "              exit 0",
+        "            fi",
+        "            sleep 1",
+        "          done",
+        "          docker logs icpe-ci-minio",
+        "          exit 1",
+        "",
+        "      - name: Run pytest suite against isolated PostgreSQL and MinIO",
+        "        working-directory: backend",
+        "        run: uv run pytest -v",
+        "",
+        "      - name: Stop isolated MinIO CI service",
+        "        if: always()",
+        "        run: docker rm -f icpe-ci-minio || true",
+        "",
+    ]
+)
 
-_VALID_FRONTEND_YAML = """name: SEI PR85 Frontend Validation
-on:
-  push:
-    branches:
-      - infra/sei-pr85-validation
-permissions:
-  contents: read
-jobs:
-  frontend:
-    runs-on: [self-hosted, linux, x64, sei-ephemeral]
-    steps:
-      - run: bun run lint
-      - run: bunx tsc --noEmit
-      - run: bun run test
-      - run: bun run build
-"""
+_VALID_FRONTEND_YAML = "\n".join(
+    [
+        "name: SEI PR85 Frontend Validation",
+        "",
+        "# Dedicated push-only validation branch based on PR #85.",
+        "# Never use pull_request events on the private self-hosted runner.",
+        "on:",
+        "  push:",
+        "    branches:",
+        "      - infra/sei-pr85-validation",
+        "",
+        "permissions:",
+        "  contents: read",
+        "",
+        "concurrency:",
+        "  group: sei-pr85-frontend-${{ github.ref }}",
+        "  cancel-in-progress: false",
+        "",
+        "jobs:",
+        "  frontend:",
+        "    name: PR85 frontend checks on ephemeral SEI runner",
+        "    runs-on: [self-hosted, linux, x64, sei-ephemeral]",
+        "    timeout-minutes: 20",
+        "    steps:",
+        "      - name: Checkout exact validation commit",
+        "        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4",
+        "",
+        "      - name: Setup Node.js 22",
+        "        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4",
+        "        with:",
+        '          node-version: "22"',
+        "",
+        "      - name: Setup Bun",
+        "        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0",
+        "",
+        "      - name: Install frontend dependencies from frozen lockfile",
+        "        run: bun install --frozen-lockfile",
+        "",
+        "      - name: Run ESLint",
+        "        run: bun run lint",
+        "",
+        "      - name: Run TypeScript type check",
+        "        run: bunx tsc --noEmit",
+        "",
+        "      - name: Run Vitest unit tests",
+        "        run: bun run test",
+        "",
+        "      - name: Run production Vite + Nitro build",
+        "        run: bun run build",
+        "",
+    ]
+)
 
 
 class _FakeGitHubClient:
@@ -532,7 +701,19 @@ class SeiPr85StatusReporterTests(unittest.TestCase):
             path=".github/workflows/sei-pr85-backend.yml",
         )
         tampered_backends = [
-            _VALID_BACKEND_YAML.replace("uv run pytest -v", "echo ok # uv run pytest -v"),
+            # Move required commands into env or echo instead of executing real checks.
+            _VALID_BACKEND_YAML.replace(
+                "run: uv run pytest -v",
+                'env:\n          FAKE_CMD: "uv run pytest -v"\n        run: echo skipped',
+            ),
+            _VALID_BACKEND_YAML.replace(
+                "run: uv run pytest -v",
+                'run: echo "uv run pytest -v"',
+            ),
+            _VALID_BACKEND_YAML.replace(
+                "name: Run mypy strict type check\n",
+                "name: uv run mypy src\n",
+            ).replace("run: uv run mypy src", "run: echo skipped"),
             _VALID_BACKEND_YAML.replace(
                 "[self-hosted, linux, x64, sei-ephemeral]",
                 "ubuntu-latest",
@@ -542,6 +723,7 @@ class SeiPr85StatusReporterTests(unittest.TestCase):
             _VALID_BACKEND_YAML + "\n      - run: ls /var/run/docker.sock\n",
         ]
         for bad_yaml in tampered_backends:
+            self.assertNotEqual(bad_yaml, _VALID_BACKEND_YAML)
             client = _FakeGitHubClient(
                 runs=[backend_run],
                 files={
@@ -556,20 +738,29 @@ class SeiPr85StatusReporterTests(unittest.TestCase):
             self.assertFalse(res.published)
             self.assertEqual(client.published_statuses, [])
 
-        # Tampered frontend workflow (missing build check) must also fail closed.
-        bad_fe_client = _FakeGitHubClient(
-            runs=[backend_run],
-            files={
-                ".github/workflows/sei-pr85-backend.yml": (_VALID_BACKEND_YAML, "blob-backend-1"),
-                ".github/workflows/sei-pr85-frontend.yml": (
-                    _VALID_FRONTEND_YAML.replace("bun run build", "echo skipped"),
-                    "blob-frontend-1",
-                ),
-            },
-        )
-        res_fe = evaluate_and_report(_make_event(backend_run), bad_fe_client)
-        self.assertFalse(res_fe.published)
-        self.assertEqual(bad_fe_client.published_statuses, [])
+        # Tampered frontend workflow (command moved to echo/env or altered) must fail closed.
+        tampered_frontends = [
+            _VALID_FRONTEND_YAML.replace(
+                "run: bun run build",
+                'env:\n          FAKE_CMD: "bun run build"\n        run: echo skipped',
+            ),
+            _VALID_FRONTEND_YAML.replace("run: bun run test", 'run: echo "bun run test"'),
+        ]
+        for bad_fe_yaml in tampered_frontends:
+            self.assertNotEqual(bad_fe_yaml, _VALID_FRONTEND_YAML)
+            bad_fe_client = _FakeGitHubClient(
+                runs=[backend_run],
+                files={
+                    ".github/workflows/sei-pr85-backend.yml": (
+                        _VALID_BACKEND_YAML,
+                        "blob-backend-1",
+                    ),
+                    ".github/workflows/sei-pr85-frontend.yml": (bad_fe_yaml, "blob-frontend-1"),
+                },
+            )
+            res_fe = evaluate_and_report(_make_event(backend_run), bad_fe_client)
+            self.assertFalse(res_fe.published)
+            self.assertEqual(bad_fe_client.published_statuses, [])
 
         # Blob SHA mismatch between compare and contents API must fail closed.
         sha_mismatch_client = _FakeGitHubClient(
