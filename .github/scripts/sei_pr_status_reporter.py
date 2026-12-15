@@ -10,6 +10,7 @@ trusting PR/validation branch code or workflow artifacts.
 from __future__ import annotations
 
 import base64
+import binascii
 import hashlib
 import hmac
 import json
@@ -187,6 +188,10 @@ class UrllibGitHubClient:
             raise RuntimeError(
                 f"GitHub API network error ({method} {path}): {type(exc.reason).__name__}"
             ) from None
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise RuntimeError(
+                f"GitHub API malformed response ({method} {path}): {type(exc).__name__}"
+            ) from None
 
     def get_pull_request(self, pr_number: int) -> dict[str, Any]:
         data = self._request("GET", f"/repos/{self._repo}/pulls/{pr_number}")
@@ -216,7 +221,12 @@ class UrllibGitHubClient:
             raise RuntimeError(f"Unexpected contents payload for {path!r}")
         if data.get("encoding") != "base64" or not isinstance(data.get("content"), str):
             raise RuntimeError(f"Unsupported contents encoding for {path!r}")
-        decoded = base64.b64decode(data["content"]).decode("utf-8")
+        try:
+            compact_b64 = data["content"].replace("\n", "").replace("\r", "")
+            decoded = base64.b64decode(compact_b64, validate=True).decode("utf-8")
+        except (binascii.Error, UnicodeDecodeError) as exc:
+            msg = f"Invalid contents payload for {path!r}: {type(exc).__name__}"
+            raise RuntimeError(msg) from None
         blob_sha = data.get("sha")
         return decoded, blob_sha if isinstance(blob_sha, str) else None
 
@@ -226,7 +236,7 @@ class UrllibGitHubClient:
                 "branch": branch,
                 "head_sha": head_sha,
                 "event": "push",
-                "per_page": "50",
+                "per_page": "100",
             }
         )
         data = self._request("GET", f"/repos/{self._repo}/actions/runs?{query}")
@@ -238,7 +248,7 @@ class UrllibGitHubClient:
         return [r for r in runs if isinstance(r, dict)]
 
     def get_commit_statuses(self, sha: str) -> dict[str, tuple[str, str, str | None]]:
-        data = self._request("GET", f"/repos/{self._repo}/commits/{sha}/status")
+        data = self._request("GET", f"/repos/{self._repo}/commits/{sha}/status?per_page=100")
         if not isinstance(data, dict):
             raise RuntimeError("Unexpected combined commit status payload type from GitHub API")
         raw_statuses = data.get("statuses")
@@ -317,6 +327,22 @@ def map_run_state(run: dict[str, Any] | None) -> CommitState:
     return "failure"
 
 
+def _safe_nonneg_int(value: Any, *, default: int = 0) -> int:
+    if isinstance(value, bool):
+        return default
+    if isinstance(value, int):
+        return value if value >= 0 else default
+    return default
+
+
+def _run_sort_key(run: dict[str, Any]) -> tuple[int, int, int]:
+    return (
+        _safe_nonneg_int(run.get("run_number")),
+        _safe_nonneg_int(run.get("run_attempt"), default=1),
+        _safe_nonneg_int(run.get("id")),
+    )
+
+
 def _select_latest_run(
     runs: list[dict[str, Any]],
     *,
@@ -344,10 +370,7 @@ def _select_latest_run(
         matching.append(run)
     if not matching:
         return None
-    return max(
-        matching,
-        key=lambda r: (int(r.get("run_number") or 0), int(r.get("id") or 0)),
-    )
+    return max(matching, key=_run_sort_key)
 
 
 def _merge_trigger_run(
@@ -356,9 +379,13 @@ def _merge_trigger_run(
 ) -> dict[str, Any]:
     if listed is None:
         return trigger_run
-    listed_key = (int(listed.get("run_number") or 0), int(listed.get("id") or 0))
-    trigger_key = (int(trigger_run.get("run_number") or 0), int(trigger_run.get("id") or 0))
-    return trigger_run if trigger_key >= listed_key else listed
+    listed_key = _run_sort_key(listed)
+    trigger_key = _run_sort_key(trigger_run)
+    if trigger_key > listed_key:
+        return trigger_run
+    if trigger_key == listed_key and listed.get("status") != "completed":
+        return trigger_run
+    return listed
 
 
 def _safe_target_url(run: dict[str, Any] | None, expected_repo: str) -> str | None:
@@ -619,6 +646,13 @@ def evaluate_and_report(
             reason=f"Rejected unexpected or missing repository: {repo_full!r}",
         )
 
+    action = event_payload.get("action")
+    if action is not None and action != "completed":
+        return ReportOutcome(
+            published=False,
+            reason=f"Rejected non-completed workflow_run action: {action!r}",
+        )
+
     trigger_run = event_payload.get("workflow_run")
     if not isinstance(trigger_run, dict):
         return ReportOutcome(published=False, reason="Missing workflow_run payload")
@@ -736,10 +770,13 @@ def evaluate_and_report(
     )
     if trigger_kind == "backend":
         backend_run = _merge_trigger_run(backend_run, trigger_run)
-        latest_trigger_run = backend_run
     else:
         frontend_run = _merge_trigger_run(frontend_run, trigger_run)
-        latest_trigger_run = frontend_run
+
+    completed_or_known = [r for r in (backend_run, frontend_run) if r is not None]
+    combined_target_run = (
+        max(completed_or_known, key=_run_sort_key) if completed_or_known else trigger_run
+    )
 
     backend_state = map_run_state(backend_run)
     frontend_state = map_run_state(frontend_run)
@@ -784,7 +821,7 @@ def evaluate_and_report(
                 f"SEI PR #{pr_num} validation {combined_state} on {short_val} "
                 f"(backend={backend_state}, frontend={frontend_state})"
             ),
-            target_url=_safe_target_url(latest_trigger_run, cfg.expected_repo),
+            target_url=_safe_target_url(combined_target_run, cfg.expected_repo),
         ),
     ]
 

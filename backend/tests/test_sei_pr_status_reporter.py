@@ -559,6 +559,32 @@ class SeiPrStatusReporterTests(unittest.TestCase):
         self.assertEqual(by_ctx[STATUS_CONTEXT_BACKEND].state, "success")
         self.assertEqual(by_ctx[STATUS_CONTEXT_COMBINED].state, "success")
 
+        # Out-of-order re-run attempt (attempt 1 failed after attempt 2 passed).
+        attempt1_failed = dict(be_run, run_attempt=1, conclusion="failure")
+        attempt2_passed = dict(be_run, run_attempt=2, conclusion="success")
+        client_attempt = _FakeGitHubClient(runs=[attempt2_passed, fe_run])
+        res_attempt = evaluate_and_report(_make_event(attempt1_failed), client_attempt)
+        self.assertTrue(res_attempt.published)
+        by_ctx_attempt = {s.context: s for s in client_attempt.published_statuses}
+        self.assertEqual(by_ctx_attempt[STATUS_CONTEXT_BACKEND].state, "success")
+        self.assertEqual(by_ctx_attempt[STATUS_CONTEXT_COMBINED].state, "success")
+
+        # Concurrent completion: backend reporter sees both done -> frontend reporter skips all 3.
+        client_conc = _FakeGitHubClient(runs=[be_run, fe_run])
+        conc_1 = evaluate_and_report(_make_event(be_run), client_conc)
+        conc_2 = evaluate_and_report(_make_event(fe_run), client_conc)
+        self.assertTrue(conc_1.published)
+        self.assertTrue(conc_2.published)
+        self.assertEqual(len(client_conc.published_statuses), 3)
+        self.assertEqual(conc_2.skipped_duplicates, 3)
+
+        # Non-completed event action is rejected fail-closed.
+        non_completed_event = _make_event(be_run)
+        non_completed_event["action"] = "requested"
+        client_action = _FakeGitHubClient(runs=[be_run, fe_run])
+        self.assertFalse(evaluate_and_report(non_completed_event, client_action).published)
+        self.assertEqual(client_action.published_statuses, [])
+
     def test_rejects_invalid_workflow_branch_repo_event_and_closed_pr(self) -> None:
         bad_runs = [
             _make_run(run_id=1, name="Evil CI", path=".github/workflows/sei-backend-ci.yml"),
@@ -712,6 +738,37 @@ class SeiPrStatusReporterTests(unittest.TestCase):
             api_client.get_pull_request(99)
         self.assertIn("HTTP 403", str(ctx.exception))
         self.assertNotIn(secret_token, str(ctx.exception))
+
+        # Malformed JSON or base64 API responses fail closed with sanitized RuntimeError.
+        class _BadResp:
+            def __init__(self, body: bytes) -> None:
+                self._body = body
+
+            def __enter__(self) -> _BadResp:
+                return self
+
+            def __exit__(self, *args: Any) -> None:
+                return None
+
+            def read(self) -> bytes:
+                return self._body
+
+        with (
+            patch("urllib.request.urlopen", return_value=_BadResp(b"{not-json")),
+            self.assertRaises(RuntimeError) as bad_json_ctx,
+        ):
+            api_client.get_pull_request(99)
+        self.assertIn("malformed response", str(bad_json_ctx.exception))
+        self.assertNotIn(secret_token, str(bad_json_ctx.exception))
+
+        bad_b64_payload = b'{"type":"file","encoding":"base64","content":"!!!","sha":"abc"}'
+        with (
+            patch("urllib.request.urlopen", return_value=_BadResp(bad_b64_payload)),
+            self.assertRaises(RuntimeError) as bad_b64_ctx,
+        ):
+            api_client.get_file_content(".github/workflows/sei-backend-ci.yml", ref="main")
+        self.assertIn("Invalid contents payload", str(bad_b64_ctx.exception))
+        self.assertNotIn(secret_token, str(bad_b64_ctx.exception))
 
 
 if __name__ == "__main__":
