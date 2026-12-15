@@ -112,9 +112,7 @@ class _FakeGitHubClient:
 
     def list_workflow_runs(self, *, branch: str, head_sha: str) -> list[dict[str, Any]]:
         return [
-            r
-            for r in self.runs
-            if r.get("head_branch") == branch and r.get("head_sha") == head_sha
+            r for r in self.runs if r.get("head_branch") == branch and r.get("head_sha") == head_sha
         ]
 
     def create_commit_status(self, status: Any) -> None:
