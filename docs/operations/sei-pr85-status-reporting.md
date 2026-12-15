@@ -63,10 +63,47 @@ or custom repository secret) with explicit minimal permissions:
    changed files match **exactly** `.github/workflows/sei-pr85-backend.yml` and
    `.github/workflows/sei-pr85-frontend.yml` (`added` or `modified`) with no extra,
    missing, or malformed entries.
-4. **Fail-closed combined state:** `SEI / PR85 Validation` is marked `success` only
+4. **Validation workflow content & blob-SHA integrity:** Using `contents: read` at
+   `validation_sha`, the reporter fetches both `.github/workflows/sei-pr85-backend.yml`
+   and `.github/workflows/sei-pr85-frontend.yml`, checks blob SHA parity against the
+   `compare` response when provided, strips YAML comments, and verifies fail-closed
+   invariants: exact workflow `name:`, push-only trigger on `infra/sei-pr85-validation`
+   (no `pull_request`, `pull_request_target`, `workflow_dispatch`, or `schedule`),
+   `contents: read`-only permissions (no `: write` / `write-all`),
+   `runs-on: [self-hosted, linux, x64, sei-ephemeral]`, no `docker.sock` or
+   `privileged: true`, and presence of all required backend (`ruff format --check`,
+   `ruff check`, `mypy`, `alembic upgrade head`, `pytest`) and frontend (`bun run lint`,
+   `bunx tsc --noEmit`, `bun run test`, `bun run build`) commands.
+5. **Fail-closed combined state:** `SEI / PR85 Validation` is marked `success` only
    when **both** backend and frontend runs exist on the **exact same validation
    `head_sha`** with `status == "completed"` and `conclusion == "success"`. Any
    non-success conclusion (`failure`, `cancelled`, `timed_out`, etc.) maps to
    `failure`; missing or in-progress runs map to `pending`.
-5. **No token/secret exposure:** `GITHUB_TOKEN` is passed via `env:` rather than
+6. **No token/secret exposure:** `GITHUB_TOKEN` is passed via `env:` rather than
    shell string interpolation, and API error messages redact/omit request headers.
+
+## Phase 1 SEI Ephemeral Runner Isolation Assessment
+
+Based on [`deploy/sei/sei-actions-runner.service`](../../deploy/sei/sei-actions-runner.service),
+[`deploy/sei/sei-jit-gen.sh`](../../deploy/sei/sei-jit-gen.sh),
+[`deploy/sei/sei-cleanup.sh`](../../deploy/sei/sei-cleanup.sh), and
+[`docs/adr/ADR-014-sei-phase1-runner-isolation-architecture.md`](../adr/ADR-014-sei-phase1-runner-isolation-architecture.md):
+
+- **Privilege separation:** Runner execution runs as unprivileged `gh-runner`
+  (`RUNNER_ALLOW_RUNASROOT=0`, no `sudo`, `/etc/sei-runner` is `0700 root:root`,
+  `app.pem` is `0400 root:root`, `/opt/actions-runner` is `0755 root:root`).
+- **Docker socket scope:** Active jobs receive `DOCKER_HOST=unix:///run/user/<gh-uid>/docker.sock`
+  (an unprivileged Rootless Docker socket owned by `gh-runner`), **not** a rootful
+  host `/var/run/docker.sock`.
+- **Post-job teardown:** `ExecStopPost=+/usr/local/sbin/sei-cleanup.sh` runs as `root`
+  in fail-closed mode (`cleanup.failed` / `home.clean`), shreds the single-use `tmpfs`
+  `jitconfig`, stops Rootless Docker and `user@<uid>.service`, `SIGKILL`s all
+  `gh-runner` processes, wipes `/home/gh-runner` and `/tmp` entries owned by
+  `gh-runner`, and restarts Rootless Docker cleanly before the next job.
+- **Residual Phase 1 boundary (why `pull_request` must stay blocked):** During an
+  active job, executed workflow code shares the VM kernel, outbound VM network, and
+  access to `gh-runner`'s Rootless Docker socket and job-scoped `GITHUB_TOKEN`. Because
+  Phase 1 does not yet provide per-job disposable Proxmox VM snapshots (deferred to
+  Phase 2+ in ADR-014), untrusted `pull_request` code must never run on
+  `sei-ephemeral`. `sei-pr85-status-reporter.yml` complies by running via
+  `workflow_run` strictly from `main` without checking out PR or validation code.
