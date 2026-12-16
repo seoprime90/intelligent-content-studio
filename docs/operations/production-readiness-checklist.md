@@ -22,7 +22,7 @@ To keep operational ownership unambiguous, each control is categorized by what i
 
 ## 2. GitHub Actions CI Secrets & Variables
 
-- Workflow file: [`.github/workflows/ci.yml`](../../.github/workflows/ci.yml)
+- Workflow files: [`.github/workflows/sei-backend-ci.yml`](../../.github/workflows/sei-backend-ci.yml), [`.github/workflows/sei-frontend-ci.yml`](../../.github/workflows/sei-frontend-ci.yml), [`.github/workflows/sei-pr-status-reporter.yml`](../../.github/workflows/sei-pr-status-reporter.yml), and [`.github/workflows/release-images.yml`](../../.github/workflows/release-images.yml)
 - **Required GitHub Repository Secrets:** **None.** CI runs strictly with ephemeral test-only configuration against isolated `postgres:17-alpine` and `redis:7-alpine` service containers and `respx`-mocked external APIs.
 - **Required GitHub Repository Variables:** **None.**
 - External credentials (`WP_TEST_*`, `JEV_API_KEY`, `NINE_ROUTER_*`, `GSC_*`) must **never** be added to CI logs or PR workflows.
