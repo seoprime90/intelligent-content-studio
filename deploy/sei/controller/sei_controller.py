@@ -29,6 +29,7 @@ DEFAULT_CONFIG_PATH = "/etc/sei/controller.json"
 GITHUB_API_VERSION = "2022-11-28"
 JOB_ID_RE = re.compile(r"^sei-[0-9a-f]{32}$")
 ACTIVE_RUN_STATUSES = frozenset({"queued", "pending", "waiting", "in_progress"})
+REQUIRED_RUNNER_LABEL = "sei-ephemeral"
 RECENT_JOB_DEDUP_TTL_SEC = 60.0
 
 
@@ -243,6 +244,10 @@ class GitHubAppClient:
         owner = self.config.github_owner
         repo = self.config.github_repo
         runner_label_set = {lbl.lower() for lbl in self.config.runner_labels}
+        if REQUIRED_RUNNER_LABEL not in runner_label_set:
+            raise ValueError(
+                f"Controller runner_labels must include required label {REQUIRED_RUNNER_LABEL!r}"
+            )
         excluded = exclude_job_ids or frozenset()
         seen_run_ids: set[int] = set()
         runs_per_page = 50
@@ -296,7 +301,11 @@ class GitHubAppClient:
                             for lbl in job.get("labels", [])
                             if str(lbl).strip()
                         }
-                        if job_labels and job_labels.issubset(runner_label_set):
+                        if (
+                            job_labels
+                            and REQUIRED_RUNNER_LABEL in job_labels
+                            and job_labels.issubset(runner_label_set)
+                        ):
                             return {
                                 "run_id": run_id,
                                 "github_job_id": github_job_id,
@@ -336,6 +345,18 @@ class GitHubAppClient:
         )
         assert resp is not None
         return resp
+
+    def get_job(self, job_id: int) -> dict[str, Any] | None:
+        """Return workflow job metadata from GitHub, or None if not found."""
+        token = self.get_installation_token()
+        owner = self.config.github_owner
+        repo = self.config.github_repo
+        return self._request(
+            "GET",
+            f"/repos/{owner}/{repo}/actions/jobs/{job_id}",
+            bearer_token=token,
+            allow_404=True,
+        )
 
     def get_runner(self, runner_id: int) -> dict[str, Any] | None:
         """Return runner metadata from GitHub, or None if already deregistered."""
@@ -738,6 +759,35 @@ class SeiController:
                 self._interruptible_sleep(1.0)
         return False
 
+    def _was_target_job_consumed(self, target_job: dict[str, Any] | None, runner_id: int) -> bool:
+        """Verify whether the selected github_job_id was actually consumed."""
+        if not target_job:
+            return False
+        github_job_id = target_job.get("github_job_id")
+        if not isinstance(github_job_id, int) or isinstance(github_job_id, bool):
+            return False
+
+        for attempt in range(2):
+            try:
+                job_info = self.github.get_job(github_job_id)
+                if job_info is not None:
+                    job_status = str(job_info.get("status", "")).strip().lower()
+                    assigned_runner_id = job_info.get("runner_id")
+                    if job_status in {"in_progress", "completed"}:
+                        return True
+                    if assigned_runner_id == runner_id:
+                        return True
+            except Exception as exc:
+                LOG.warning(
+                    "Unable to verify target job %s consumption (attempt %d): %s",
+                    github_job_id,
+                    attempt + 1,
+                    exc,
+                )
+            if attempt == 0 and not self._stop_requested:
+                self._interruptible_sleep(1.0)
+        return False
+
     def _active_excluded_job_ids(self) -> set[int]:
         """Prune expired dedup entries and return recently consumed job IDs."""
         now = self.monotonic_fn()
@@ -893,8 +943,15 @@ class SeiController:
             )
 
         self.state.reset_failures()
-        self._record_consumed_job(target_job)
-        self.audit.record("provisioning_succeeded", job_id=job_id, runner_id=runner_id)
+        target_job_consumed = self._was_target_job_consumed(target_job, runner_id)
+        if target_job_consumed:
+            self._record_consumed_job(target_job)
+        self.audit.record(
+            "provisioning_succeeded",
+            job_id=job_id,
+            runner_id=runner_id,
+            target_job_consumed=target_job_consumed,
+        )
         return exit_code
 
     def _interruptible_sleep(self, seconds: float) -> None:

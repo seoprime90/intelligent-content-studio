@@ -83,6 +83,41 @@ class _StubGitHubClient(GitHubAppClient):
         return {"workflow_runs": [], "total_count": 0, "jobs": []}
 
 
+class _LifecycleStubGitHub(_StubGitHubClient):
+    """Stub GitHub client for full run_one_ephemeral_job lifecycle tests."""
+
+    def __init__(
+        self,
+        config: Any,
+        routes: dict[str, dict[str, Any]] | None = None,
+        job_responses: list[dict[str, Any] | Exception | None] | None = None,
+    ) -> None:
+        super().__init__(config, routes or {})
+        self.jit_calls = 0
+        self._job_responses = list(job_responses or [])
+
+    def create_jit_runner(self, runner_name: str) -> dict[str, Any]:
+        self.jit_calls += 1
+        return {
+            "runner": {"id": 888, "ephemeral": True},
+            "encoded_jit_config": "jit-secret-value",
+        }
+
+    def get_runner(self, runner_id: int) -> dict[str, Any] | None:
+        return None  # consumed by GitHub
+
+    def delete_runner(self, runner_id: int) -> bool:
+        return False
+
+    def get_job(self, job_id: int) -> dict[str, Any] | None:
+        if not self._job_responses:
+            return {"id": job_id, "status": "completed", "runner_id": 888}
+        nxt = self._job_responses.pop(0)
+        if isinstance(nxt, Exception):
+            raise nxt
+        return nxt
+
+
 class _FakeProcess:
     def __init__(self, returncode: int = 0) -> None:
         self._rc = returncode
@@ -243,6 +278,60 @@ class TestSeiControllerJobDiscovery(unittest.TestCase):
         }
         client = _StubGitHubClient(self.config, routes)
         self.assertIsNone(client.find_queued_matching_job())
+
+    def test_rejects_jobs_missing_sei_ephemeral_label_and_accepts_valid_sei_labels(
+        self,
+    ) -> None:
+        for labels in (["self-hosted"], ["self-hosted", "linux", "x64"]):
+            with self.subTest(rejected_labels=labels):
+                routes = {
+                    _runs_url(1): {
+                        "total_count": 1,
+                        "workflow_runs": [{"id": 210, "status": "pending"}],
+                    },
+                    _jobs_url(210, 1): {
+                        "jobs": [
+                            {
+                                "id": 310,
+                                "name": "Generic self-hosted job",
+                                "status": "queued",
+                                "runner_id": 0,
+                                "labels": labels,
+                            }
+                        ]
+                    },
+                }
+                client = _StubGitHubClient(self.config, routes)
+                self.assertIsNone(client.find_queued_matching_job())
+
+        for labels in (
+            ["sei-ephemeral"],
+            ["self-hosted", "sei-ephemeral"],
+            ["self-hosted", "linux", "x64", "sei-ephemeral"],
+        ):
+            with self.subTest(accepted_labels=labels):
+                routes = {
+                    _runs_url(1): {
+                        "total_count": 1,
+                        "workflow_runs": [{"id": 211, "status": "pending"}],
+                    },
+                    _jobs_url(211, 1): {
+                        "jobs": [
+                            {
+                                "id": 311,
+                                "name": "Explicit SEI job",
+                                "status": "queued",
+                                "runner_id": 0,
+                                "labels": labels,
+                            }
+                        ]
+                    },
+                }
+                client = _StubGitHubClient(self.config, routes)
+                job = client.find_queued_matching_job()
+                self.assertIsNotNone(job)
+                assert job is not None
+                self.assertEqual(job["github_job_id"], 311)
 
     def test_paginates_workflow_runs_and_jobs(self) -> None:
         page1_runs = [{"id": i, "status": "completed"} for i in range(1, 51)]
@@ -440,6 +529,121 @@ class TestSeiControllerJobDiscovery(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "Post-job cleanup failed"):
             controller.run_one_ephemeral_job({"run_id": 1, "github_job_id": 6001})
         self.assertTrue(state.is_unhealthy())
+
+    def test_runner_consumed_by_different_job_does_not_suppress_selected_job(
+        self,
+    ) -> None:
+        routes = {
+            _runs_url(1): {
+                "total_count": 1,
+                "workflow_runs": [{"id": 800, "status": "pending"}],
+            },
+            _jobs_url(800, 1): {
+                "jobs": [
+                    {
+                        "id": 7001,
+                        "name": "Selected job still queued",
+                        "status": "queued",
+                        "runner_id": 0,
+                        "labels": ["self-hosted", "linux", "x64", "sei-ephemeral"],
+                    }
+                ]
+            },
+        }
+        gh = _LifecycleStubGitHub(
+            self.config,
+            routes=routes,
+            job_responses=[
+                {"id": 7001, "status": "queued", "runner_id": 0},
+                {"id": 7001, "status": "queued", "runner_id": 0},
+            ],
+        )
+        controller = SeiController(
+            self.config,
+            gh,
+            AuditLogger(self.config.audit_log_path),
+            StateStore(self.config.state_dir),
+            runner_fn=lambda *_a, **_kw: subprocess.CompletedProcess(
+                args=[], returncode=0, stdout="", stderr=""
+            ),
+            popen_fn=lambda *_a, **_kw: _FakeProcess(returncode=0),
+            sleep_fn=lambda _s: None,
+        )
+
+        rc = controller.run_one_ephemeral_job({"run_id": 800, "github_job_id": 7001})
+        self.assertEqual(rc, 0)
+        self.assertEqual(controller._active_excluded_job_ids(), set())
+        rediscovered = gh.find_queued_matching_job(
+            exclude_job_ids=controller._active_excluded_job_ids()
+        )
+        self.assertIsNotNone(rediscovered)
+        assert rediscovered is not None
+        self.assertEqual(rediscovered["github_job_id"], 7001)
+
+    def test_job_consumption_handles_eventual_consistency(self) -> None:
+        gh = _LifecycleStubGitHub(
+            self.config,
+            job_responses=[
+                {"id": 7002, "status": "queued", "runner_id": 0},
+                {"id": 7002, "status": "completed", "runner_id": 888},
+            ],
+        )
+        controller = SeiController(
+            self.config,
+            gh,
+            AuditLogger(self.config.audit_log_path),
+            StateStore(self.config.state_dir),
+            runner_fn=lambda *_a, **_kw: subprocess.CompletedProcess(
+                args=[], returncode=0, stdout="", stderr=""
+            ),
+            popen_fn=lambda *_a, **_kw: _FakeProcess(returncode=0),
+            sleep_fn=lambda _s: None,
+        )
+
+        rc = controller.run_one_ephemeral_job({"run_id": 801, "github_job_id": 7002})
+        self.assertEqual(rc, 0)
+        self.assertIn(7002, controller._active_excluded_job_ids())
+
+    def test_failed_verification_and_failed_provisioning_remain_retryable(
+        self,
+    ) -> None:
+        for job_responses in (
+            [RuntimeError("GitHub API 502"), RuntimeError("GitHub API 502")],
+            [None, None],
+        ):
+            with self.subTest(job_responses=job_responses):
+                gh = _LifecycleStubGitHub(self.config, job_responses=job_responses)
+                controller = SeiController(
+                    self.config,
+                    gh,
+                    AuditLogger(self.config.audit_log_path),
+                    StateStore(self.config.state_dir),
+                    runner_fn=lambda *_a, **_kw: subprocess.CompletedProcess(
+                        args=[], returncode=0, stdout="", stderr=""
+                    ),
+                    popen_fn=lambda *_a, **_kw: _FakeProcess(returncode=0),
+                    sleep_fn=lambda _s: None,
+                )
+                rc = controller.run_one_ephemeral_job({"run_id": 802, "github_job_id": 7003})
+                self.assertEqual(rc, 0)
+                self.assertEqual(controller._active_excluded_job_ids(), set())
+
+        # Failed provisioning (exit_code != 0) must also remain retryable
+        gh_fail = _LifecycleStubGitHub(self.config)
+        controller_fail = SeiController(
+            self.config,
+            gh_fail,
+            AuditLogger(self.config.audit_log_path),
+            StateStore(self.config.state_dir),
+            runner_fn=lambda *_a, **_kw: subprocess.CompletedProcess(
+                args=[], returncode=0, stdout="", stderr=""
+            ),
+            popen_fn=lambda *_a, **_kw: _FakeProcess(returncode=1),
+            sleep_fn=lambda _s: None,
+        )
+        with self.assertRaises(_MOD.ProvisioningFailureError):
+            controller_fail.run_one_ephemeral_job({"run_id": 803, "github_job_id": 7004})
+        self.assertEqual(controller_fail._active_excluded_job_ids(), set())
 
 
 if __name__ == "__main__":
