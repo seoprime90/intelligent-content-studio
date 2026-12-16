@@ -1,6 +1,6 @@
 # ICPE Project Status & Internal Auth Roadmap
 
-- **Base `main` SHA:** `1b7626bdffb3fe94995300952e8a26a014eeef24` (`CP07-PR0` merged in PR #52)
+- **Base `main` SHA:** `cb9832b` (`SEI PR CI & Status Reporting` merged in PR #88)
 - **Governing Architecture:** [ADR-005-internal-auth-architecture.md](../adr/ADR-005-internal-auth-architecture.md) (v3, Product Owner Approved)
 - **Git Governance:** Temporary operational controls active under [git-workflow.md](../development/git-workflow.md) ([`RISK-GIT-001`](risk-register.md#risk-git-001))
 
@@ -19,7 +19,7 @@ ICPE is advancing through the **Internal Authentication & Tenant Isolation Found
 | **`AUTH-05`** | **Done / Merged** (PR #11, `1dd93d28c09011ffcf3d4fe0f115555899507bdc`) | Domain `get_tenant_db()`, distinct auth/runtime DSNs, worker session lifecycle, PG17 RLS/runtime regression coverage. | None |
 | **`AUTH-06`** | **Done / Merged** (PR #12, `e860bbc3d01215a8860d78bb66ac6697ad2d129f`) | Operator CLI tests and operating procedures for tenant owner bootstrap and password reset. | `AUTH-01`, `AUTH-02` |
 | **`AUTH-07`** | **Partially Done / Merged** (`BE-01` PR #13 `db84fbfa`; `T1`–`T6` PRs #14–#19 `a964d58b`, `b1423de2`, `87bedd8c`, `55e92fbb`, `80350220`, `dbe071a4`; `AUTH-07-T7` deferred) | `must_change_password` enforcement, auth-aware API client & Vite `/api` proxy, Web Locks + BroadcastChannel refresh, `AuthProvider`, `/login` & invite routes, app-shell guards, and domain auth/demo gating. | `AUTH-02`, `AUTH-04` |
-| **`AUTH-08`** | **Pending** | Target container cgroup Argon2id benchmark, proxy `--forwarded-allow-ips` E2E validation, and launch security regression gates. | `AUTH-01`–`AUTH-07` |
+| **`AUTH-08`** | **Done / Merged (`T1`–`T3`)** (PRs #63–#65, `17a4758`, `3ec73c3`, `e8a496d`) | Production HTTPS CORS & Redis TLS config validation, Uvicorn `--forwarded-allow-ips` E2E proxy tests, and standalone Argon2id benchmark script. | `AUTH-01`–`AUTH-07` |
 
 ## Known Open Items & Pre-Deploy Prerequisites
 - **ADR-005 Text Sync (`§5.1`, `§6.2`, `§8`):** Proposed non-breaking sync diff for `AUTH-02` closure decisions (`1–128` login length, uniform `401`, Redis outage policy, mandatory Origin check) remains unapplied pending separate explicit PO approval.
@@ -45,4 +45,16 @@ ICPE is advancing through the **Internal Authentication & Tenant Isolation Found
 | **`CP07-PR5`** | **Completed** (PR #58, `5c9c9f3`) | `/workflows` Persian RTL UI, approval inbox, controls, event timeline |
 | **`CP07-PR6a`** | **Completed** (PR #59, `af5124c`) | `waiting_external` reconciliation, LangGraph resume semantics, checkpoint corruption quarantine |
 | **`CP07-PR6b`** | **Completed** (PR #60, `678269d`) | Fault injection, terminal WP states, infra resilience, and two-tenant PG17 RLS suite |
-| **`CP07-PR6c`** | **In Progress** | [cp07-workflow-runbooks.md](cp07-workflow-runbooks.md), [worker-runtime.md](worker-runtime.md), [production-readiness-checklist.md](production-readiness-checklist.md) |
+| **`CP07-PR6c`** | **Completed** (PR #61, `9484d7a`) | [cp07-workflow-runbooks.md](cp07-workflow-runbooks.md), [worker-runtime.md](worker-runtime.md), [production-readiness-checklist.md](production-readiness-checklist.md) |
+
+---
+
+## Active Infrastructure & Product Continuation Tasks
+
+| Task ID | Owner | Acceptance Criteria | Dependencies | Risk | Test Plan | Status |
+| --- | --- | --- | --- | --- | --- | --- |
+| **`SEI-CI-01`** | Engineering Manager / Architect | `sei-backend-ci.yml`, `sei-frontend-ci.yml`, and `sei-pr-status-reporter.yml` execute on SEI and publish `SEI / Backend`, `SEI / Frontend`, `SEI / Validation` | `ADR-014`, `ADR-015` | Medium | Push validation on PRs + `main` | **Completed** (PRs #86–#88) |
+| **`SEI-CI-02`** | Engineering Manager / Architect | `release-images.yml` migrated from `ubuntu-latest` to `[self-hosted, linux, x64, sei-ephemeral]` with `type=registry` GHCR cache | `SEI-CI-01` | Medium | SEI PR validation; dry-run/main push on PO merge | **In Review** (PR #89) |
+| **`SEI-CI-03`** | Engineering Manager / Architect | Retire `ci.yml` (`ubuntu-latest` fallback) and document Phase 1 vs. Phase 2 boundaries in `ADR-016` | `SEI-CI-01`, `SEI-CI-02` | Low | SEI PR validation + doc link review | **In Review** (PR #90) |
+| **`SEI-VM-01`** | Infrastructure / PO Approval | Proxmox VM-per-job golden-image cloning, orchestrator, and fail-closed destruction verified end-to-end | PO hypervisor approval | High | End-to-end VM create/job/destroy test | **Blocked (Awaiting PO Approval)** |
+| **`PR-85`** | Integration / Engineering | GSC PEM normalization, SEO feedback, Rank Math sync; do not weaken `sei-pr-status-reporter.py` checks | `SEI-CI-01` | Medium | `SEI / PR85 Validation` + PO merge approval | **Open (Awaiting PO Merge)** |
