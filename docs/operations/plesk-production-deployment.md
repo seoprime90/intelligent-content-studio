@@ -115,7 +115,7 @@ Three distinct PostgreSQL roles are preserved:
 
 All required variables are templated in `.env.plesk.example`:
 - **Images:** `ICPE_BACKEND_IMAGE`, `ICPE_FRONTEND_IMAGE`
-- **Origin & Network:** `ICPE_CORS_ORIGINS` (`https://icpe.pakzhi.com`), optional `ICPE_PLESK_SUBNET`, `ICPE_PLESK_IP_RANGE`, `ICPE_PLESK_GATEWAY`, optional `ICPE_PLESK_SUBNET`, `ICPE_PLESK_IP_RANGE`, `ICPE_PLESK_GATEWAY`
+- **Origin & Network:** `ICPE_CORS_ORIGINS` (`https://icpe.pakzhi.com`), optional `ICPE_PLESK_SUBNET`, `ICPE_PLESK_IP_RANGE`, `ICPE_PLESK_GATEWAY`
 - **PostgreSQL:** `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB`, `ICPE_APP_RUNTIME_PASSWORD`, `ICPE_AUTH_LOGIN_PASSWORD`, `DATABASE_URL`, `ICPE_AUTH_DATABASE_URL`, `DATABASE_URL_MIGRATOR`, `DATABASE_URL_SYNC`
 - **Redis TLS:** `REDIS_PASSWORD`, `REDIS_URL` (`rediss://...`)
 - **MinIO TLS:** `MINIO_ACCESS_KEY`, `MINIO_SECRET_KEY`, `MINIO_BUCKET`
@@ -182,7 +182,7 @@ location / {
 | `worker-media-process` | `GET http://127.0.0.1:8081/readyz` (15s/10s/5) | 1.0 | 768m |
 | `worker-media-retention` | `GET http://127.0.0.1:8081/readyz` (15s/10s/5) | 0.25 | 256m |
 
-Total ceiling: **~6.75 vCPU / ~5.2 GiB RAM** (excluding one-shot init/migrate once exited: **~6.0 vCPU / ~4.7 GiB RAM**).
+Total ceiling: **6.75 vCPU / 5.50 GiB RAM (5632 MiB)** (excluding one-shot init/migrate once exited: **6.00 vCPU / 5.00 GiB RAM (5120 MiB)**).
 
 ---
 
@@ -209,8 +209,8 @@ Total ceiling: **~6.75 vCPU / ~5.2 GiB RAM** (excluding one-shot init/migrate on
 
 ## 12. Known Limitations & Unresolved Blockers
 
-1. **GHCR image existence for `3ed3542763866936fccca3a56fa97ba78278377f` unverified** from this sandbox (GHCR token endpoint unreachable / `unauthorized` on prior check of `c9e8503`). Must verify or trigger `release-images.yml` before deploying.
+1. **Production Plesk pull verification for `a075c2ac98a295026f7f9efc87713625e1ce99dc` pending:** The release workflow published both immutable images to GHCR, but pulling them from the production Plesk host has not yet been executed.
 2. **Target subnet `172.30.0.0/24` collision check pending** on the Plesk host (`docker network inspect`). Override `ICPE_PLESK_SUBNET` / `ICPE_PLESK_IP_RANGE` / `ICPE_PLESK_GATEWAY` if needed.
-3. **Host resource capacity check pending** (~4.7 GiB RAM steady-state limit across all ICPE containers alongside existing Plesk services and existing MinIO).
+3. **Host resource capacity check pending** (`5.00 GiB` / `5120 MiB` RAM steady-state limit, `5.50 GiB` / `5632 MiB` total ceiling across all ICPE containers alongside existing Plesk services and existing MinIO).
 4. **End-to-end live runtime boot** (`tls-init` → `redis`/`minio` TLS → `migrate` → `api` → `frontend` → workers) and **Plesk GUI Nginx reverse proxy** must be verified during an approved staging/initial controlled startup. (Pinned MinIO image `User=65532` has been verified locally via `docker image inspect`.)
 5. **Backup & monitoring automation:** Host-side `pg_dump`/MinIO backups and alerting are separate from the Plesk Compose stack and should be configured before production traffic.
