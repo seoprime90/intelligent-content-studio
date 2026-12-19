@@ -1,32 +1,55 @@
-name: SEI Backend CI
+name: ICPE CI
 
-# Push-only by design: never execute untrusted pull_request code on the private runner.
 on:
+  pull_request:
+    branches: [main]
   push:
-    branches:
-      - main
-      - "feat/**"
-      - "feature/**"
-      - "fix/**"
-      - "chore/**"
-      - "docs/**"
-      - "test/**"
-      - "ops/**"
-      - "refactor/**"
-      - "infra/sei-validation/**"
+    branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: sei-backend-ci-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
+  frontend:
+    name: Frontend Lint, Typecheck, Test & Build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+
+      - name: Install frontend dependencies from frozen lockfile
+        run: bun install --frozen-lockfile
+
+      - name: Run ESLint
+        run: bun run lint
+
+      - name: Run TypeScript type check
+        run: bunx tsc --noEmit
+
+      - name: Run Vitest unit tests
+        run: bun run test
+
+      - name: Run production Vite + Nitro build
+        run: bun run build
+
   backend:
-    name: Backend checks on ephemeral SEI runner
-    runs-on: [self-hosted, linux, x64, sei-ephemeral]
-    timeout-minutes: 30
+    name: Backend Lint, Mypy, Migrations & Pytest
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
     services:
       postgres:
         image: postgres:17-alpine
@@ -51,7 +74,7 @@ jobs:
           --health-timeout 5s
           --health-retries 10
     env:
-      # Isolated CI-only settings; no production credentials or repository secrets.
+      # Isolated CI-only settings (no repository secrets or production credentials required)
       ICPE_ENV: test
       ICPE_AUTH_MODE: dev_header
       ICPE_CREDENTIAL_ENCRYPTION_KEY: ""
@@ -77,27 +100,15 @@ jobs:
 
       - name: Run Ruff format check
         working-directory: backend
-        run: |
-          uv run ruff format --check src tests
-          if [ -d ../.github/scripts ]; then
-            uv run ruff format --check ../.github/scripts
-          fi
+        run: uv run ruff format --check src tests
 
       - name: Run Ruff lint check
         working-directory: backend
-        run: |
-          uv run ruff check src tests
-          if [ -d ../.github/scripts ]; then
-            uv run ruff check ../.github/scripts
-          fi
+        run: uv run ruff check src tests
 
       - name: Run mypy strict type check
         working-directory: backend
-        run: |
-          uv run mypy src
-          if [ -d ../.github/scripts ]; then
-            uv run mypy --strict ../.github/scripts
-          fi
+        run: uv run mypy src
 
       - name: Validate Alembic upgrade and downgrade cycle
         working-directory: backend

@@ -41,8 +41,8 @@ use the editor.
 - `src/lib/api/icpeClient.ts` connects Keyword Intelligence to FastAPI when `/api/v1/health` is reachable; otherwise `SiteProvider` falls back to `DemoBadge`-labelled mock data.
 
 ## Engineering Environment & Agent Roles
-- **Authoritative Source Control:** GitHub (`https://github.com/seoprime90/intelligent-content-studio`, remote `origin`) is the **sole** daily source-control platform. Forgejo and the remote SEI infrastructure are retired from active development workflows; historical ADRs and operational logs referencing them are retained for audit history only.
-- **Primary Workstation:** Debian 13 Desktop (`amdusr`) hosts local development services (PostgreSQL, Redis, MinIO via `docker-compose.dev.yml`) and the unprivileged GitHub Actions self-hosted runner (`debian13-desktop`, ID `247`, user `github-runner`, without `sudo` or rootful `/var/run/docker.sock` access).
+- **Authoritative Source Control:** GitHub (`https://github.com/seoprime90/intelligent-content-studio`, remote `origin`) is the **sole** daily source-control platform.
+- **Primary Workstation:** Debian 13 Desktop (`amdusr`) hosts local development services (PostgreSQL, Redis, MinIO via `docker-compose.dev.yml`). CI runs on standard GitHub-hosted `ubuntu-latest` runners via `.github/workflows/ci.yml` and `.github/workflows/release-images.yml`.
 - **Antigravity:** Engineering Manager, Architect, work coordinator, independent reviewer, and infrastructure/documentation coordinator.
 - **Codex:** Principal Software Engineer responsible for backend/frontend implementation, Docker Compose and CI workflow updates, testing, debugging, and technical documentation changes.
 - **Parallel Work Isolation:** Assign one owner per task. Parallel work MUST use separate branches in isolated Git worktrees; never edit the same shared file concurrently or overwrite uncommitted worktrees.
