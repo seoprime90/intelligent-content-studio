@@ -3,7 +3,7 @@
 > **Status:** Prepared for independent review (Codex) and Product Owner approval. **Not deployed.**
 > **Target:** Plesk Obsidian 18.0.83 / Debian 13 / Docker 29.10.2 / Docker Compose v5.8.1
 > **Domain:** `https://icpe.pishrotak.ir` (TLS managed by Plesk Nginx)
-> **Source branch:** `deployment/plesk-production` (branched from `origin/main` @ `c9e8503a193c37c5654da278dc6f3b6af0be386f`)
+> **Source branch:** `deployment/plesk-production` (rebased onto `origin/main` @ `3ed3542763866936fccca3a56fa97ba78278377f`)
 
 ---
 
@@ -40,15 +40,15 @@
 
 ## 3. Container Image Status & Build Prerequisites
 
-- **`origin/main` SHA:** `c9e8503a193c37c5654da278dc6f3b6af0be386f` (PR #97).
-- **Previously supplied SHA:** `f5f6a76f1fda3f1bfd60a0a44884eff3c4bc2159` (PR #92). It **predates PR #85 (`da3d767`)** and is missing GSC/SEO/RankMath fixes in both backend and frontend. Do **not** assume `f5f6a76` is the final production release.
-- **Unresolved blocker:** Automated read-only checks against GHCR from this sandbox could not confirm manifest existence for `sha-c9e8503a193c37c5654da278dc6f3b6af0be386f` (`docker manifest inspect` returned `unauthorized` and anonymous token fetch failed).
+- **`origin/main` SHA:** `3ed3542763866936fccca3a56fa97ba78278377f` (PR #95).
+- **Previously supplied SHA:** `f5f6a76f1fda3f1bfd60a0a44884eff3c4bc2159` (PR #92). It **predates PR #85 (`da3d767`)** and PR #95 (`3ed3542`) and is missing GSC/SEO/RankMath fixes and hardening follow-ups in both backend and frontend. Do **not** assume `f5f6a76` is the final production release.
+- **Unresolved blocker:** GHCR manifest existence for `sha-3ed3542763866936fccca3a56fa97ba78278377f` has not been verified from this sandbox (previous read-only checks on `c9e8503` returned `unauthorized` and anonymous token fetch failed).
 - **How to verify from an internet-connected host (read-only):**
   ```bash
-  docker manifest inspect ghcr.io/seoprime90/icpe-backend:sha-c9e8503a193c37c5654da278dc6f3b6af0be386f
-  docker manifest inspect ghcr.io/seoprime90/icpe-frontend:sha-c9e8503a193c37c5654da278dc6f3b6af0be386f
+  docker manifest inspect ghcr.io/seoprime90/icpe-backend:sha-3ed3542763866936fccca3a56fa97ba78278377f
+  docker manifest inspect ghcr.io/seoprime90/icpe-frontend:sha-3ed3542763866936fccca3a56fa97ba78278377f
   ```
-- **If the `c9e8503` images do not yet exist in GHCR (requires separate PO approval to execute):**
+- **If the `3ed3542` images do not yet exist in GHCR (requires separate PO approval to execute):**
   - Trigger `.github/workflows/release-images.yml` via GitHub Actions **`workflow_dispatch`** on branch `main` (or push a release tag `v*.*.*`).
   - Prerequisites: GitHub Actions enabled on `seoprime90/intelligent-content-studio`, `packages: write` permission (already defined in workflow), and `VITE_ICPE_API_URL=/api/v1` (already configured in workflow).
   - Do **not** build/push manually from a dirty local workstation.
@@ -213,7 +213,7 @@ Total ceiling: **~6.75 vCPU / ~5.2 GiB RAM** (excluding one-shot init/migrate on
 
 ## 12. Known Limitations & Unresolved Blockers
 
-1. **GHCR image existence for `c9e8503a193c37c5654da278dc6f3b6af0be386f` unverified** from this sandbox (GHCR token endpoint unreachable / `unauthorized`). Must verify or trigger `release-images.yml` before deploying.
+1. **GHCR image existence for `3ed3542763866936fccca3a56fa97ba78278377f` unverified** from this sandbox (GHCR token endpoint unreachable / `unauthorized` on prior check of `c9e8503`). Must verify or trigger `release-images.yml` before deploying.
 2. **Target subnet `172.30.0.0/24` collision check pending** on the Plesk host (`docker network inspect`). Override `ICPE_PLESK_SUBNET` / `ICPE_PLESK_IP_RANGE` / `ICPE_PLESK_GATEWAY` if needed.
 3. **Host resource capacity check pending** (~4.7 GiB RAM steady-state limit across all ICPE containers alongside existing Plesk services and existing MinIO).
 4. **End-to-end live runtime boot** (`tls-init` → `redis`/`minio` TLS → `migrate` → `api` → `frontend` → workers) and **Plesk GUI Nginx reverse proxy** must be verified during an approved staging/initial controlled startup. (Pinned MinIO image `User=65532` has been verified locally via `docker image inspect`.)
