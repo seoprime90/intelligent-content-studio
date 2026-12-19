@@ -3,7 +3,7 @@
 > **Status:** Prepared for independent review (Codex) and Product Owner approval. **Not deployed.**
 > **Target:** Plesk Obsidian 18.0.83 / Debian 13 / Docker 29.10.2 / Docker Compose v5.8.1
 > **Domain:** `https://icpe.pakzhi.com` (TLS managed by Plesk Nginx; public DNS is IPv4-only)
-> **Source branch:** `deployment/plesk-production` (rebased onto `origin/main` @ `3ed3542763866936fccca3a56fa97ba78278377f`)
+> **Source branch:** `deployment/plesk-ipv4-pakzhi` (based on `main` @ `a075c2ac98a295026f7f9efc87713625e1ce99dc`)
 
 ---
 
