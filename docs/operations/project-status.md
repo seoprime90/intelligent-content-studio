@@ -1,6 +1,6 @@
 # ICPE Project Status & Internal Auth Roadmap
 
-- **Base `main` SHA:** `cb9832b` (`SEI PR CI & Status Reporting` merged in PR #88)
+- **Base `main` SHA:** `334da59` (pre-SEI GitHub-hosted CI restored via `chore/restore-pre-sei-github-ci`)
 - **Governing Architecture:** [ADR-005-internal-auth-architecture.md](../adr/ADR-005-internal-auth-architecture.md) (v3, Product Owner Approved)
 - **Git Governance:** Temporary operational controls active under [git-workflow.md](../development/git-workflow.md) ([`RISK-GIT-001`](risk-register.md#risk-git-001))
 
@@ -53,8 +53,7 @@ ICPE is advancing through the **Internal Authentication & Tenant Isolation Found
 
 | Task ID | Owner | Acceptance Criteria | Dependencies | Risk | Test Plan | Status |
 | --- | --- | --- | --- | --- | --- | --- |
-| **`SEI-CI-01`** | Engineering Manager / Architect | `sei-backend-ci.yml`, `sei-frontend-ci.yml`, and `sei-pr-status-reporter.yml` execute on SEI and publish `SEI / Backend`, `SEI / Frontend`, `SEI / Validation` | `ADR-014`, `ADR-015` | Medium | Push validation on PRs + `main` | **Completed** (PRs #86–#88) |
-| **`SEI-CI-02`** | Engineering Manager / Architect | `release-images.yml` migrated from `ubuntu-latest` to `[self-hosted, linux, x64, sei-ephemeral]` with `type=registry` GHCR cache | `SEI-CI-01` | Medium | SEI PR validation; dry-run/main push on PO merge | **In Review** (PR #89) |
-| **`SEI-CI-03`** | Engineering Manager / Architect | Retire `ci.yml` (`ubuntu-latest` fallback) and document Phase 1 vs. Phase 2 boundaries in `ADR-016` | `SEI-CI-01`, `SEI-CI-02` | Low | SEI PR validation + doc link review | **In Review** (PR #90) |
-| **`SEI-VM-01`** | Infrastructure / PO Approval | Proxmox VM-per-job golden-image cloning, orchestrator, and fail-closed destruction verified end-to-end | PO hypervisor approval | High | End-to-end VM create/job/destroy test | **Blocked (Awaiting PO Approval)** |
-| **`PR-85`** | Integration / Engineering | GSC PEM normalization, SEO feedback, Rank Math sync; do not weaken `sei-pr-status-reporter.py` checks | `SEI-CI-01` | Medium | `SEI / PR85 Validation` + PO merge approval | **Open (Awaiting PO Merge)** |
+| **`PR-85`** | Integration / Engineering | GSC PEM normalization, SEO feedback, Rank Math sync | None | Medium | Local + GitHub-hosted CI | **Completed / Merged** (`da3d767`) |
+| **`DEV-02`** | Engineering Manager / Docs | GitHub-only + Debian Desktop workflow documentation (`AGENTS.md`, `git-workflow.md`) | None | Low | Link validation + PR review | **Completed / Merged** (PR #94, `334da59`) |
+| **`DEV-03`** | Integration / Engineering | GSC OAuth error sanitization, explicit SEO finding keys, regression tests | `PR-85` | Low | Backend `pytest` + Frontend `vitest` + `ICPE CI` | **In Review** (PR #95) |
+| **`CI-RESTORE`** | Engineering Manager / Architect | Restore pre-SEI GitHub-hosted `ci.yml` and `release-images.yml`; remove SEI files and doc references | PO decision | Low | YAML/link validation + GitHub-hosted `ICPE CI` | **In Progress** (`chore/restore-pre-sei-github-ci`) |
