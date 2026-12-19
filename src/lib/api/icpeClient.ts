@@ -697,6 +697,7 @@ interface RawDomainEvent {
 
 function mapIndicator(st?: string): IntegrationIndicator {
   if (st === "connected") return "demo_connected";
+  if (st === "unavailable") return "unavailable";
   if (st === "error") return "error";
   return "not_connected";
 }

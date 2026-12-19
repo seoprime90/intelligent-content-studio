@@ -332,7 +332,14 @@ function IntegrationDialog({
     try {
       let parsed: Record<string, unknown> | undefined;
       if (gscJson.trim()) {
-        parsed = JSON.parse(gscJson) as Record<string, unknown>;
+        let rawParsed: unknown = JSON.parse(gscJson);
+        if (typeof rawParsed === "string") {
+          rawParsed = JSON.parse(rawParsed);
+        }
+        if (typeof rawParsed !== "object" || rawParsed === null || Array.isArray(rawParsed)) {
+          throw new Error("محتوای Service Account باید یک آبجکت معتبر JSON باشد");
+        }
+        parsed = rawParsed as Record<string, unknown>;
       }
       const res = await icpeClient.configureGsc(site.siteId, {
         property_uri: gscUri.trim(),
