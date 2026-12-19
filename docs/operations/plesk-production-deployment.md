@@ -2,7 +2,7 @@
 
 > **Status:** Prepared for independent review (Codex) and Product Owner approval. **Not deployed.**
 > **Target:** Plesk Obsidian 18.0.83 / Debian 13 / Docker 29.10.2 / Docker Compose v5.8.1
-> **Domain:** `https://icpe.pishrotak.ir` (TLS managed by Plesk Nginx)
+> **Domain:** `https://icpe.pakzhi.com` (TLS managed by Plesk Nginx; public DNS is IPv4-only)
 > **Source branch:** `deployment/plesk-production` (rebased onto `origin/main` @ `3ed3542763866936fccca3a56fa97ba78278377f`)
 
 ---
@@ -15,7 +15,7 @@
 - **Existing host MinIO untouched.** ICPE runs its own isolated MinIO instance, bucket (`icpe-plesk-media`), credentials, and volume (`icpe_plesk_minio_data`).
 - **Unmodified production file.** `docker-compose.prod.yml` is completely untouched.
 
-### Published Ports (Loopback-Only)
+### Published Ports (Loopback-Only; IPv4 host bindings)
 
 | Service | Host Binding | Container Port | Purpose |
 | --- | --- | --- | --- |
@@ -38,7 +38,19 @@
 
 ---
 
-## 3. Container Image Status & Build Prerequisites
+## 3. Container Images (Published and Pinned)
+
+The following immutable images were successfully published by the release workflow for merge commit
+`a075c2ac98a295026f7f9efc87713625e1ce99dc`:
+
+- Backend: `ghcr.io/seoprime90/icpe-backend:sha-a075c2ac98a295026f7f9efc87713625e1ce99dc`
+- Frontend: `ghcr.io/seoprime90/icpe-frontend:sha-a075c2ac98a295026f7f9efc87713625e1ce99dc`
+
+Both GHCR packages are public; Plesk does not require a registry token for anonymous pulls.
+The corresponding release workflow completed successfully. This confirms publication by CI;
+it does not yet confirm a successful pull from the Plesk host.
+
+
 
 - **`origin/main` SHA:** `3ed3542763866936fccca3a56fa97ba78278377f` (PR #95).
 - **Previously supplied SHA:** `f5f6a76f1fda3f1bfd60a0a44884eff3c4bc2159` (PR #92). It **predates PR #85 (`da3d767`)** and PR #95 (`3ed3542`) and is missing GSC/SEO/RankMath fixes and hardening follow-ups in both backend and frontend. Do **not** assume `f5f6a76` is the final production release.
@@ -55,7 +67,14 @@
 
 ---
 
-## 4. Internal TLS (`tls-init`) — Zero Weakened Security
+### Public DNS and IPv4-only requirement
+
+For `icpe.pakzhi.com`, configure an IPv4 `A` record pointing to the Plesk host's verified public IPv4 address.
+Do not publish an `AAAA` record for this hostname. Do not disable IPv6 globally on the host or alter
+Docker daemon networking. DNS A/AAAA policy controls the public hostname; it does not prove that
+the host or Docker bridge has IPv6 disabled.
+
+ (`tls-init`) — Zero Weakened Security
 
 Because `backend/src/icpe/config.py` strictly enforces `rediss://` (`REDIS_URL`) and `MINIO_USE_SSL=true` when `ICPE_ENV=production`, TLS cannot be disabled.
 
@@ -119,7 +138,7 @@ Three distinct PostgreSQL roles are preserved:
 
 All required variables are templated in `.env.plesk.example`:
 - **Images:** `ICPE_BACKEND_IMAGE`, `ICPE_FRONTEND_IMAGE`
-- **Origin & Network:** `ICPE_CORS_ORIGINS` (`https://icpe.pishrotak.ir`), optional `ICPE_PLESK_SUBNET`, `ICPE_PLESK_IP_RANGE`, `ICPE_PLESK_GATEWAY`
+- **Origin & Network:** `ICPE_CORS_ORIGINS` (`https://icpe.pakzhi.com`), optional `ICPE_PLESK_SUBNET`, `ICPE_PLESK_IP_RANGE`, `ICPE_PLESK_GATEWAY`, optional `ICPE_PLESK_SUBNET`, `ICPE_PLESK_IP_RANGE`, `ICPE_PLESK_GATEWAY`
 - **PostgreSQL:** `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB`, `ICPE_APP_RUNTIME_PASSWORD`, `ICPE_AUTH_LOGIN_PASSWORD`, `DATABASE_URL`, `ICPE_AUTH_DATABASE_URL`, `DATABASE_URL_MIGRATOR`, `DATABASE_URL_SYNC`
 - **Redis TLS:** `REDIS_PASSWORD`, `REDIS_URL` (`rediss://...`)
 - **MinIO TLS:** `MINIO_ACCESS_KEY`, `MINIO_SECRET_KEY`, `MINIO_BUCKET`
@@ -135,7 +154,7 @@ Generate fresh secrets off-host (never reuse dev/staging credentials and never c
 
 ## 8. Plesk Nginx Directives (Domain-Only — Do NOT Edit Global Nginx)
 
-In **Plesk → Domains → `icpe.pishrotak.ir` → Apache & Nginx Settings → Additional nginx directives**:
+In **Plesk → Domains → `icpe.pakzhi.com` → Apache & Nginx Settings → Additional nginx directives**:
 
 ```nginx
 client_max_body_size 12m;
@@ -205,7 +224,7 @@ Total ceiling: **~6.75 vCPU / ~5.2 GiB RAM** (excluding one-shot init/migrate on
 ## 11. Rollback Procedure
 
 1. **Application rollback (image tag):** Update `ICPE_BACKEND_IMAGE` and `ICPE_FRONTEND_IMAGE` in Plesk Docker Compose to the previous known-good immutable SHA and redeploy the stack. Do **not** delete named volumes.
-2. **Nginx rollback:** Remove the added directives from `icpe.pishrotak.ir` → Apache & Nginx Settings and restore the previous domain setting.
+2. **Nginx rollback:** Remove the added directives from `icpe.pakzhi.com` → Apache & Nginx Settings and restore the previous domain setting.
 3. **Full stack stop (data-preserving):** Stop/remove containers for project `icpe-plesk` in Plesk GUI **without** deleting volumes `icpe_plesk_pg_data`, `icpe_plesk_redis_data`, `icpe_plesk_minio_data`, or `icpe_plesk_internal_certs`.
 4. **Database rollback:** Always take a `pg_dump` backup of `icpe_prod` before running upgrades involving new Alembic migrations. Never run destructive `alembic downgrade` in production without a verified backup.
 
