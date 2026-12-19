@@ -59,7 +59,12 @@ services:
         now = datetime.datetime.now(datetime.timezone.utc)
         days = int(os.environ.get("INTERNAL_CERT_DAYS", "825"))
 
-        if ca_key_path.exists() and ca_crt_path.exists() and ca_crt_path.stat().st_size > 0:
+        if (
+            ca_key_path.exists()
+            and ca_crt_path.exists()
+            and ca_key_path.stat().st_size > 0
+            and ca_crt_path.stat().st_size > 0
+        ):
             ca_key = serialization.load_pem_private_key(ca_key_path.read_bytes(), password=None)
             ca_cert = x509.load_pem_x509_certificate(ca_crt_path.read_bytes())
         else:
@@ -155,7 +160,7 @@ services:
         shutil.copyfile(ca_crt_path, redis_dir / "internal-ca.crt")
         os.chmod(redis_dir / "internal-ca.crt", 0o644)
 
-        # cgr.dev/chainguard/minio runs as nonroot UID/GID 65532
+        # Verified from pinned cgr.dev/chainguard/minio image config (User=65532)
         ensure_leaf("minio", minio_dir / "private.key", minio_dir / "public.crt", 65532, 65532)
         shutil.copyfile(ca_crt_path, minio_ca_dir / "internal-ca.crt")
         os.chmod(minio_ca_dir / "internal-ca.crt", 0o644)
@@ -276,15 +281,27 @@ services:
       - -c
       - |
         cat /etc/ssl/certs/ca-certificates.crt /certs/internal-ca.crt > /tmp/icpe-ca-bundle.crt &&
-        /app/backend/.venv/bin/python -c "import socket, time
-        for i in range(30):
+        /app/backend/.venv/bin/python -c "import os, ssl, time, urllib.error, urllib.request
+        url = os.environ.get('MINIO_READY_URL', 'https://minio:9000/minio/health/ready')
+        ca_bundle = '/tmp/icpe-ca-bundle.crt'
+        ctx = ssl.create_default_context(cafile=ca_bundle)
+        ctx.check_hostname = True
+        ctx.verify_mode = ssl.CERT_REQUIRED
+        max_attempts = 30
+        delay_seconds = 2
+        last_err = None
+        for attempt in range(1, max_attempts + 1):
             try:
-                with socket.create_connection(('minio', 9000), timeout=2):
-                    break
-            except OSError:
-                time.sleep(1)
+                with urllib.request.urlopen(url, timeout=3, context=ctx) as resp:
+                    if 200 <= resp.status < 300:
+                        print(f'MinIO HTTPS readiness OK on attempt {attempt}/{max_attempts}: {resp.status}')
+                        break
+                    last_err = f'unexpected HTTP status {resp.status}'
+            except (urllib.error.URLError, urllib.error.HTTPError, ssl.SSLError, TimeoutError, OSError) as exc:
+                last_err = repr(exc)
+            time.sleep(delay_seconds)
         else:
-            raise SystemExit('MinIO did not become reachable on minio:9000 within 30s')" &&
+            raise SystemExit(f'MinIO HTTPS readiness failed after {max_attempts} attempts ({max_attempts * delay_seconds}s max backoff): {last_err}')" &&
         uv run --no-sync alembic upgrade head &&
         uv run --no-sync python scripts/bootstrap_db.py --init-minio
     cpus: 0.5
@@ -296,7 +313,6 @@ services:
     environment:
       <<: *backend-common-env
       DATABASE_URL: ${DATABASE_URL:?DATABASE_URL is required}
-      DATABASE_URL_SYNC: ${DATABASE_URL_SYNC:?DATABASE_URL_SYNC is required}
       ICPE_AUTH_DATABASE_URL: ${ICPE_AUTH_DATABASE_URL:?ICPE_AUTH_DATABASE_URL is required}
       NINE_ROUTER_BASE_URL: ${NINE_ROUTER_BASE_URL:-}
       NINE_ROUTER_API_KEY: ${NINE_ROUTER_API_KEY:-}

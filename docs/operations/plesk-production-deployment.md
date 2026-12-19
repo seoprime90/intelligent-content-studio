@@ -68,11 +68,20 @@ Because `backend/src/icpe/config.py` strictly enforces `rediss://` (`REDIS_URL`)
    - `internal-ca.crt`: `0644`
    - `redis/redis.key`: `0600` (`999:999` — `redis:7-alpine` user)
    - `redis/redis.crt` & `redis/internal-ca.crt`: `0644`
-   - `minio/private.key`: `0600` (`65532:65532` — `cgr.dev/chainguard/minio` nonroot user)
+   - `minio/private.key`: `0600` (`65532:65532` — **verified** from pinned `cgr.dev/chainguard/minio@sha256:a297e7c5e7f9f28dc7915cccf952f9a0acda26a1e22f667a502b1c751eee7096` image config: `User=65532`)
    - `minio/public.crt` & `minio/CAs/internal-ca.crt`: `0644`
 4. Backend containers (`migrate`, `api`, workers) mount `icpe_plesk_internal_certs:/certs:ro`, append `/certs/internal-ca.crt` to `/etc/ssl/certs/ca-certificates.crt` into `/tmp/icpe-ca-bundle.crt`, and export `SSL_CERT_FILE=/tmp/icpe-ca-bundle.crt`.
 
-> **Unresolved runtime verification:** Confirm on first controlled startup that the pinned `cgr.dev/chainguard/minio` image runs as UID/GID `65532` (standard Chainguard nonroot). If it uses a different UID, adjust the `chown` target in `tls-init`.
+### Certificate Expiration & Manual Rotation Procedure
+
+- **Internal CA lifetime:** `3650` days (10 years). `tls-init` checks that both `internal-ca.key` and `internal-ca.crt` exist and are non-empty; it **never** silently regenerates or replaces a valid existing CA.
+- **Leaf certificate lifetime (`redis`, `minio`):** Controlled by `INTERNAL_CERT_DAYS` (default `825` days). `tls-init` preserves existing non-empty leaf key/cert pairs across restarts.
+- **Manual leaf rotation (zero CA change):**
+  1. Confirm maintenance window and back up `icpe_plesk_internal_certs`.
+  2. Remove **only** the leaf files (`redis/redis.{key,crt}` and/or `minio/{private.key,public.crt}`) inside `icpe_plesk_internal_certs` (do **not** delete `internal-ca.{key,crt}`).
+  3. Re-run `tls-init` (it reuses the existing CA and issues fresh leaf certs with proper `0600` ownership).
+  4. Restart `redis`, `minio`, `api`, and the 4 workers.
+- **Manual CA rotation:** Requires a coordinated restart of **all** TLS-enabled services (`redis`, `minio`, `migrate`, `api`, workers) after replacing `internal-ca.{key,crt}` and leaf certs in a planned maintenance window.
 
 ---
 
@@ -89,8 +98,8 @@ Three distinct PostgreSQL roles are preserved:
 **Startup sequence enforced by `depends_on`:**
 1. `tls-init` completes (`service_completed_successfully`).
 2. `postgres` becomes healthy (`pg_isready`), `redis` becomes healthy (`redis-cli --tls ping`), `minio` starts.
-3. `migrate` waits up to 30s for `minio:9000` TCP readiness, runs `uv run --no-sync alembic upgrade head`, then runs `uv run --no-sync python scripts/bootstrap_db.py --init-minio` (idempotently sets passwords/grants for `icpe_app_runtime` and `icpe_auth_login`, seeds `ai_capabilities`, and creates `MINIO_BUCKET`).
-4. `api` and all 4 workers start only after `migrate` completes (`service_completed_successfully`).
+3. `migrate` builds `/tmp/icpe-ca-bundle.crt`, performs a bounded **HTTPS** readiness check against `https://minio:9000/minio/health/ready` (strict TLS verification against the combined CA bundle, `check_hostname=True`, `CERT_REQUIRED`, 3s request timeout, up to 30 attempts with 2s delay — fails closed with a clear error on deadline), then runs `uv run --no-sync alembic upgrade head`, then runs `uv run --no-sync python scripts/bootstrap_db.py --init-minio` (idempotently sets passwords/grants for `icpe_app_runtime` and `icpe_auth_login`, seeds `ai_capabilities`, and creates `MINIO_BUCKET`).
+4. `api` (with **no** `DATABASE_URL_SYNC` / migrator credentials) and all 4 workers start only after `migrate` completes (`service_completed_successfully`).
 5. `frontend` starts only after `api` is healthy (`/api/v1/health/ready`).
 
 ---
@@ -168,7 +177,7 @@ location / {
 | `tls-init` | One-shot exit 0 | 0.25 | 128m |
 | `postgres` | `pg_isready` (5s/3s/12) | 1.0 | 1024m |
 | `redis` | `redis-cli --tls --cacert ... ping` (5s/3s/10) | 0.25 | 256m |
-| `minio` | TCP wait in `migrate` (no built-in curl/wget in chainguard) | 0.5 | 512m |
+| `minio` | HTTPS readiness check (`https://minio:9000/minio/health/ready`) in `migrate` with strict CA verification | 0.5 | 512m |
 | `migrate` | One-shot exit 0 | 0.5 | 384m |
 | `api` | `GET http://127.0.0.1:8000/api/v1/health/ready` (15s/5s/6) | 1.5 | 1024m |
 | `frontend` | `GET http://127.0.0.1:3000/` status < 500 (15s/5s/5) | 0.5 | 512m |
@@ -207,5 +216,5 @@ Total ceiling: **~6.75 vCPU / ~5.2 GiB RAM** (excluding one-shot init/migrate on
 1. **GHCR image existence for `c9e8503a193c37c5654da278dc6f3b6af0be386f` unverified** from this sandbox (GHCR token endpoint unreachable / `unauthorized`). Must verify or trigger `release-images.yml` before deploying.
 2. **Target subnet `172.30.0.0/24` collision check pending** on the Plesk host (`docker network inspect`). Override `ICPE_PLESK_SUBNET` / `ICPE_PLESK_IP_RANGE` / `ICPE_PLESK_GATEWAY` if needed.
 3. **Host resource capacity check pending** (~4.7 GiB RAM steady-state limit across all ICPE containers alongside existing Plesk services and existing MinIO).
-4. **Chainguard MinIO runtime UID (`65532`)** and **end-to-end runtime boot** (`tls-init` → `redis`/`minio` TLS → `migrate` → `api` → `frontend` → workers) must be verified during an approved staging/initial controlled startup.
+4. **End-to-end live runtime boot** (`tls-init` → `redis`/`minio` TLS → `migrate` → `api` → `frontend` → workers) and **Plesk GUI Nginx reverse proxy** must be verified during an approved staging/initial controlled startup. (Pinned MinIO image `User=65532` has been verified locally via `docker image inspect`.)
 5. **Backup & monitoring automation:** Host-side `pg_dump`/MinIO backups and alerting are separate from the Plesk Compose stack and should be configured before production traffic.
