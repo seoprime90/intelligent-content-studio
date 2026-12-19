@@ -1,0 +1,554 @@
+name: icpe-plesk
+
+# Self-contained ICPE Production Stack for Plesk Obsidian (Docker Compose GUI)
+# - No Caddy, no public 80/443 bindings (Plesk Nginx terminates public HTTPS).
+# - Loopback-only bindings for Plesk Nginx reverse proxy:
+#     Frontend: 127.0.0.1:13000 -> container:3000
+#     API:      127.0.0.1:18000 -> container:8000
+# - Dedicated network and named volumes; zero reuse of existing host MinIO/volumes.
+# - Internal TLS (Redis `rediss://` and MinIO `MINIO_USE_SSL=true`) is preserved
+#   via an idempotent `tls-init` service writing to `icpe_plesk_internal_certs`.
+# - Zero host bind-mounts required; safe for Plesk GUI Compose deployments.
+
+x-backend-env: &backend-common-env
+  ICPE_ENV: production
+  ICPE_AUTH_MODE: bearer_jwt
+  ICPE_CORS_ORIGINS: ${ICPE_CORS_ORIGINS:?ICPE_CORS_ORIGINS is required}
+  ICPE_JWT_ACTIVE_KID: ${ICPE_JWT_ACTIVE_KID:?ICPE_JWT_ACTIVE_KID is required}
+  ICPE_JWT_PRIVATE_KEY_PEM: ${ICPE_JWT_PRIVATE_KEY_PEM:?ICPE_JWT_PRIVATE_KEY_PEM is required}
+  ICPE_JWT_VERIFICATION_KEYS: ${ICPE_JWT_VERIFICATION_KEYS:?ICPE_JWT_VERIFICATION_KEYS is required}
+  ICPE_CREDENTIAL_ENCRYPTION_KEY: ${ICPE_CREDENTIAL_ENCRYPTION_KEY:?ICPE_CREDENTIAL_ENCRYPTION_KEY is required}
+  REDIS_URL: ${REDIS_URL:?REDIS_URL is required}
+  MINIO_ENDPOINT: minio:9000
+  MINIO_ACCESS_KEY: ${MINIO_ACCESS_KEY:?MINIO_ACCESS_KEY is required}
+  MINIO_SECRET_KEY: ${MINIO_SECRET_KEY:?MINIO_SECRET_KEY is required}
+  MINIO_BUCKET: ${MINIO_BUCKET:-icpe-plesk-media}
+  MINIO_USE_SSL: "true"
+  SSL_CERT_FILE: /tmp/icpe-ca-bundle.crt
+  CP07_WORKFLOWS_ENABLED: "false"
+
+services:
+  tls-init:
+    image: ${ICPE_BACKEND_IMAGE:?ICPE_BACKEND_IMAGE is required}
+    user: "0:0"
+    entrypoint: ["/app/backend/.venv/bin/python", "-c"]
+    command:
+      - |
+        import datetime, ipaddress, os, pathlib, shutil
+        from cryptography import x509
+        from cryptography.hazmat.primitives import hashes, serialization
+        from cryptography.hazmat.primitives.asymmetric import ec
+        from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
+
+        base = pathlib.Path("/certs")
+        ca_key_path = base / "internal-ca.key"
+        ca_crt_path = base / "internal-ca.crt"
+        redis_dir = base / "redis"
+        minio_dir = base / "minio"
+        minio_ca_dir = minio_dir / "CAs"
+
+        for d in (base, redis_dir, minio_dir, minio_ca_dir):
+            d.mkdir(parents=True, exist_ok=True)
+            os.chmod(d, 0o755)
+
+        def write_bytes(path: pathlib.Path, data: bytes, mode: int, uid: int = 0, gid: int = 0) -> None:
+            path.write_bytes(data)
+            os.chmod(path, mode)
+            os.chown(path, uid, gid)
+
+        now = datetime.datetime.now(datetime.timezone.utc)
+        days = int(os.environ.get("INTERNAL_CERT_DAYS", "825"))
+
+        if (
+            ca_key_path.exists()
+            and ca_crt_path.exists()
+            and ca_key_path.stat().st_size > 0
+            and ca_crt_path.stat().st_size > 0
+        ):
+            ca_key = serialization.load_pem_private_key(ca_key_path.read_bytes(), password=None)
+            ca_cert = x509.load_pem_x509_certificate(ca_crt_path.read_bytes())
+        else:
+            ca_key = ec.generate_private_key(ec.SECP256R1())
+            ca_subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "icpe-plesk-internal-ca")])
+            ca_cert = (
+                x509.CertificateBuilder()
+                .subject_name(ca_subject)
+                .issuer_name(ca_subject)
+                .public_key(ca_key.public_key())
+                .serial_number(x509.random_serial_number())
+                .not_valid_before(now - datetime.timedelta(minutes=5))
+                .not_valid_after(now + datetime.timedelta(days=3650))
+                .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
+                .add_extension(
+                    x509.KeyUsage(
+                        digital_signature=False,
+                        content_commitment=False,
+                        key_encipherment=False,
+                        data_encipherment=False,
+                        key_agreement=False,
+                        key_cert_sign=True,
+                        crl_sign=True,
+                        encipher_only=False,
+                        decipher_only=False,
+                    ),
+                    critical=True,
+                )
+                .sign(ca_key, hashes.SHA256())
+            )
+            write_bytes(
+                ca_key_path,
+                ca_key.private_bytes(
+                    serialization.Encoding.PEM,
+                    serialization.PrivateFormat.PKCS8,
+                    serialization.NoEncryption(),
+                ),
+                0o600,
+            )
+            write_bytes(ca_crt_path, ca_cert.public_bytes(serialization.Encoding.PEM), 0o644)
+
+        def ensure_leaf(name: str, key_path: pathlib.Path, crt_path: pathlib.Path, uid: int, gid: int) -> None:
+            if key_path.exists() and crt_path.exists() and key_path.stat().st_size > 0 and crt_path.stat().st_size > 0:
+                return
+            key = ec.generate_private_key(ec.SECP256R1())
+            san = x509.SubjectAlternativeName([
+                x509.DNSName(name),
+                x509.DNSName("localhost"),
+                x509.IPAddress(ipaddress.IPv4Address("127.0.0.1")),
+            ])
+            cert = (
+                x509.CertificateBuilder()
+                .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, name)]))
+                .issuer_name(ca_cert.subject)
+                .public_key(key.public_key())
+                .serial_number(x509.random_serial_number())
+                .not_valid_before(now - datetime.timedelta(minutes=5))
+                .not_valid_after(now + datetime.timedelta(days=days))
+                .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
+                .add_extension(
+                    x509.KeyUsage(
+                        digital_signature=True,
+                        content_commitment=False,
+                        key_encipherment=True,
+                        data_encipherment=False,
+                        key_agreement=False,
+                        key_cert_sign=False,
+                        crl_sign=False,
+                        encipher_only=False,
+                        decipher_only=False,
+                    ),
+                    critical=True,
+                )
+                .add_extension(x509.ExtendedKeyUsage([ExtendedKeyUsageOID.SERVER_AUTH]), critical=False)
+                .add_extension(san, critical=False)
+                .sign(ca_key, hashes.SHA256())
+            )
+            write_bytes(
+                key_path,
+                key.private_bytes(
+                    serialization.Encoding.PEM,
+                    serialization.PrivateFormat.PKCS8,
+                    serialization.NoEncryption(),
+                ),
+                0o600,
+                uid,
+                gid,
+            )
+            write_bytes(crt_path, cert.public_bytes(serialization.Encoding.PEM), 0o644)
+
+        # redis:7-alpine runs as UID/GID 999
+        ensure_leaf("redis", redis_dir / "redis.key", redis_dir / "redis.crt", 999, 999)
+        shutil.copyfile(ca_crt_path, redis_dir / "internal-ca.crt")
+        os.chmod(redis_dir / "internal-ca.crt", 0o644)
+
+        # Verified from pinned cgr.dev/chainguard/minio image config (User=65532)
+        ensure_leaf("minio", minio_dir / "private.key", minio_dir / "public.crt", 65532, 65532)
+        shutil.copyfile(ca_crt_path, minio_ca_dir / "internal-ca.crt")
+        os.chmod(minio_ca_dir / "internal-ca.crt", 0o644)
+
+        print("ICPE Plesk internal TLS certificates verified/initialized.")
+    environment:
+      INTERNAL_CERT_DAYS: ${INTERNAL_CERT_DAYS:-825}
+    volumes:
+      - icpe_plesk_internal_certs:/certs
+    networks:
+      - icpe_plesk_net
+    cpus: 0.25
+    mem_limit: 128m
+    restart: "no"
+
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-icpe_migrator}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
+      POSTGRES_DB: ${POSTGRES_DB:-icpe_prod}
+    volumes:
+      - icpe_plesk_pg_data:/var/lib/postgresql/data
+    networks:
+      - icpe_plesk_net
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-icpe_migrator} -d ${POSTGRES_DB:-icpe_prod}"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    cpus: 1.0
+    mem_limit: 1024m
+    restart: unless-stopped
+
+  redis:
+    image: redis:7-alpine
+    command:
+      - redis-server
+      - --port
+      - "0"
+      - --tls-port
+      - "6379"
+      - --tls-cert-file
+      - /certs/redis/redis.crt
+      - --tls-key-file
+      - /certs/redis/redis.key
+      - --tls-ca-cert-file
+      - /certs/redis/internal-ca.crt
+      - --tls-auth-clients
+      - "no"
+      - --requirepass
+      - ${REDIS_PASSWORD:?REDIS_PASSWORD is required}
+      - --appendonly
+      - "yes"
+      - --maxmemory
+      - 192mb
+      - --maxmemory-policy
+      - volatile-ttl
+    environment:
+      REDISCLI_AUTH: ${REDIS_PASSWORD:?REDIS_PASSWORD is required}
+    volumes:
+      - icpe_plesk_redis_data:/data
+      - icpe_plesk_internal_certs:/certs:ro
+    depends_on:
+      tls-init:
+        condition: service_completed_successfully
+    networks:
+      - icpe_plesk_net
+    healthcheck:
+      test: ["CMD", "redis-cli", "--tls", "--cacert", "/certs/redis/internal-ca.crt", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    cpus: 0.25
+    mem_limit: 256m
+    restart: unless-stopped
+
+  minio:
+    image: cgr.dev/chainguard/minio@sha256:a297e7c5e7f9f28dc7915cccf952f9a0acda26a1e22f667a502b1c751eee7096
+    command: server /data --certs-dir /certs/minio --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ACCESS_KEY:?MINIO_ACCESS_KEY is required}
+      MINIO_ROOT_PASSWORD: ${MINIO_SECRET_KEY:?MINIO_SECRET_KEY is required}
+    volumes:
+      - icpe_plesk_minio_data:/data
+      - icpe_plesk_internal_certs:/certs:ro
+    depends_on:
+      tls-init:
+        condition: service_completed_successfully
+    networks:
+      - icpe_plesk_net
+    cpus: 0.5
+    mem_limit: 512m
+    restart: unless-stopped
+
+  migrate:
+    image: ${ICPE_BACKEND_IMAGE:?ICPE_BACKEND_IMAGE is required}
+    environment:
+      <<: *backend-common-env
+      DATABASE_URL: ${DATABASE_URL_MIGRATOR:?DATABASE_URL_MIGRATOR is required}
+      DATABASE_URL_SYNC: ${DATABASE_URL_SYNC:?DATABASE_URL_SYNC is required}
+      ICPE_AUTH_DATABASE_URL: ${ICPE_AUTH_DATABASE_URL:?ICPE_AUTH_DATABASE_URL is required}
+      ICPE_APP_RUNTIME_PASSWORD: ${ICPE_APP_RUNTIME_PASSWORD:?ICPE_APP_RUNTIME_PASSWORD is required}
+      ICPE_AUTH_LOGIN_PASSWORD: ${ICPE_AUTH_LOGIN_PASSWORD:?ICPE_AUTH_LOGIN_PASSWORD is required}
+    volumes:
+      - icpe_plesk_internal_certs:/certs:ro
+    depends_on:
+      tls-init:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+      minio:
+        condition: service_started
+    networks:
+      - icpe_plesk_net
+    command:
+      - /bin/sh
+      - -c
+      - |
+        cat /etc/ssl/certs/ca-certificates.crt /certs/internal-ca.crt > /tmp/icpe-ca-bundle.crt &&
+        /app/backend/.venv/bin/python -c "import os, ssl, time, urllib.error, urllib.request
+        url = os.environ.get('MINIO_READY_URL', 'https://minio:9000/minio/health/ready')
+        ca_bundle = '/tmp/icpe-ca-bundle.crt'
+        ctx = ssl.create_default_context(cafile=ca_bundle)
+        ctx.check_hostname = True
+        ctx.verify_mode = ssl.CERT_REQUIRED
+        max_attempts = 30
+        delay_seconds = 2
+        last_err = None
+        for attempt in range(1, max_attempts + 1):
+            try:
+                with urllib.request.urlopen(url, timeout=3, context=ctx) as resp:
+                    if 200 <= resp.status < 300:
+                        print(f'MinIO HTTPS readiness OK on attempt {attempt}/{max_attempts}: {resp.status}')
+                        break
+                    last_err = f'unexpected HTTP status {resp.status}'
+            except (urllib.error.URLError, urllib.error.HTTPError, ssl.SSLError, TimeoutError, OSError) as exc:
+                last_err = repr(exc)
+            time.sleep(delay_seconds)
+        else:
+            raise SystemExit(f'MinIO HTTPS readiness failed after {max_attempts} attempts ({max_attempts * delay_seconds}s max backoff): {last_err}')" &&
+        uv run --no-sync alembic upgrade head &&
+        uv run --no-sync python scripts/bootstrap_db.py --init-minio
+    cpus: 0.5
+    mem_limit: 384m
+    restart: "no"
+
+  api:
+    image: ${ICPE_BACKEND_IMAGE:?ICPE_BACKEND_IMAGE is required}
+    environment:
+      <<: *backend-common-env
+      DATABASE_URL: ${DATABASE_URL:?DATABASE_URL is required}
+      ICPE_AUTH_DATABASE_URL: ${ICPE_AUTH_DATABASE_URL:?ICPE_AUTH_DATABASE_URL is required}
+      NINE_ROUTER_BASE_URL: ${NINE_ROUTER_BASE_URL:-}
+      NINE_ROUTER_API_KEY: ${NINE_ROUTER_API_KEY:-}
+      NINE_ROUTER_DEFAULT_MODEL: ${NINE_ROUTER_DEFAULT_MODEL:-ContentGenerator}
+      JEV_BASE_URL: ${JEV_BASE_URL:-https://api.typesafe.ai/v1}
+      JEV_API_KEY: ${JEV_API_KEY:-}
+      JEV_DEFAULT_MODEL: ${JEV_DEFAULT_MODEL:-jev-latest}
+    ports:
+      - "127.0.0.1:18000:8000"
+    volumes:
+      - icpe_plesk_internal_certs:/certs:ro
+    depends_on:
+      tls-init:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      minio:
+        condition: service_started
+      migrate:
+        condition: service_completed_successfully
+    networks:
+      - icpe_plesk_net
+    command:
+      - /bin/sh
+      - -c
+      - cat /etc/ssl/certs/ca-certificates.crt /certs/internal-ca.crt > /tmp/icpe-ca-bundle.crt && exec uv run --no-sync uvicorn icpe.main:app --host 0.0.0.0 --port 8000 --workers 2 --proxy-headers --forwarded-allow-ips ${ICPE_PLESK_GATEWAY:-172.30.0.1}
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "/app/backend/.venv/bin/python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/v1/health/ready', timeout=3)",
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 6
+      start_period: 15s
+    cpus: 1.5
+    mem_limit: 1024m
+    restart: unless-stopped
+
+  frontend:
+    image: ${ICPE_FRONTEND_IMAGE:?ICPE_FRONTEND_IMAGE is required}
+    environment:
+      NODE_ENV: production
+      HOST: 0.0.0.0
+      PORT: "3000"
+    ports:
+      - "127.0.0.1:13000:3000"
+    depends_on:
+      api:
+        condition: service_healthy
+    networks:
+      - icpe_plesk_net
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://127.0.0.1:3000/').then((r) => process.exit(r.status < 500 ? 0 : 1)).catch(() => process.exit(1))",
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    cpus: 0.5
+    mem_limit: 512m
+    restart: unless-stopped
+
+  worker-wp-sync:
+    image: ${ICPE_BACKEND_IMAGE:?ICPE_BACKEND_IMAGE is required}
+    environment:
+      <<: *backend-common-env
+      DATABASE_URL: ${DATABASE_URL:?DATABASE_URL is required}
+      ICPE_AUTH_DATABASE_URL: ${ICPE_AUTH_DATABASE_URL:?ICPE_AUTH_DATABASE_URL is required}
+    volumes:
+      - icpe_plesk_internal_certs:/certs:ro
+    depends_on:
+      tls-init:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    networks:
+      - icpe_plesk_net
+    command:
+      - /bin/sh
+      - -c
+      - cat /etc/ssl/certs/ca-certificates.crt /certs/internal-ca.crt > /tmp/icpe-ca-bundle.crt && exec uv run --no-sync icpe worker run wp-sync --health-port 8081
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "/app/backend/.venv/bin/python",
+          "-c",
+          "import sys, urllib.request; r = urllib.request.urlopen('http://127.0.0.1:8081/readyz', timeout=3); sys.exit(0 if 200 <= r.status < 300 else 1)",
+        ]
+      interval: 15s
+      timeout: 10s
+      retries: 5
+    cpus: 0.5
+    mem_limit: 384m
+    restart: unless-stopped
+
+  worker-wp-media-sync:
+    image: ${ICPE_BACKEND_IMAGE:?ICPE_BACKEND_IMAGE is required}
+    environment:
+      <<: *backend-common-env
+      DATABASE_URL: ${DATABASE_URL:?DATABASE_URL is required}
+      ICPE_AUTH_DATABASE_URL: ${ICPE_AUTH_DATABASE_URL:?ICPE_AUTH_DATABASE_URL is required}
+    volumes:
+      - icpe_plesk_internal_certs:/certs:ro
+    depends_on:
+      tls-init:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    networks:
+      - icpe_plesk_net
+    command:
+      - /bin/sh
+      - -c
+      - cat /etc/ssl/certs/ca-certificates.crt /certs/internal-ca.crt > /tmp/icpe-ca-bundle.crt && exec uv run --no-sync icpe worker run wp-media-sync --health-port 8081
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "/app/backend/.venv/bin/python",
+          "-c",
+          "import sys, urllib.request; r = urllib.request.urlopen('http://127.0.0.1:8081/readyz', timeout=3); sys.exit(0 if 200 <= r.status < 300 else 1)",
+        ]
+      interval: 15s
+      timeout: 10s
+      retries: 5
+    cpus: 0.5
+    mem_limit: 384m
+    restart: unless-stopped
+
+  worker-media-process:
+    image: ${ICPE_BACKEND_IMAGE:?ICPE_BACKEND_IMAGE is required}
+    environment:
+      <<: *backend-common-env
+      DATABASE_URL: ${DATABASE_URL:?DATABASE_URL is required}
+      ICPE_AUTH_DATABASE_URL: ${ICPE_AUTH_DATABASE_URL:?ICPE_AUTH_DATABASE_URL is required}
+    volumes:
+      - icpe_plesk_internal_certs:/certs:ro
+    depends_on:
+      tls-init:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+      minio:
+        condition: service_started
+      migrate:
+        condition: service_completed_successfully
+    networks:
+      - icpe_plesk_net
+    command:
+      - /bin/sh
+      - -c
+      - cat /etc/ssl/certs/ca-certificates.crt /certs/internal-ca.crt > /tmp/icpe-ca-bundle.crt && exec uv run --no-sync icpe worker run media-process --health-port 8081
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "/app/backend/.venv/bin/python",
+          "-c",
+          "import sys, urllib.request; r = urllib.request.urlopen('http://127.0.0.1:8081/readyz', timeout=3); sys.exit(0 if 200 <= r.status < 300 else 1)",
+        ]
+      interval: 15s
+      timeout: 10s
+      retries: 5
+    cpus: 1.0
+    mem_limit: 768m
+    restart: unless-stopped
+
+  worker-media-retention:
+    image: ${ICPE_BACKEND_IMAGE:?ICPE_BACKEND_IMAGE is required}
+    environment:
+      <<: *backend-common-env
+      DATABASE_URL: ${DATABASE_URL:?DATABASE_URL is required}
+      ICPE_AUTH_DATABASE_URL: ${ICPE_AUTH_DATABASE_URL:?ICPE_AUTH_DATABASE_URL is required}
+    volumes:
+      - icpe_plesk_internal_certs:/certs:ro
+    depends_on:
+      tls-init:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+      minio:
+        condition: service_started
+      migrate:
+        condition: service_completed_successfully
+    networks:
+      - icpe_plesk_net
+    command:
+      - /bin/sh
+      - -c
+      - cat /etc/ssl/certs/ca-certificates.crt /certs/internal-ca.crt > /tmp/icpe-ca-bundle.crt && exec uv run --no-sync icpe worker run media-retention --poll-interval 300 --health-port 8081
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "/app/backend/.venv/bin/python",
+          "-c",
+          "import sys, urllib.request; r = urllib.request.urlopen('http://127.0.0.1:8081/readyz', timeout=3); sys.exit(0 if 200 <= r.status < 300 else 1)",
+        ]
+      interval: 15s
+      timeout: 10s
+      retries: 5
+    cpus: 0.25
+    mem_limit: 256m
+    restart: unless-stopped
+
+volumes:
+  icpe_plesk_pg_data:
+  icpe_plesk_redis_data:
+  icpe_plesk_minio_data:
+  icpe_plesk_internal_certs:
+
+networks:
+  icpe_plesk_net:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: ${ICPE_PLESK_SUBNET:-172.30.0.0/24}
+          ip_range: ${ICPE_PLESK_IP_RANGE:-172.30.0.128/25}
+          gateway: ${ICPE_PLESK_GATEWAY:-172.30.0.1}

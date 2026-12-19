@@ -47,6 +47,7 @@ htmlcov/
 .env.*
 !.env.example
 !.env.prod.example
+!.env.plesk.example
 
 # TLS certificates and private keys (never commit)
 /certs/
