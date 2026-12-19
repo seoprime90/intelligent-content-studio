@@ -40,8 +40,15 @@ use the editor.
 - External Python 3.13+ FastAPI backend lives in `backend/` (`src/icpe/`, Alembic migrations in `backend/alembic/`). Never add `supabase/migrations/` or `drizzle/`, and never store secrets or credentials in the frontend.
 - `src/lib/api/icpeClient.ts` connects Keyword Intelligence to FastAPI when `/api/v1/health` is reachable; otherwise `SiteProvider` falls back to `DemoBadge`-labelled mock data.
 
+## Engineering Environment & Agent Roles
+- **Authoritative Source Control:** GitHub (`https://github.com/seoprime90/intelligent-content-studio`, remote `origin`) is the **sole** daily source-control platform. Forgejo and the remote SEI infrastructure are retired from active development workflows; historical ADRs and operational logs referencing them are retained for audit history only.
+- **Primary Workstation:** Debian 13 Desktop (`amdusr`) hosts local development services (PostgreSQL, Redis, MinIO via `docker-compose.dev.yml`) and the unprivileged GitHub Actions self-hosted runner (`debian13-desktop`, ID `247`, user `github-runner`, without `sudo` or rootful `/var/run/docker.sock` access).
+- **Antigravity:** Engineering Manager, Architect, work coordinator, independent reviewer, and infrastructure/documentation coordinator.
+- **Codex:** Principal Software Engineer responsible for backend/frontend implementation, Docker Compose and CI workflow updates, testing, debugging, and technical documentation changes.
+- **Parallel Work Isolation:** Assign one owner per task. Parallel work MUST use separate branches in isolated Git worktrees; never edit the same shared file concurrently or overwrite uncommitted worktrees.
+
 ## Git governance (compensating controls — `RISK-GIT-001`)
-- Follow the mandatory temporary Git workflow in `docs/development/git-workflow.md` (`RISK-GIT-001` in `docs/operations/risk-register.md`): use dedicated branches and Pull Requests for all changes, require passing CI and independent technical review, and follow the Product Owner's standing delegation for routine GitHub operations, PR review and merge. Per-PR approval is not required.
+- Follow the mandatory Git workflow in `docs/development/git-workflow.md` (`RISK-GIT-001` in `docs/operations/risk-register.md`): use dedicated branches from `origin/main`, open Pull Requests targeting `main`, require passing CI and independent technical review, and obtain explicit Product Owner approval before merging.
 - Never push directly to `main`, force-push, rewrite published history, or deploy to production without separate explicit authorization.
-- **High-risk boundary:** destructive or irreversible operations, production deployments, security/permission changes, sensitive secret access, major architecture changes, network exposure changes, cost-limit changes, or actions risking data loss/service disruption require separate authorization from the Product Owner.
-- **Limitation:** These instructions, operational workflows, and any local Git hooks are compensating controls only; they do not technically enforce remote GitHub branch protection on `main`.
+- **High-risk boundary:** destructive or irreversible operations, deleting repositories/branches/volumes/databases/backups, production deployments, security/permission changes, credential revocation or sensitive secret access, major architecture changes, network exposure changes, or actions risking data loss/service disruption require explicit Product Owner authorization.
+- **Limitation:** These instructions, operational workflows, and any local Git hooks are compensating controls only; they do not technically enforce remote GitHub branch protection on `main` until a GitHub Ruleset/Branch Protection rule is enabled.
