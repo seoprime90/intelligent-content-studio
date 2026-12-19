@@ -100,11 +100,15 @@ class GoogleSearchConsoleAdapter:
                     scopes=GSC_READONLY_SCOPES,
                 )
             except Exception as exc:
-                raise GscCredentialFormatError(f"Invalid Service Account payload: {exc}") from exc
+                raise GscCredentialFormatError(
+                    f"Invalid Service Account payload: {type(exc).__name__}"
+                ) from exc
             try:
                 creds.refresh(GoogleAuthRequest())
             except Exception as exc:
-                raise GscOAuthError(f"Failed to exchange Google OAuth token: {exc}") from exc
+                raise GscOAuthError(
+                    f"Failed to exchange Google OAuth token: {type(exc).__name__}"
+                ) from exc
             if not creds.token:
                 raise GscOAuthError("Failed to obtain Google OAuth access token")
             return str(creds.token)
@@ -137,7 +141,7 @@ class GoogleSearchConsoleAdapter:
             return ConnectionCheckResult(
                 ok=False,
                 provider="gsc",
-                message=f"GSC credential error: {exc}",
+                message=f"GSC credential error: {type(exc).__name__}",
                 details={"error_kind": "credential_error"},
             )
 

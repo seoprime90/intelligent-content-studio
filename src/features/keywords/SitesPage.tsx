@@ -281,6 +281,17 @@ function SiteDialog({
   );
 }
 
+export function parseServiceAccountJson(raw: string): Record<string, unknown> {
+  let rawParsed: unknown = JSON.parse(raw);
+  if (typeof rawParsed === "string") {
+    rawParsed = JSON.parse(rawParsed);
+  }
+  if (typeof rawParsed !== "object" || rawParsed === null || Array.isArray(rawParsed)) {
+    throw new Error("محتوای Service Account باید یک آبجکت معتبر JSON باشد");
+  }
+  return rawParsed as Record<string, unknown>;
+}
+
 function IntegrationDialog({
   site,
   onClose,
@@ -332,14 +343,7 @@ function IntegrationDialog({
     try {
       let parsed: Record<string, unknown> | undefined;
       if (gscJson.trim()) {
-        let rawParsed: unknown = JSON.parse(gscJson);
-        if (typeof rawParsed === "string") {
-          rawParsed = JSON.parse(rawParsed);
-        }
-        if (typeof rawParsed !== "object" || rawParsed === null || Array.isArray(rawParsed)) {
-          throw new Error("محتوای Service Account باید یک آبجکت معتبر JSON باشد");
-        }
-        parsed = rawParsed as Record<string, unknown>;
+        parsed = parseServiceAccountJson(gscJson);
       }
       const res = await icpeClient.configureGsc(site.siteId, {
         property_uri: gscUri.trim(),
