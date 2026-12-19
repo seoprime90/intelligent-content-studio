@@ -29,7 +29,7 @@ jobs:
       github.repository == 'seoprime90/intelligent-content-studio' &&
       github.event.workflow_run.event == 'push' &&
       github.event.workflow_run.head_branch != 'main'
-    runs-on: [self-hosted, linux, x64, sei-ephemeral]
+    runs-on: [self-hosted, linux, x64, debian13, icpe]
     timeout-minutes: 5
     steps:
       - name: Checkout trusted reporter and workflow baselines from main

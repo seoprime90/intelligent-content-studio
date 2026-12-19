@@ -1,0 +1,123 @@
+name: Debian 13 Runner Smoke Test
+
+# Manual workflow_dispatch plus push-only self-validation when this workflow is
+# updated on ops/** or test/** branches. Never executes on pull_request events.
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - "ops/**"
+      - "test/**"
+    paths:
+      - ".github/workflows/debian13-runner-smoke.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: debian13-runner-smoke-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  smoke-test:
+    name: Validate Debian 13 self-hosted runner
+    if: github.repository == 'seoprime90/intelligent-content-studio'
+    runs-on: [self-hosted, linux, x64, debian13, icpe]
+    timeout-minutes: 10
+    steps:
+      - name: Verify runner identity, labels, and isolation
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "RUNNER_NAME=${RUNNER_NAME}"
+          echo "RUNNER_OS=${RUNNER_OS}"
+          echo "RUNNER_ARCH=${RUNNER_ARCH}"
+          echo "Requested runs-on labels: [self-hosted, linux, x64, debian13, icpe]"
+          echo "User: $(whoami)"
+          echo "Identity: $(id)"
+          echo "Host: $(hostname)"
+
+          if [ "${RUNNER_NAME}" != "debian13-desktop" ]; then
+            echo "ERROR: Expected runner 'debian13-desktop', got '${RUNNER_NAME}'" >&2
+            exit 1
+          fi
+
+          if [ "$(id -u)" -eq 0 ]; then
+            echo "ERROR: Runner must not execute as root" >&2
+            exit 1
+          fi
+
+          GROUPS_LIST=" $(id -nG) "
+          for forbidden in sudo docker; do
+            if [[ "${GROUPS_LIST}" == *" ${forbidden} "* ]]; then
+              echo "ERROR: Runner user must not belong to group '${forbidden}'" >&2
+              exit 1
+            fi
+          done
+
+      - name: Verify Debian 13 OS and architecture
+        shell: bash
+        run: |
+          set -euo pipefail
+          uname -a
+          cat /etc/os-release
+          # shellcheck source=/dev/null
+          source /etc/os-release
+          if [ "${ID:-}" != "debian" ] || [ "${VERSION_ID:-}" != "13" ]; then
+            echo "ERROR: Expected Debian 13, found ID=${ID:-unknown} VERSION_ID=${VERSION_ID:-unknown}" >&2
+            exit 1
+          fi
+          if [ "$(uname -m)" != "x86_64" ]; then
+            echo "ERROR: Expected x86_64, found $(uname -m)" >&2
+            exit 1
+          fi
+
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Verify repository checkout
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse --is-inside-work-tree)" = "true"
+          echo "Checked out commit: $(git rev-parse --short HEAD)"
+          test -f package.json
+          test -f backend/pyproject.toml
+          git status --short
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+
+      - name: Verify tool versions (Python, Node.js, npm, Bun, Git)
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "Git:     $(git --version)"
+          echo "Python:  $(python3 --version)"
+          echo "Node.js: $(node --version) ($(which node))"
+          echo "npm:     $(npm --version)"
+          echo "Bun:     $(bun --version)"
+          if [ -x /usr/bin/node ]; then
+            echo "System Node.js: $(/usr/bin/node --version)"
+          fi
+
+      - name: Verify workspace file read/write permissions
+        shell: bash
+        run: |
+          set -euo pipefail
+          TEST_FILE="${GITHUB_WORKSPACE}/.debian13-runner-smoke-rw-test"
+          trap 'rm -f "${TEST_FILE}"' EXIT
+          MARKER="debian13-desktop-rw-ok-$(date -u +%Y%m%dT%H%M%SZ)"
+          printf '%s\n' "${MARKER}" > "${TEST_FILE}"
+          READ_BACK="$(cat "${TEST_FILE}")"
+          if [ "${READ_BACK}" != "${MARKER}" ]; then
+            echo "ERROR: Workspace read/write verification mismatch" >&2
+            exit 1
+          fi
+          rm -f "${TEST_FILE}"
+          echo "Workspace read/write check passed."
