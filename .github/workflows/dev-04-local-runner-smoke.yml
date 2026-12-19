@@ -1,0 +1,65 @@
+name: DEV-04 Local Runner Smoke Test
+
+# Strictly manual dispatch only. Never executes on push, pull_request, or
+# pull_request_target. Does not checkout code, install packages, or use Docker.
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: dev-04-local-runner-smoke
+  cancel-in-progress: false
+
+jobs:
+  smoke:
+    name: Safe smoke test on debian13-desktop
+    if: github.repository == 'seoprime90/intelligent-content-studio'
+    runs-on: [self-hosted, Linux, X64, debian13, icpe]
+    timeout-minutes: 5
+    steps:
+      - name: Verify runner identity, isolation, tools, and resources
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "=== IDENTITY ==="
+          hostname
+          whoami
+          id
+
+          if [ "$(id -u)" -eq 0 ]; then
+            echo "ERROR: Runner must not execute as root" >&2
+            exit 1
+          fi
+
+          GROUPS_LIST=" $(id -nG) "
+          for forbidden in sudo docker; do
+            if [[ "${GROUPS_LIST}" == *" ${forbidden} "* ]]; then
+              echo "ERROR: Runner user must not belong to group '${forbidden}'" >&2
+              exit 1
+            fi
+          done
+
+          echo "=== DOCKER SOCKET ISOLATION ==="
+          if [ -e /var/run/docker.sock ]; then
+            if [ -r /var/run/docker.sock ] || [ -w /var/run/docker.sock ]; then
+              echo "ERROR: /var/run/docker.sock must not be accessible to github-runner" >&2
+              exit 1
+            fi
+            echo "OK: /var/run/docker.sock exists and is NOT readable/writable by $(whoami)"
+          else
+            echo "OK: /var/run/docker.sock is not present"
+          fi
+
+          echo "=== TOOL VERSIONS ==="
+          git --version
+          python3 --version
+          node --version
+          npm --version
+
+          echo "=== RESOURCES ==="
+          df -h /
+          free -h
+
+          echo "=== SMOKE RESULT ==="
+          echo "DEV-04 safe runner smoke checks passed."
