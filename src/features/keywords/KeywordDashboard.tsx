@@ -151,10 +151,12 @@ function KeywordDashboardContent() {
       await icpeClient.autoCluster(activeSite.siteId);
       const analysisRes = await icpeClient.runAnalysis(activeSite.siteId);
       await queryClient.invalidateQueries({ queryKey: ["icpe"] });
-      const totalFindings = Object.values(analysisRes ?? {}).reduce(
-        (acc, v) => acc + (typeof v === "number" ? v : 0),
-        0,
-      );
+      const totalFindings =
+        (typeof analysisRes?.["cannibalization_issues"] === "number"
+          ? analysisRes["cannibalization_issues"]
+          : 0) +
+        (typeof analysisRes?.["content_gaps"] === "number" ? analysisRes["content_gaps"] : 0) +
+        (typeof analysisRes?.["weak_pages"] === "number" ? analysisRes["weak_pages"] : 0);
       const classified = intentRes?.classified ?? 0;
       setAnalysisStatus({
         tone: "success",

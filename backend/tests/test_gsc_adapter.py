@@ -285,3 +285,72 @@ async def test_wordpress_configure_and_discovery_syncs_rankmath_indicator(
     site2 = (await api_client.get(f"/api/v1/sites/{site_id}", headers=headers)).json()
     rm2 = next(i for i in site2["integrations"] if i["provider"] == "rankmath")
     assert rm2["status"] == "unavailable"
+
+
+@pytest.mark.asyncio
+async def test_gsc_oauth_error_sanitizes_exception_and_preserves_credentials(
+    api_client: AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from google.oauth2 import service_account
+
+    headers = {"X-Tenant-Id": "tenant-gsc-oauth-err"}
+    site = (
+        await api_client.post(
+            "/api/v1/sites",
+            json={
+                "name": "OAuth Err Shop",
+                "domain": "oauth-err.example",
+                "base_url": "https://oauth-err.example",
+            },
+            headers=headers,
+        )
+    ).json()
+    site_id = site["site_id"]
+    sa = _make_synthetic_service_account(escape_newlines=False)
+
+    # First configure a valid connected credential
+    async def _fake_bearer_ok(self: GoogleSearchConsoleAdapter) -> str:
+        return "synthetic-oauth-token"
+
+    monkeypatch.setattr(GoogleSearchConsoleAdapter, "_get_bearer_token", _fake_bearer_ok)
+    with respx.mock(assert_all_called=False) as mock:
+        mock.get(
+            "https://www.googleapis.com/webmasters/v3/sites/sc-domain%3Aoauth-err.example"
+        ).mock(return_value=httpx.Response(200, json={"siteUrl": "sc-domain:oauth-err.example"}))
+        res_ok = await api_client.put(
+            f"/api/v1/sites/{site_id}/integrations/gsc",
+            json={"property_uri": "sc-domain:oauth-err.example", "service_account_json": sa},
+            headers=headers,
+        )
+        assert res_ok.status_code == 200
+        assert res_ok.json()["status"] == "connected"
+
+    # Now restore real _get_bearer_token and fail creds.refresh with a sensitive message
+    monkeypatch.undo()
+
+    class _FakeCreds:
+        token: str | None = None
+
+        def refresh(self, _request: Any) -> None:
+            raise RuntimeError("sensitive-internal-secret-token-xyz")
+
+    def _fake_from_sa(info: dict[str, Any], scopes: list[str]) -> _FakeCreds:
+        return _FakeCreds()
+
+    monkeypatch.setattr(service_account.Credentials, "from_service_account_info", _fake_from_sa)
+
+    res_fail = await api_client.put(
+        f"/api/v1/sites/{site_id}/integrations/gsc",
+        json={"property_uri": "sc-domain:oauth-err.example", "service_account_json": sa},
+        headers=headers,
+    )
+    assert res_fail.status_code == 422
+    assert "RuntimeError" in res_fail.json()["detail"]
+    assert "sensitive-internal-secret-token-xyz" not in res_fail.text
+
+    # Confirm the previously valid credential remains connected
+    site_after = (await api_client.get(f"/api/v1/sites/{site_id}", headers=headers)).json()
+    gsc_after = next(i for i in site_after["integrations"] if i["provider"] == "gsc")
+    assert gsc_after["status"] == "connected"
+    assert gsc_after["has_credentials"] is True

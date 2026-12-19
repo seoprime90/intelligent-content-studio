@@ -8,6 +8,7 @@ import * as demoPolicyModule from "@/features/auth/demoPolicy";
 import { SiteProvider } from "@/features/keywords/SiteContext";
 import { KeywordDashboard } from "@/features/keywords/KeywordDashboard";
 import { ConnectionIndicators } from "@/features/keywords/ConnectionIndicators";
+import { parseServiceAccountJson } from "@/features/keywords/SitesPage";
 import { KiDataProvider } from "@/features/keywords/ki/KiDataContext";
 import {
   KeywordDatabasePage,
@@ -400,7 +401,13 @@ describe("KI-01 Live Keyword Workspace", () => {
       .spyOn(icpeClient, "classifyIntents")
       .mockResolvedValue({ classified: 12 });
     const clusterSpy = vi.spyOn(icpeClient, "autoCluster").mockResolvedValue({});
-    const analyzeSpy = vi.spyOn(icpeClient, "runAnalysis").mockResolvedValue({ opportunities: 3 });
+    const analyzeSpy = vi.spyOn(icpeClient, "runAnalysis").mockResolvedValue({
+      keywords_scored: 12,
+      cannibalization_issues: 1,
+      content_gaps: 2,
+      weak_pages: 0,
+      duration_ms: 999,
+    });
 
     const { container } = renderWorkspace(<KeywordDashboard />);
     await flushUi(10);
@@ -419,6 +426,24 @@ describe("KI-01 Live Keyword Workspace", () => {
     expect(clusterSpy).toHaveBeenCalledWith("site-live-1");
     expect(analyzeSpy).toHaveBeenCalledWith("site-live-1");
     expect(container.textContent).toContain("تحلیل هوشمندی سئو با موفقیت انجام شد");
+    // Explicit finding keys only: 1 + 2 + 0 = 3 (ignores keywords_scored=12 and duration_ms=999)
+    expect(container.textContent).toContain("۳ نتیجه/فرصت جدید");
+
+    // Empty-data state surfaces Persian guidance message
+    classifySpy.mockResolvedValueOnce({ classified: 0 });
+    analyzeSpy.mockResolvedValueOnce({
+      keywords_scored: 0,
+      cannibalization_issues: 0,
+      content_gaps: 0,
+      weak_pages: 0,
+    });
+    await act(async () => {
+      btn!.click();
+    });
+    await flushUi(6);
+    expect(container.textContent).toContain(
+      "تحلیل انجام شد، اما هنوز کلمه کلیدی یا صفحه همگام‌سازی‌شده‌ای برای تحلیل وجود ندارد.",
+    );
 
     // Failure case surfaces Persian error message
     classifySpy.mockRejectedValueOnce(new Error("سرویس موقتاً در دسترس نیست"));
@@ -466,5 +491,15 @@ describe("KI-01 Live Keyword Workspace", () => {
       await flushUi(2);
       expect(container.textContent).toContain(c.expected);
     }
+  });
+
+  it("parses valid and double-stringified GSC Service Account JSON and rejects non-objects", () => {
+    const obj = { type: "service_account", client_email: "svc@test.example" };
+    expect(parseServiceAccountJson(JSON.stringify(obj))).toEqual(obj);
+    expect(parseServiceAccountJson(JSON.stringify(JSON.stringify(obj)))).toEqual(obj);
+    expect(() => parseServiceAccountJson("[]")).toThrow();
+    expect(() => parseServiceAccountJson("null")).toThrow();
+    expect(() => parseServiceAccountJson("123")).toThrow();
+    expect(() => parseServiceAccountJson(JSON.stringify('"plain-string"'))).toThrow();
   });
 });
