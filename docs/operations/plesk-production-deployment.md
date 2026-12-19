@@ -47,34 +47,17 @@ The following immutable images were successfully published by the release workfl
 - Frontend: `ghcr.io/seoprime90/icpe-frontend:sha-a075c2ac98a295026f7f9efc87713625e1ce99dc`
 
 Both GHCR packages are public; Plesk does not require a registry token for anonymous pulls.
-The corresponding release workflow completed successfully. This confirms publication by CI;
-it does not yet confirm a successful pull from the Plesk host.
-
-
-
-- **`origin/main` SHA:** `3ed3542763866936fccca3a56fa97ba78278377f` (PR #95).
-- **Previously supplied SHA:** `f5f6a76f1fda3f1bfd60a0a44884eff3c4bc2159` (PR #92). It **predates PR #85 (`da3d767`)** and PR #95 (`3ed3542`) and is missing GSC/SEO/RankMath fixes and hardening follow-ups in both backend and frontend. Do **not** assume `f5f6a76` is the final production release.
-- **Unresolved blocker:** GHCR manifest existence for `sha-3ed3542763866936fccca3a56fa97ba78278377f` has not been verified from this sandbox (previous read-only checks on `c9e8503` returned `unauthorized` and anonymous token fetch failed).
-- **How to verify from an internet-connected host (read-only):**
-  ```bash
-  docker manifest inspect ghcr.io/seoprime90/icpe-backend:sha-3ed3542763866936fccca3a56fa97ba78278377f
-  docker manifest inspect ghcr.io/seoprime90/icpe-frontend:sha-3ed3542763866936fccca3a56fa97ba78278377f
-  ```
-- **If the `3ed3542` images do not yet exist in GHCR (requires separate PO approval to execute):**
-  - Trigger `.github/workflows/release-images.yml` via GitHub Actions **`workflow_dispatch`** on branch `main` (or push a release tag `v*.*.*`).
-  - Prerequisites: GitHub Actions enabled on `seoprime90/intelligent-content-studio`, `packages: write` permission (already defined in workflow), and `VITE_ICPE_API_URL=/api/v1` (already configured in workflow).
-  - Do **not** build/push manually from a dirty local workstation.
-
----
+The release workflow completed successfully. This confirms publication by CI, but does not yet
+confirm a successful pull from the production Plesk host.
 
 ### Public DNS and IPv4-only requirement
 
-For `icpe.pakzhi.com`, configure an IPv4 `A` record pointing to the Plesk host's verified public IPv4 address.
-Do not publish an `AAAA` record for this hostname. Do not disable IPv6 globally on the host or alter
-Docker daemon networking. DNS A/AAAA policy controls the public hostname; it does not prove that
-the host or Docker bridge has IPv6 disabled.
+For `icpe.pakzhi.com`, configure an IPv4 `A` record pointing to the verified public IPv4 address
+of the Plesk host. Do not publish an `AAAA` record for this hostname. Do not disable IPv6 globally
+on the host or alter Docker daemon networking. DNS A/AAAA policy controls public hostname resolution;
+it does not prove that the host or Docker bridge has IPv6 disabled.
 
- (`tls-init`) — Zero Weakened Security
+## 4. Internal TLS (`tls-init`) — Zero Weakened Security
 
 Because `backend/src/icpe/config.py` strictly enforces `rediss://` (`REDIS_URL`) and `MINIO_USE_SSL=true` when `ICPE_ENV=production`, TLS cannot be disabled.
 
@@ -87,22 +70,16 @@ Because `backend/src/icpe/config.py` strictly enforces `rediss://` (`REDIS_URL`)
    - `internal-ca.crt`: `0644`
    - `redis/redis.key`: `0600` (`999:999` — `redis:7-alpine` user)
    - `redis/redis.crt` & `redis/internal-ca.crt`: `0644`
-   - `minio/private.key`: `0600` (`65532:65532` — **verified** from pinned `cgr.dev/chainguard/minio@sha256:a297e7c5e7f9f28dc7915cccf952f9a0acda26a1e22f667a502b1c751eee7096` image config: `User=65532`)
+   - `minio/private.key`: `0600` (`65532:65532` — verified from the pinned MinIO image configuration)
    - `minio/public.crt` & `minio/CAs/internal-ca.crt`: `0644`
-4. Backend containers (`migrate`, `api`, workers) mount `icpe_plesk_internal_certs:/certs:ro`, append `/certs/internal-ca.crt` to `/etc/ssl/certs/ca-certificates.crt` into `/tmp/icpe-ca-bundle.crt`, and export `SSL_CERT_FILE=/tmp/icpe-ca-bundle.crt`.
+4. Backend containers (`migrate`, `api`, workers) mount `icpe_plesk_internal_certs:/certs:ro`, append the internal CA certificate to the system CA bundle, and export `SSL_CERT_FILE=/tmp/icpe-ca-bundle.crt`.
 
 ### Certificate Expiration & Manual Rotation Procedure
 
-- **Internal CA lifetime:** `3650` days (10 years). `tls-init` checks that both `internal-ca.key` and `internal-ca.crt` exist and are non-empty; it **never** silently regenerates or replaces a valid existing CA.
-- **Leaf certificate lifetime (`redis`, `minio`):** Controlled by `INTERNAL_CERT_DAYS` (default `825` days). `tls-init` preserves existing non-empty leaf key/cert pairs across restarts.
-- **Manual leaf rotation (zero CA change):**
-  1. Confirm maintenance window and back up `icpe_plesk_internal_certs`.
-  2. Remove **only** the leaf files (`redis/redis.{key,crt}` and/or `minio/{private.key,public.crt}`) inside `icpe_plesk_internal_certs` (do **not** delete `internal-ca.{key,crt}`).
-  3. Re-run `tls-init` (it reuses the existing CA and issues fresh leaf certs with proper `0600` ownership).
-  4. Restart `redis`, `minio`, `api`, and the 4 workers.
-- **Manual CA rotation:** Requires a coordinated restart of **all** TLS-enabled services (`redis`, `minio`, `migrate`, `api`, workers) after replacing `internal-ca.{key,crt}` and leaf certs in a planned maintenance window.
-
----
+- **Internal CA lifetime:** `3650` days (10 years). `tls-init` preserves a valid existing CA.
+- **Leaf certificate lifetime (`redis`, `minio`):** Controlled by `INTERNAL_CERT_DAYS` (default `825` days).
+- **Manual leaf rotation:** Back up the certificate volume, remove only the relevant leaf key/certificate pairs, rerun `tls-init`, then restart dependent services. Never delete the CA key/certificate during leaf rotation.
+- **Manual CA rotation:** Requires a coordinated maintenance window and restart of all TLS-enabled services.
 
 ## 5. Database Roles, Migration & Bootstrap Sequence
 
