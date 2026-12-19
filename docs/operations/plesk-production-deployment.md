@@ -2,8 +2,8 @@
 
 > **Status:** Prepared for independent review (Codex) and Product Owner approval. **Not deployed.**
 > **Target:** Plesk Obsidian 18.0.83 / Debian 13 / Docker 29.10.2 / Docker Compose v5.8.1
-> **Domain:** `https://icpe.pishrotak.ir` (TLS managed by Plesk Nginx)
-> **Source branch:** `deployment/plesk-production` (rebased onto `origin/main` @ `3ed3542763866936fccca3a56fa97ba78278377f`)
+> **Domain:** `https://icpe.pakzhi.com` (TLS managed by Plesk Nginx; public DNS is IPv4-only)
+> **Source branch:** `deployment/plesk-ipv4-pakzhi` (based on `main` @ `a075c2ac98a295026f7f9efc87713625e1ce99dc`)
 
 ---
 
@@ -15,7 +15,7 @@
 - **Existing host MinIO untouched.** ICPE runs its own isolated MinIO instance, bucket (`icpe-plesk-media`), credentials, and volume (`icpe_plesk_minio_data`).
 - **Unmodified production file.** `docker-compose.prod.yml` is completely untouched.
 
-### Published Ports (Loopback-Only)
+### Published Ports (Loopback-Only; IPv4 host bindings)
 
 | Service | Host Binding | Container Port | Purpose |
 | --- | --- | --- | --- |
@@ -38,22 +38,24 @@
 
 ---
 
-## 3. Container Image Status & Build Prerequisites
+## 3. Container Images (Published and Pinned)
 
-- **`origin/main` SHA:** `3ed3542763866936fccca3a56fa97ba78278377f` (PR #95).
-- **Previously supplied SHA:** `f5f6a76f1fda3f1bfd60a0a44884eff3c4bc2159` (PR #92). It **predates PR #85 (`da3d767`)** and PR #95 (`3ed3542`) and is missing GSC/SEO/RankMath fixes and hardening follow-ups in both backend and frontend. Do **not** assume `f5f6a76` is the final production release.
-- **Unresolved blocker:** GHCR manifest existence for `sha-3ed3542763866936fccca3a56fa97ba78278377f` has not been verified from this sandbox (previous read-only checks on `c9e8503` returned `unauthorized` and anonymous token fetch failed).
-- **How to verify from an internet-connected host (read-only):**
-  ```bash
-  docker manifest inspect ghcr.io/seoprime90/icpe-backend:sha-3ed3542763866936fccca3a56fa97ba78278377f
-  docker manifest inspect ghcr.io/seoprime90/icpe-frontend:sha-3ed3542763866936fccca3a56fa97ba78278377f
-  ```
-- **If the `3ed3542` images do not yet exist in GHCR (requires separate PO approval to execute):**
-  - Trigger `.github/workflows/release-images.yml` via GitHub Actions **`workflow_dispatch`** on branch `main` (or push a release tag `v*.*.*`).
-  - Prerequisites: GitHub Actions enabled on `seoprime90/intelligent-content-studio`, `packages: write` permission (already defined in workflow), and `VITE_ICPE_API_URL=/api/v1` (already configured in workflow).
-  - Do **not** build/push manually from a dirty local workstation.
+The following immutable images were successfully published by the release workflow for merge commit
+`a075c2ac98a295026f7f9efc87713625e1ce99dc`:
 
----
+- Backend: `ghcr.io/seoprime90/icpe-backend:sha-a075c2ac98a295026f7f9efc87713625e1ce99dc`
+- Frontend: `ghcr.io/seoprime90/icpe-frontend:sha-a075c2ac98a295026f7f9efc87713625e1ce99dc`
+
+Both GHCR packages are public; Plesk does not require a registry token for anonymous pulls.
+The release workflow completed successfully. This confirms publication by CI, but does not yet
+confirm a successful pull from the production Plesk host.
+
+### Public DNS and IPv4-only requirement
+
+For `icpe.pakzhi.com`, configure an IPv4 `A` record pointing to the verified public IPv4 address
+of the Plesk host. Do not publish an `AAAA` record for this hostname. Do not disable IPv6 globally
+on the host or alter Docker daemon networking. DNS A/AAAA policy controls public hostname resolution;
+it does not prove that the host or Docker bridge has IPv6 disabled.
 
 ## 4. Internal TLS (`tls-init`) — Zero Weakened Security
 
@@ -68,22 +70,16 @@ Because `backend/src/icpe/config.py` strictly enforces `rediss://` (`REDIS_URL`)
    - `internal-ca.crt`: `0644`
    - `redis/redis.key`: `0600` (`999:999` — `redis:7-alpine` user)
    - `redis/redis.crt` & `redis/internal-ca.crt`: `0644`
-   - `minio/private.key`: `0600` (`65532:65532` — **verified** from pinned `cgr.dev/chainguard/minio@sha256:a297e7c5e7f9f28dc7915cccf952f9a0acda26a1e22f667a502b1c751eee7096` image config: `User=65532`)
+   - `minio/private.key`: `0600` (`65532:65532` — verified from the pinned MinIO image configuration)
    - `minio/public.crt` & `minio/CAs/internal-ca.crt`: `0644`
-4. Backend containers (`migrate`, `api`, workers) mount `icpe_plesk_internal_certs:/certs:ro`, append `/certs/internal-ca.crt` to `/etc/ssl/certs/ca-certificates.crt` into `/tmp/icpe-ca-bundle.crt`, and export `SSL_CERT_FILE=/tmp/icpe-ca-bundle.crt`.
+4. Backend containers (`migrate`, `api`, workers) mount `icpe_plesk_internal_certs:/certs:ro`, append the internal CA certificate to the system CA bundle, and export `SSL_CERT_FILE=/tmp/icpe-ca-bundle.crt`.
 
 ### Certificate Expiration & Manual Rotation Procedure
 
-- **Internal CA lifetime:** `3650` days (10 years). `tls-init` checks that both `internal-ca.key` and `internal-ca.crt` exist and are non-empty; it **never** silently regenerates or replaces a valid existing CA.
-- **Leaf certificate lifetime (`redis`, `minio`):** Controlled by `INTERNAL_CERT_DAYS` (default `825` days). `tls-init` preserves existing non-empty leaf key/cert pairs across restarts.
-- **Manual leaf rotation (zero CA change):**
-  1. Confirm maintenance window and back up `icpe_plesk_internal_certs`.
-  2. Remove **only** the leaf files (`redis/redis.{key,crt}` and/or `minio/{private.key,public.crt}`) inside `icpe_plesk_internal_certs` (do **not** delete `internal-ca.{key,crt}`).
-  3. Re-run `tls-init` (it reuses the existing CA and issues fresh leaf certs with proper `0600` ownership).
-  4. Restart `redis`, `minio`, `api`, and the 4 workers.
-- **Manual CA rotation:** Requires a coordinated restart of **all** TLS-enabled services (`redis`, `minio`, `migrate`, `api`, workers) after replacing `internal-ca.{key,crt}` and leaf certs in a planned maintenance window.
-
----
+- **Internal CA lifetime:** `3650` days (10 years). `tls-init` preserves a valid existing CA.
+- **Leaf certificate lifetime (`redis`, `minio`):** Controlled by `INTERNAL_CERT_DAYS` (default `825` days).
+- **Manual leaf rotation:** Back up the certificate volume, remove only the relevant leaf key/certificate pairs, rerun `tls-init`, then restart dependent services. Never delete the CA key/certificate during leaf rotation.
+- **Manual CA rotation:** Requires a coordinated maintenance window and restart of all TLS-enabled services.
 
 ## 5. Database Roles, Migration & Bootstrap Sequence
 
@@ -119,7 +115,7 @@ Three distinct PostgreSQL roles are preserved:
 
 All required variables are templated in `.env.plesk.example`:
 - **Images:** `ICPE_BACKEND_IMAGE`, `ICPE_FRONTEND_IMAGE`
-- **Origin & Network:** `ICPE_CORS_ORIGINS` (`https://icpe.pishrotak.ir`), optional `ICPE_PLESK_SUBNET`, `ICPE_PLESK_IP_RANGE`, `ICPE_PLESK_GATEWAY`
+- **Origin & Network:** `ICPE_CORS_ORIGINS` (`https://icpe.pakzhi.com`), optional `ICPE_PLESK_SUBNET`, `ICPE_PLESK_IP_RANGE`, `ICPE_PLESK_GATEWAY`
 - **PostgreSQL:** `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB`, `ICPE_APP_RUNTIME_PASSWORD`, `ICPE_AUTH_LOGIN_PASSWORD`, `DATABASE_URL`, `ICPE_AUTH_DATABASE_URL`, `DATABASE_URL_MIGRATOR`, `DATABASE_URL_SYNC`
 - **Redis TLS:** `REDIS_PASSWORD`, `REDIS_URL` (`rediss://...`)
 - **MinIO TLS:** `MINIO_ACCESS_KEY`, `MINIO_SECRET_KEY`, `MINIO_BUCKET`
@@ -135,7 +131,7 @@ Generate fresh secrets off-host (never reuse dev/staging credentials and never c
 
 ## 8. Plesk Nginx Directives (Domain-Only — Do NOT Edit Global Nginx)
 
-In **Plesk → Domains → `icpe.pishrotak.ir` → Apache & Nginx Settings → Additional nginx directives**:
+In **Plesk → Domains → `icpe.pakzhi.com` → Apache & Nginx Settings → Additional nginx directives**:
 
 ```nginx
 client_max_body_size 12m;
@@ -186,7 +182,7 @@ location / {
 | `worker-media-process` | `GET http://127.0.0.1:8081/readyz` (15s/10s/5) | 1.0 | 768m |
 | `worker-media-retention` | `GET http://127.0.0.1:8081/readyz` (15s/10s/5) | 0.25 | 256m |
 
-Total ceiling: **~6.75 vCPU / ~5.2 GiB RAM** (excluding one-shot init/migrate once exited: **~6.0 vCPU / ~4.7 GiB RAM**).
+Total ceiling: **6.75 vCPU / 5.50 GiB RAM (5632 MiB)** (excluding one-shot init/migrate once exited: **6.00 vCPU / 5.00 GiB RAM (5120 MiB)**).
 
 ---
 
@@ -205,7 +201,7 @@ Total ceiling: **~6.75 vCPU / ~5.2 GiB RAM** (excluding one-shot init/migrate on
 ## 11. Rollback Procedure
 
 1. **Application rollback (image tag):** Update `ICPE_BACKEND_IMAGE` and `ICPE_FRONTEND_IMAGE` in Plesk Docker Compose to the previous known-good immutable SHA and redeploy the stack. Do **not** delete named volumes.
-2. **Nginx rollback:** Remove the added directives from `icpe.pishrotak.ir` → Apache & Nginx Settings and restore the previous domain setting.
+2. **Nginx rollback:** Remove the added directives from `icpe.pakzhi.com` → Apache & Nginx Settings and restore the previous domain setting.
 3. **Full stack stop (data-preserving):** Stop/remove containers for project `icpe-plesk` in Plesk GUI **without** deleting volumes `icpe_plesk_pg_data`, `icpe_plesk_redis_data`, `icpe_plesk_minio_data`, or `icpe_plesk_internal_certs`.
 4. **Database rollback:** Always take a `pg_dump` backup of `icpe_prod` before running upgrades involving new Alembic migrations. Never run destructive `alembic downgrade` in production without a verified backup.
 
@@ -213,8 +209,8 @@ Total ceiling: **~6.75 vCPU / ~5.2 GiB RAM** (excluding one-shot init/migrate on
 
 ## 12. Known Limitations & Unresolved Blockers
 
-1. **GHCR image existence for `3ed3542763866936fccca3a56fa97ba78278377f` unverified** from this sandbox (GHCR token endpoint unreachable / `unauthorized` on prior check of `c9e8503`). Must verify or trigger `release-images.yml` before deploying.
+1. **Production Plesk pull verification for `a075c2ac98a295026f7f9efc87713625e1ce99dc` pending:** The release workflow published both immutable images to GHCR, but pulling them from the production Plesk host has not yet been executed.
 2. **Target subnet `172.30.0.0/24` collision check pending** on the Plesk host (`docker network inspect`). Override `ICPE_PLESK_SUBNET` / `ICPE_PLESK_IP_RANGE` / `ICPE_PLESK_GATEWAY` if needed.
-3. **Host resource capacity check pending** (~4.7 GiB RAM steady-state limit across all ICPE containers alongside existing Plesk services and existing MinIO).
+3. **Host resource capacity check pending** (`5.00 GiB` / `5120 MiB` RAM steady-state limit, `5.50 GiB` / `5632 MiB` total ceiling across all ICPE containers alongside existing Plesk services and existing MinIO).
 4. **End-to-end live runtime boot** (`tls-init` → `redis`/`minio` TLS → `migrate` → `api` → `frontend` → workers) and **Plesk GUI Nginx reverse proxy** must be verified during an approved staging/initial controlled startup. (Pinned MinIO image `User=65532` has been verified locally via `docker image inspect`.)
 5. **Backup & monitoring automation:** Host-side `pg_dump`/MinIO backups and alerting are separate from the Plesk Compose stack and should be configured before production traffic.
