@@ -76,22 +76,50 @@ Verify before any backup or restore:
 - **No** container mount `source` points to `/var/lib/minio`.
 - **Stop** if any volume is missing, ambiguous, or belongs to another project. Do **not** proceed with backup or restore until verified.
 
-### 3.2 Record Current Images & Check Storage Capacity (Read-Only)
+### 3.2 Backup Destination, Permissions & Preflight Checks
+
+**Proposed backup directory (not yet created on Production):** `/var/backups/icpe-plesk`
+- Owner / Group: `root:root`
+- Directory mode: `0700`
+- Backup & checksum file mode: `0600` (enforced via `umask 077`)
+- **Off-host backup status:** Not yet configured or verified (`rclone` is not installed; `rsync` is installed on the host). Do not invent remote storage destinations or credentials.
+
+Run these read-only preflight checks before any approved backup (never prints `.env` or secrets):
 
 ```bash
+set -euo pipefail
 STACK_DIR="/var/www/vhosts/pakzhi.com/icpe.pakzhi.com/icpe-stack"
 BACKUP_DIR="/var/backups/icpe-plesk"
+COMPOSE_FILE="${STACK_DIR}/docker-compose.plesk.yml"
 cd "$STACK_DIR"
 
-# Record current image tags/digests (non-secret keys only)
+# 1. Verify Compose project & file quietly
+[[ -f "$COMPOSE_FILE" && -f "${STACK_DIR}/.env" ]]
+docker compose -p icpe-plesk -f "$COMPOSE_FILE" --env-file .env config --quiet
+
+# 2. Required host tools (no host pg_dump/pg_restore/psql or alpine:3.21 required)
+for tool in sha256sum tar gzip flock docker; do
+  command -v "$tool" >/dev/null 2>&1 || { echo "ABORT: missing host tool: $tool" >&2; exit 1; }
+done
+
+# 3. Verify PostgreSQL client tools inside the postgres container (17.12 in Production)
+docker compose -p icpe-plesk -f "$COMPOSE_FILE" --env-file .env \
+  exec -T postgres sh -c 'pg_dump --version && pg_restore --version'
+
+# 4. Record current image refs (non-secret keys only) & check disk/inodes
 grep -E '^(ICPE_BACKEND_IMAGE|ICPE_FRONTEND_IMAGE)=' .env
-docker compose -p icpe-plesk -f docker-compose.plesk.yml --env-file .env ps -a
-df -h "$STACK_DIR" "$BACKUP_DIR" 2>/dev/null || df -h "$STACK_DIR"
+df -h /var/backups "$STACK_DIR"
+df -i /var/backups "$STACK_DIR"
+if [[ -d "$BACKUP_DIR" ]]; then
+  stat -c 'backup_dir mode=%a owner=%U:%G %n' "$BACKUP_DIR"
+fi
 ```
 
-### 3.3 Fail-Closed PostgreSQL Backup
+### 3.3 Fail-Closed PostgreSQL Backup (Container PG 17.12 Tools Only)
 
-Stages both dump and checksum inside a private temporary directory on the same filesystem (`mktemp -d`), registers cleanup immediately (preserving the original exit code and preventing recursive trap calls), refuses to overwrite existing artifacts via atomic hard-link publication (`ln`, which fails with non-zero if the target exists — unlike `mv -n`), cleans up only artifacts created by this execution if verification or publication fails, and verifies both `pg_restore --list` and `sha256sum -c` on the final files.
+The Production host has **no** host `pg_dump`, `pg_restore`, or `psql`. Both dump creation and `pg_restore --list` validation execute inside the `postgres` container (PG 17.12) via `docker compose exec -T postgres`. No shell pipelines hide `pg_dump` exit status.
+
+Stages both dump and checksum inside a private temporary directory on the same filesystem (`mktemp -d`), registers cleanup immediately (preserving the original exit code and preventing recursive trap calls), refuses to overwrite existing artifacts via atomic hard-link publication (`ln`), cleans up only artifacts created by this execution if verification or publication fails, and verifies both `pg_restore --list` and `sha256sum -c` on the final files.
 
 ```bash
 set -euo pipefail
@@ -99,9 +127,12 @@ umask 077
 
 STACK_DIR="/var/www/vhosts/pakzhi.com/icpe.pakzhi.com/icpe-stack"
 BACKUP_DIR="/var/backups/icpe-plesk"
+COMPOSE_FILE="${STACK_DIR}/docker-compose.plesk.yml"
+COMPOSE_ARGS=(-p icpe-plesk -f "$COMPOSE_FILE" --env-file "$STACK_DIR/.env")
 TS="$(date -u +%Y%m%dT%H%M%SZ)"
-mkdir -p "$BACKUP_DIR"
-chmod 700 "$BACKUP_DIR"
+
+[[ -d "$BACKUP_DIR" ]] || { echo "ABORT: backup dir does not exist: $BACKUP_DIR" >&2; exit 1; }
+[[ "$(stat -c '%a' "$BACKUP_DIR")" == "700" ]] || { echo "ABORT: backup dir must be mode 0700" >&2; exit 1; }
 
 PG_FINAL="${BACKUP_DIR}/icpe_prod_${TS}.dump"
 PG_SHA="${PG_FINAL}.sha256"
@@ -138,11 +169,15 @@ WORK_DIR="$(mktemp -d "${BACKUP_DIR}/.pg_backup_${TS}.XXXXXX")"
 PG_STAGE="${WORK_DIR}/icpe_prod_${TS}.dump"
 SHA_STAGE="${WORK_DIR}/icpe_prod_${TS}.dump.sha256"
 
-docker compose -p icpe-plesk -f "$STACK_DIR/docker-compose.plesk.yml" --env-file "$STACK_DIR/.env" \
+# Direct exec redirection preserves exact pg_dump exit status (no pipeline)
+docker compose "${COMPOSE_ARGS[@]}" \
   exec -T postgres pg_dump -U icpe_migrator -d icpe_prod -Fc > "$PG_STAGE"
 
 test -s "$PG_STAGE"
-pg_restore --list "$PG_STAGE" >/dev/null
+# Validate inside postgres container (no host pg_restore required)
+docker compose "${COMPOSE_ARGS[@]}" \
+  exec -T postgres pg_restore --list < "$PG_STAGE" >/dev/null
+
 sha256sum "$PG_STAGE" | sed "s|${PG_STAGE}|${PG_FINAL}|" > "$SHA_STAGE"
 test -s "$SHA_STAGE"
 
@@ -153,22 +188,25 @@ ln "$SHA_STAGE" "$PG_SHA"
 PUBLISHED_SHA=1
 
 # Verify published final artifacts before committing
-pg_restore --list "$PG_FINAL" >/dev/null
+docker compose "${COMPOSE_ARGS[@]}" \
+  exec -T postgres pg_restore --list < "$PG_FINAL" >/dev/null
 sha256sum -c "$PG_SHA" >/dev/null
 
 COMMITTED=1
 echo "PG_BACKUP_OK: $PG_FINAL"
 ```
 
-### 3.4 MinIO Backup Consistency & Fail-Closed Archive (`icpe_plesk_minio_data`)
+### 3.4 MinIO Backup Consistency & Fail-Closed Host Archive (`icpe_plesk_minio_data`)
 
+> **No `alpine:3.21` dependency:** `alpine:3.21` is not installed on the Production host. This procedure archives the quiescent volume directly on the host using GNU `tar --numeric-owner -p --xattrs --acls` and `gzip` (via `tar -czf`, no shell pipeline masking `tar` exit status).
+>
 > **Important consistency & availability warning:** A `tar` archive of a **live, actively written** MinIO data volume is **not** a verified application-consistent backup. Concurrent writes can cause torn metadata/object pairs.
 >
-> **Maintenance window impact:** This procedure temporarily stops `api`, `worker-media-process`, `worker-media-retention`, and `minio` to obtain a **quiescent filesystem archive**. During this window, the API, media uploads, and media reads are unavailable. It **must** be executed inside an approved maintenance window.
+> **Maintenance window impact:** Temporarily stops `api`, `worker-media-process`, `worker-media-retention`, and `minio` to obtain a **quiescent filesystem archive**. During this window, the API, media uploads, and media reads are unavailable.
 >
-> **Recovery guarantee:** A non-recursive `EXIT`/`INT`/`TERM` trap is installed **before** stopping any service. It tracks whether stopping began (`SERVICES_STOPPED`), attempts recovery on every exit path (including archive failure or interruption), verifies that every stopped service returned to `running` state, never masks the original backup exit code, and alerts the operator if automatic recovery fails.
+> **Metadata limitation:** If the target filesystem ever rejects `--xattrs` or `--acls`, fail closed and document the fallback (pinned local helper image or validated `mc mirror`) rather than silently dropping metadata.
 >
-> **Do not claim the procedure is verified** until an isolated restore drill (restoring the archive into a disposable test volume and verifying object readability against a test MinIO instance) has been executed and recorded. No restore drill evidence is recorded in this repository yet.
+> **Recovery guarantee:** A non-recursive `EXIT`/`INT`/`TERM` trap is installed **before** stopping any service. It tracks whether stopping began (`SERVICES_STOPPED`), attempts recovery on every exit path, verifies every stopped service returned to `running` state, never masks the original backup exit code, and emits an explicit operator alert if automatic recovery fails.
 
 Set `VERIFIED_MINIO_VOL` **only** to the exact volume name verified in §3.1 (`project=icpe-plesk`, `volume=icpe_plesk_minio_data`, mountpoint ≠ `/var/lib/minio`):
 
@@ -178,10 +216,13 @@ umask 077
 
 STACK_DIR="/var/www/vhosts/pakzhi.com/icpe.pakzhi.com/icpe-stack"
 BACKUP_DIR="/var/backups/icpe-plesk"
+COMPOSE_FILE="${STACK_DIR}/docker-compose.plesk.yml"
+COMPOSE_ARGS=(-p icpe-plesk -f "$COMPOSE_FILE" --env-file "$STACK_DIR/.env")
 VERIFIED_MINIO_VOL="${VERIFIED_MINIO_VOL:?Set VERIFIED_MINIO_VOL from section 3.1 live inspection}"
 TS="$(date -u +%Y%m%dT%H%M%SZ)"
-mkdir -p "$BACKUP_DIR"
-chmod 700 "$BACKUP_DIR"
+
+[[ -d "$BACKUP_DIR" ]] || { echo "ABORT: backup dir does not exist: $BACKUP_DIR" >&2; exit 1; }
+[[ "$(stat -c '%a' "$BACKUP_DIR")" == "700" ]] || { echo "ABORT: backup dir must be mode 0700" >&2; exit 1; }
 
 # Verify live volume metadata before stopping anything (hard-excludes /var/lib/minio)
 VOL_PROJECT="$(docker volume inspect --format '{{index .Labels "com.docker.compose.project"}}' "$VERIFIED_MINIO_VOL")"
@@ -190,12 +231,12 @@ VOL_MOUNT="$(docker volume inspect --format '{{.Mountpoint}}' "$VERIFIED_MINIO_V
 [[ "$VOL_PROJECT" == "icpe-plesk" ]] || { echo "ABORT: unexpected project label: $VOL_PROJECT" >&2; exit 1; }
 [[ "$VOL_KEY" == "icpe_plesk_minio_data" ]] || { echo "ABORT: unexpected volume key: $VOL_KEY" >&2; exit 1; }
 [[ "$VOL_MOUNT" != "/var/lib/minio"* ]] || { echo "ABORT: refusing host MinIO path" >&2; exit 1; }
+[[ -d "$VOL_MOUNT" ]] || { echo "ABORT: volume mountpoint not found: $VOL_MOUNT" >&2; exit 1; }
 
 MINIO_FINAL="${BACKUP_DIR}/icpe_minio_${TS}.tar.gz"
 MINIO_SHA="${MINIO_FINAL}.sha256"
 [[ ! -e "$MINIO_FINAL" && ! -e "$MINIO_SHA" ]] || { echo "ABORT: backup file already exists" >&2; exit 1; }
 
-COMPOSE_ARGS=(-p icpe-plesk -f "$STACK_DIR/docker-compose.plesk.yml" --env-file "$STACK_DIR/.env")
 STOP_SERVICES=(api worker-media-process worker-media-retention minio)
 RECOVERY_SERVICES=(minio api worker-media-process worker-media-retention)
 
@@ -267,10 +308,8 @@ SHA_STAGE="${WORK_DIR}/icpe_minio_${TS}.tar.gz.sha256"
 SERVICES_STOPPED=1
 docker compose "${COMPOSE_ARGS[@]}" stop "${STOP_SERVICES[@]}"
 
-docker run --rm --network none \
-  -v "${VERIFIED_MINIO_VOL}:/source:ro" \
-  -v "${WORK_DIR}:/backup" \
-  alpine:3.21 tar -C /source -czf "/backup/$(basename "$MINIO_STAGE")" .
+# Host-side GNU tar preserving numeric UID/GID, permissions, timestamps, xattrs & ACLs (no alpine:3.21)
+tar --numeric-owner -p --xattrs --acls -C "$VOL_MOUNT" -czf "$MINIO_STAGE" .
 
 # Recover and verify services before finalizing backup status
 recover_services
@@ -296,11 +335,13 @@ echo "MINIO_QUIESCENT_ARCHIVE_OK: $MINIO_FINAL"
 
 > **Note on `deploy/prod/backup.sh`:** The legacy script defaults to `icpe-prod` paths and volume `icpe-prod_icpe_prod_minio_data`. Do **not** run it with defaults on Plesk.
 
-### 3.5 Restore Procedures & Isolated Restore Drill
+### 3.5 Isolated Restore Drill (Separate from Production Recovery)
 
-- **PostgreSQL restore:** See [Rollback Procedure §4](rollback-procedure.md#4-schema-changing-rollback--postgresql-restore).
-- **ICPE MinIO volume restore:** See [Rollback Procedure §5](rollback-procedure.md#5-icpe-minio-volume-restore-verified-volume-only).
-- **Verification status:** Before relying on these backups for disaster recovery, execute an isolated restore drill into a temporary PostgreSQL database and disposable Docker volume (never targeting production volumes or `/var/lib/minio`) and record the date, checksum, row counts, and object count.
+Never run restore drills against `icpe_prod` or any production volume. Use **newly created**, uniquely named temporary targets, verify they are empty/isolated before restoring, validate row/object counts, and remove **only** the drill-created resources afterwards:
+
+- **PostgreSQL drill:** Create a temporary DB (`icpe_restore_drill_<TS>`) inside `postgres` (or an isolated test container), verify it does not already exist, restore via `pg_restore --no-owner --exit-on-error < "$PG_FINAL"`, verify `SELECT COUNT(*)` on core tables, then `DROP DATABASE icpe_restore_drill_<TS>;`.
+- **MinIO drill:** Create a fresh empty Docker volume (`docker volume create icpe_minio_drill_<TS>`), confirm its mountpoint is empty and ≠ `/var/lib/minio*` and ≠ `icpe_plesk_minio_data`, extract with `tar --numeric-owner -p --xattrs --acls -C "$DRILL_MOUNT" -xzf "$MINIO_FINAL"`, verify expected file/object counts, then remove only `icpe_minio_drill_<TS>`.
+- **Production recovery** is documented separately in [Rollback Procedure](rollback-procedure.md) and requires explicit Product Owner approval.
 
 ---
 

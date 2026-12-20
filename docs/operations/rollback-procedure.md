@@ -78,10 +78,11 @@ cd /var/www/vhosts/pakzhi.com/icpe.pakzhi.com/icpe-stack
 BACKUP_FILE="/var/backups/icpe-plesk/icpe_prod_<TIMESTAMP>.dump"
 SHA_FILE="${BACKUP_FILE}.sha256"
 
-# 1. Verify backup integrity BEFORE stopping services
+# 1. Verify backup integrity inside postgres container (no host pg_restore required) BEFORE stopping services
 test -s "$BACKUP_FILE"
 sha256sum -c "$SHA_FILE"
-pg_restore --list "$BACKUP_FILE" >/dev/null
+docker compose -p icpe-plesk -f docker-compose.plesk.yml --env-file .env \
+  exec -T postgres pg_restore --list < "$BACKUP_FILE" >/dev/null
 
 # 2. Stop writers so no new DB transactions occur (postgres stays UP; volumes preserved)
 docker compose -p icpe-plesk -f docker-compose.plesk.yml --env-file .env stop \
@@ -105,9 +106,9 @@ docker compose -p icpe-plesk -f docker-compose.plesk.yml --env-file .env up -d -
 
 ---
 
-## 5. ICPE MinIO Volume Restore (Verified Volume Only)
+## 5. ICPE MinIO Volume Restore (Fresh Empty Volume — No `rm -rf`)
 
-**Never** rely on a hard-coded volume name. Set `VERIFIED_MINIO_VOL` from the live read-only inspection in [Production Deployment §3.1](production-deployment.md#31-read-only-live-docker-volume-identity-verification-required-first). **Never** mount or modify `/var/lib/minio`.
+**Never** silently wipe an existing volume with `rm -rf`, and **never** rely on a hard-coded volume name. Restore into a **newly created, verified empty** Docker volume (preserving the original volume for forensic rollback until explicitly retired after owner sign-off). **Never** mount or modify `/var/lib/minio`.
 
 ```bash
 set -euo pipefail
@@ -115,35 +116,25 @@ cd /var/www/vhosts/pakzhi.com/icpe.pakzhi.com/icpe-stack
 
 MINIO_BACKUP="/var/backups/icpe-plesk/icpe_minio_<TIMESTAMP>.tar.gz"
 MINIO_SHA="${MINIO_BACKUP}.sha256"
-VERIFIED_MINIO_VOL="${VERIFIED_MINIO_VOL:?Set VERIFIED_MINIO_VOL from Production Deployment section 3.1}"
+RESTORE_TARGET_VOL="${RESTORE_TARGET_VOL:?Set RESTORE_TARGET_VOL to a newly created empty volume}"
 
-# Verify live volume identity & archive integrity BEFORE stopping services
-VOL_PROJECT="$(docker volume inspect --format '{{index .Labels "com.docker.compose.project"}}' "$VERIFIED_MINIO_VOL")"
-VOL_KEY="$(docker volume inspect --format '{{index .Labels "com.docker.compose.volume"}}' "$VERIFIED_MINIO_VOL")"
-VOL_MOUNT="$(docker volume inspect --format '{{.Mountpoint}}' "$VERIFIED_MINIO_VOL")"
-[[ "$VOL_PROJECT" == "icpe-plesk" ]] || { echo "ABORT: unexpected project label: $VOL_PROJECT"; exit 1; }
-[[ "$VOL_KEY" == "icpe_plesk_minio_data" ]] || { echo "ABORT: unexpected volume key: $VOL_KEY"; exit 1; }
-[[ "$VOL_MOUNT" != "/var/lib/minio"* ]] || { echo "ABORT: refusing host MinIO path"; exit 1; }
+# Verify target volume is NOT the host MinIO path and IS completely empty
+TARGET_MOUNT="$(docker volume inspect --format '{{.Mountpoint}}' "$RESTORE_TARGET_VOL")"
+[[ "$TARGET_MOUNT" != "/var/lib/minio"* ]] || { echo "ABORT: refusing host MinIO path" >&2; exit 1; }
+[[ -d "$TARGET_MOUNT" ]] || { echo "ABORT: target mountpoint missing: $TARGET_MOUNT" >&2; exit 1; }
+[[ -z "$(ls -A "$TARGET_MOUNT")" ]] || { echo "ABORT: target volume is NOT empty; refusing to overwrite" >&2; exit 1; }
 
+# Verify archive integrity before extracting
 test -s "$MINIO_BACKUP"
 sha256sum -c "$MINIO_SHA"
 tar -tzf "$MINIO_BACKUP" >/dev/null
 
-# Stop MinIO and media consumers
-docker compose -p icpe-plesk -f docker-compose.plesk.yml --env-file .env stop \
-  minio api worker-media-process worker-media-retention
-
-# Restore archive into the verified ICPE MinIO volume
-docker run --rm --network none \
-  -v "${VERIFIED_MINIO_VOL}:/target" \
-  -v "$(dirname "$MINIO_BACKUP"):/backup:ro" \
-  alpine:3.21 sh -c "rm -rf /target/* /target/.[!.]* /target/..?* && tar -C /target -xzf /backup/$(basename "$MINIO_BACKUP")"
-
-# Restart MinIO, confirm HTTPS readiness (§7), then restart consumers
-docker compose -p icpe-plesk -f docker-compose.plesk.yml --env-file .env up -d --no-deps minio
-docker compose -p icpe-plesk -f docker-compose.plesk.yml --env-file .env up -d --no-deps \
-  api worker-media-process worker-media-retention
+# Extract using host GNU tar preserving numeric UID/GID, permissions, timestamps, xattrs & ACLs (no alpine:3.21)
+tar --numeric-owner -p --xattrs --acls -C "$TARGET_MOUNT" -xzf "$MINIO_BACKUP"
+echo "MINIO_RESTORE_INTO_EMPTY_VOLUME_OK: $RESTORE_TARGET_VOL"
 ```
+
+After verifying object integrity in the restored volume (and obtaining explicit Product Owner approval for production cutover), switch the stack's MinIO volume binding to the verified volume and restart `minio`, `api`, `worker-media-process`, and `worker-media-retention`. See [Production Deployment §3.5](production-deployment.md#35-isolated-restore-drill-separate-from-production-recovery) for isolated drill steps.
 
 ---
 
