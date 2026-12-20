@@ -131,26 +131,30 @@ Generate fresh secrets off-host (never reuse dev/staging credentials and never c
 
 ## 8. Plesk Nginx Directives (Domain-Only — Do NOT Edit Global Nginx)
 
-In **Plesk → Domains → `icpe.pakzhi.com` → Apache & Nginx Settings → Additional nginx directives**:
+### Why `location ^~ /api/` is Required (Nginx Precedence)
+
+Plesk's Docker Proxy Rule for the frontend generates a **regex** location block:
+
+```nginx
+location ~ ^/.* {
+    proxy_pass http://127.0.0.1:13000;
+}
+```
+
+In Nginx location matching order, regex locations (`~`) **beat** plain prefix locations (`location /api/`). That causes `/api/v1/*` requests to hit the frontend container and return `404` HTML.
+
+Using **`location ^~ /api/`** stops regex evaluation and deterministically routes every `/api/*` request to the loopback-only FastAPI backend (`127.0.0.1:18000`), while keeping Plesk's existing Docker Proxy Rule for `/` → `127.0.0.1:13000` (avoiding any duplicate `location /` error).
+
+### Persistent Configuration (Survives Plesk Regeneration)
+
+1. Keep the Plesk Docker Proxy Rule routing `/` → `http://127.0.0.1:13000` (frontend).
+2. In **Plesk → Domains → `icpe.pakzhi.com` → Apache & Nginx Settings → Additional nginx directives**, paste the exact contents of `deploy/plesk/icpe-nginx-additional.conf`:
 
 ```nginx
 client_max_body_size 12m;
 
-# API reverse proxy (covers /api/v1/* and any future /api/* endpoints)
-location /api/ {
+location ^~ /api/ {
     proxy_pass http://127.0.0.1:18000;
-    proxy_http_version 1.1;
-    proxy_set_header Host $http_host;
-    proxy_set_header X-Real-IP $remote_addr;
-    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-    proxy_set_header X-Forwarded-Proto https;
-    proxy_read_timeout 60s;
-    proxy_connect_timeout 10s;
-}
-
-# Frontend SSR reverse proxy (TanStack Start / Nitro node-server)
-location / {
-    proxy_pass http://127.0.0.1:13000;
     proxy_http_version 1.1;
     proxy_set_header Host $http_host;
     proxy_set_header X-Real-IP $remote_addr;
@@ -159,10 +163,35 @@ location / {
     proxy_set_header Upgrade $http_upgrade;
     proxy_set_header Connection "upgrade";
     proxy_read_timeout 60s;
+    proxy_connect_timeout 10s;
 }
 ```
 
-> Confirm in Plesk that **Proxy mode** is adjusted appropriately so Nginx handles `/` and `/api/` directly without Apache intercepting `/api/` routes.
+Plesk persists **Additional nginx directives** in the domain's `vhost_nginx.conf`, which survives Plesk's automatic `nginx.conf` regeneration. Never edit the generated `nginx.conf` directly.
+
+### Same-Origin Auth, Cookies & CSRF Behavior
+
+- Frontend uses `VITE_ICPE_API_URL=/api/v1` (same origin `https://icpe.pakzhi.com`).
+- Auth cookies use `HttpOnly`, `SameSite=Lax`, and `Secure` (over HTTPS). Setting `X-Forwarded-Proto https` ensures FastAPI/uvicorn (`--proxy-headers --forwarded-allow-ips ${ICPE_PLESK_GATEWAY:-172.30.0.1}`) treats requests as HTTPS.
+- `icpe_csrf` cookie is readable by frontend JS on the same origin and sent as `X-CSRF-Token`.
+
+### Post-Apply Verification Commands (Read-Only Smoke Checks)
+
+```bash
+# 1. Public API readiness returns HTTP 200 JSON (NOT frontend HTML)
+curl -fsS -i https://icpe.pakzhi.com/api/v1/health/ready
+
+# 2. Unauthenticated /api/v1/auth/me returns HTTP 401 JSON (NOT frontend 404 HTML)
+curl -sS -o /dev/null -w "%{http_code} %{content_type}\n" https://icpe.pakzhi.com/api/v1/auth/me
+
+# 3. Frontend root returns HTTP 200 HTML
+curl -sS -o /dev/null -w "%{http_code} %{content_type}\n" https://icpe.pakzhi.com/
+
+# 4. Verify POST /api/v1/auth/refresh without cookie returns auth error JSON (not 404 HTML)
+curl -sS -X POST -o /dev/null -w "%{http_code} %{content_type}\n" https://icpe.pakzhi.com/api/v1/auth/refresh
+```
+
+> Confirm in Plesk that **Proxy mode** allows Nginx to handle `/` and `/api/` directly without Apache intercepting `/api/` routes. Also confirm `nginx -t` passes (Plesk runs config validation automatically on Save/Apply).
 
 ---
 
