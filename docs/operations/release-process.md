@@ -76,13 +76,13 @@ If `release-images.yml` has `cancel-in-progress: false` and an older run is stuc
 
 Every release must be classified before requesting Product Owner deployment approval:
 
-| Classification | Criteria | Rollback Strategy |
+| Classification | Criteria | TLS / Rollback Notes |
 | --- | --- | --- |
-| **App-only** | No new Alembic revision in `backend/alembic/versions/` and no breaking changes to env vars, volumes, or Compose contracts | Switch `ICPE_BACKEND_IMAGE` / `ICPE_FRONTEND_IMAGE` back to previous SHA/digest and recreate app services |
-| **Schema-changing** | Adds/modifies Alembic revisions, DB roles, grants, or RLS policies | **Never assume reversible.** Requires verified pre-deploy PostgreSQL + MinIO backups and compatibility assessment (or full restore per [Rollback Procedure](rollback-procedure.md)) |
-| **Infra / Compose-changing** | Modifies `docker-compose.plesk.yml`, TLS generation, Nginx rules, or `.env` contract | Requires Compose diff review, `config --quiet`, backup of prior `docker-compose.plesk.yml` and `.env`, and staged validation |
+| **App-only** | No new Alembic revision in `backend/alembic/versions/` and no breaking changes to env vars, volumes, TLS, or Compose contracts | **Do NOT run `tls-init`.** Preserve existing TLS material. Rollback by pulling and recreating **all** app services (`api`, `frontend`, and all 4 workers) on the previous SHA/digest |
+| **Schema-changing** | Adds/modifies Alembic revisions, DB roles, grants, or RLS policies | **Never assume reversible.** Requires verified pre-deploy PostgreSQL + quiescent MinIO backups (or documented snapshot) and forward-compatibility review per [Rollback Procedure](rollback-procedure.md) |
+| **Infra / Compose / TLS-changing** | Modifies `docker-compose.plesk.yml`, `tls-init`, Nginx rules, or `.env` contract | Requires Compose diff review, `config --quiet`, backup of prior `docker-compose.plesk.yml`, separate maintenance window for any TLS rotation, and coordinated consumer restarts |
 
-Check whether a release contains new migrations:
+Check whether a release contains new migrations, Compose changes, or Nginx changes:
 
 ```bash
 git diff --name-only <CURRENT_PROD_SHA>..<TARGET_SHA> -- backend/alembic/versions/ docker-compose.plesk.yml deploy/plesk/
@@ -96,10 +96,11 @@ git diff --name-only <CURRENT_PROD_SHA>..<TARGET_SHA> -- backend/alembic/version
 
 - [ ] Target commit SHA and both immutable image references (plus digests if pinned)
 - [ ] Previous known-good rollback SHA(s) recorded
-- [ ] Release classification (`app-only` / `schema-changing` / `infra-changing`)
+- [ ] Release classification (`app-only` / `schema-changing` / `infra-tls-changing`)
 - [ ] Confirmation that `ICPE CI` and `Release Container Images` both completed `success`
-- [ ] Fail-closed backup plan confirmed for PostgreSQL and `icpe_plesk_minio_data` (host `/var/lib/minio` untouched)
-- [ ] Maintenance window approved (if schema-changing or restarting TLS consumers)
+- [ ] Verified live Docker volume identities (resolved via Compose + `docker volume inspect`, never assumed)
+- [ ] Fail-closed backup plan confirmed for PostgreSQL and MinIO (`icpe_plesk_minio_data`; host `/var/lib/minio` untouched)
+- [ ] Maintenance window approved if schema-changing, quiescing MinIO for backup, or rotating TLS
 - [ ] Named operator and rollback trigger criteria agreed
 
 ---
@@ -109,3 +110,4 @@ git diff --name-only <CURRENT_PROD_SHA>..<TARGET_SHA> -- backend/alembic/version
 - `release-images.yml` does not yet emit a downloadable release manifest artifact containing resolved `@sha256:` digests or SBOM/provenance summaries.
 - `release-images.yml` uses `cancel-in-progress: false`; stale queued runs must be monitored manually.
 - Host-side backup automation is not yet configured specifically for `icpe-plesk` (note: `deploy/prod/backup.sh` defaults to legacy `icpe-prod` paths unless overridden).
+- Isolated restore drills for PostgreSQL and MinIO backups have not yet been executed and recorded on a non-production host.

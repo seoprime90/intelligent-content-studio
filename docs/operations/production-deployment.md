@@ -8,7 +8,7 @@
 > - **Compose file:** `docker-compose.plesk.yml`
 > - **Environment file:** `.env` (outside `httpdocs/`, mode `0600` / minimal `psaadm` read access)
 > - **Registry:** `ghcr.io` (immutable `sha-<40-char-sha>` tags, optional `@sha256:<digest>` pinning)
-> - **Dedicated ICPE volumes:** `icpe-plesk_icpe_plesk_pg_data`, `icpe-plesk_icpe_plesk_redis_data`, `icpe-plesk_icpe_plesk_minio_data`, `icpe-plesk_icpe_plesk_internal_certs`
+> - **Logical Compose volume keys (`docker-compose.plesk.yml`):** `icpe_plesk_pg_data`, `icpe_plesk_redis_data`, `icpe_plesk_minio_data`, `icpe_plesk_internal_certs` (verify exact live Docker volume names per §3.1 — **never assume prefixes**)
 > - **Protected host MinIO (NEVER TOUCH):** `/var/lib/minio`
 >
 > **Legacy Topology Notice:** `docker-compose.prod.yml`, `.env.prod.example`, `deploy/prod/Caddyfile`, and references to `icpe-prod` / `icpe.pishrotak.ir` represent the **legacy Caddy deployment topology** and are retained only as historical reference. They are **not** the active production stack on Plesk.
@@ -19,7 +19,7 @@
 
 ## 1. Mandatory Product Owner Approval Gate
 
-Do **not** execute any command that pulls images, modifies `.env`, runs migrations, or restarts containers until explicit written Product Owner approval is recorded per [Release Process §5](release-process.md#5-mandatory-product-owner-approval-gate).
+Do **not** execute any command that pulls images, modifies `.env`, runs migrations, rotates TLS, or restarts containers until explicit written Product Owner approval is recorded per [Release Process §5](release-process.md#5-mandatory-product-owner-approval-gate).
 
 **Permanent safety prohibitions:**
 - Never run `docker compose down -v` or delete/prune ICPE named volumes.
@@ -27,56 +27,89 @@ Do **not** execute any command that pulls images, modifies `.env`, runs migratio
 - Never deploy mutable image tags such as `latest`.
 - Never disable TLS verification (`rediss://` and `MINIO_USE_SSL=true` are strictly enforced).
 - Never print `.env` values or run `docker compose config` without `--quiet` in shared logs.
+- Never authorize backup, restore, or volume operations based on hard-coded volume names without completing §3.1 live identity verification.
 
 ---
 
-## 2. Redis Data & Queue Recovery Classification
+## 2. Storage, Redis & Queue Recovery Classification
 
-| Store | Volume | Authoritative? | Contents & Recovery Classification |
+| Store | Logical Volume Key | Authoritative? | Contents & Recovery Classification |
 | --- | --- | --- | --- |
 | **PostgreSQL 17** | `icpe_plesk_pg_data` | **Yes (primary)** | All tenants, users, auth events, content, SEO, media metadata, workflow/sync job records |
 | **ICPE MinIO** | `icpe_plesk_minio_data` | **Yes (media objects)** | Uploaded originals, derived media assets, object binaries in bucket `icpe-plesk-media` |
 | **Redis 7 (TLS)** | `icpe_plesk_redis_data` | **No (cache & wake-up signals)** | AOF-persisted authz cache (TTL ≤ 30s), rate-limit counters, and ephemeral worker wake-up notifications (`wp_wakeup.py`). Authoritative job state lives in PostgreSQL; after Redis loss/restart, workers resume polling PostgreSQL automatically. No separate Redis restore is required beyond starting a healthy TLS Redis container. |
-| **Internal TLS certs** | `icpe_plesk_internal_certs` | **Yes (internal PKI)** | Internal ECDSA CA (`internal-ca.{key,crt}`) and leaf certs for Redis and MinIO. Preserved by `tls-init` (regenerates only if missing/invalid). |
+| **Internal TLS certs** | `icpe_plesk_internal_certs` | **Yes (internal PKI)** | Internal ECDSA CA (`internal-ca.{key,crt}`) and leaf certs for Redis and MinIO. Preserved across ordinary app-only releases. |
 
 ---
 
-## 3. Pre-Deployment Checklist & Fail-Closed Backups
+## 3. Pre-Deployment Verification & Fail-Closed Backups
 
-All commands below assume:
+### 3.1 Read-Only Live Docker Volume Identity Verification (REQUIRED FIRST)
+
+`docker-compose.plesk.yml` declares logical keys (`icpe_plesk_pg_data`, `icpe_plesk_redis_data`, `icpe_plesk_minio_data`, `icpe_plesk_internal_certs`). Actual live Docker volume names depend on the Compose project name and creation context (e.g., `icpe-plesk_<key>` or unprefixed `<key>` if created externally). **Never assume the name.**
+
+```bash
+set -euo pipefail
+STACK_DIR="/var/www/vhosts/pakzhi.com/icpe.pakzhi.com/icpe-stack"
+cd "$STACK_DIR"
+
+# 1. Inspect logical volume keys declared in Compose (safe; prints keys only, no secrets)
+docker compose -p icpe-plesk -f docker-compose.plesk.yml --env-file .env config --volumes
+
+# 2. List live Docker volumes matching icpe_plesk and inspect project label + mountpoint
+docker volume ls --format '{{.Name}}' | grep 'icpe_plesk' | sort
+docker volume ls --filter label=com.docker.compose.project=icpe-plesk \
+  --format '{{.Name}}' | sort | xargs -r docker volume inspect \
+  --format 'name={{.Name}} project={{index .Labels "com.docker.compose.project"}} volume={{index .Labels "com.docker.compose.volume"}} mountpoint={{.Mountpoint}}'
+
+# 3. Record actual verified live volume names from the active containers (source of truth)
+docker compose -p icpe-plesk -f docker-compose.plesk.yml --env-file .env ps -a --format '{{.Service}} {{.Name}}'
+for svc in postgres redis minio; do
+  echo "=== mounts for $svc ==="
+  docker inspect "$(docker compose -p icpe-plesk -f docker-compose.plesk.yml --env-file .env ps -q "$svc")" \
+    --format '{{range .Mounts}}type={{.Type}} name={{.Name}} source={{.Source}} dest={{.Destination}}{{"\n"}}{{end}}'
+done
+```
+
+Verify before any backup or restore:
+- Every volume's `com.docker.compose.project` label equals `icpe-plesk` and `com.docker.compose.volume` matches the expected logical key (`icpe_plesk_pg_data`, `icpe_plesk_redis_data`, `icpe_plesk_minio_data`, `icpe_plesk_internal_certs`).
+- **No** container mount `source` points to `/var/lib/minio`.
+- **Stop** if any volume is missing, ambiguous, or belongs to another project. Do **not** proceed with backup or restore until verified.
+
+### 3.2 Record Current Images & Check Storage Capacity (Read-Only)
 
 ```bash
 STACK_DIR="/var/www/vhosts/pakzhi.com/icpe.pakzhi.com/icpe-stack"
 BACKUP_DIR="/var/backups/icpe-plesk"
-COMPOSE_ARGS=(-p icpe-plesk -f docker-compose.plesk.yml --env-file .env)
-TS="$(date -u +%Y%m%dT%H%M%SZ)"
-```
-
-### 3.1 Verify Host & Stack State (Read-Only)
-
-```bash
 cd "$STACK_DIR"
-docker compose "${COMPOSE_ARGS[@]}" ps -a
-docker volume ls --format '{{.Name}}' | grep '^icpe-plesk_' | sort
-# Record current image references (names/tags only — never print secrets)
+
+# Record current image tags/digests (non-secret keys only)
 grep -E '^(ICPE_BACKEND_IMAGE|ICPE_FRONTEND_IMAGE)=' .env
+docker compose -p icpe-plesk -f docker-compose.plesk.yml --env-file .env ps -a
 df -h "$STACK_DIR" "$BACKUP_DIR" 2>/dev/null || df -h "$STACK_DIR"
 ```
 
-### 3.2 Fail-Closed PostgreSQL Backup
+### 3.3 Fail-Closed PostgreSQL Backup
 
-Writes to a temporary `.tmp` file, checks non-empty size, validates archive integrity with `pg_restore --list`, computes SHA-256, and atomically moves to the final path. Cleans up the temp file on failure.
+Uses `set -euo pipefail`, `umask 077`, refuses to overwrite existing backup/checksum files, cleans up **both** temp files on failure, validates `pg_dump` exit status, non-empty size, and `pg_restore --list`, records SHA-256, and finalizes atomically with `mv -n`.
 
 ```bash
 set -euo pipefail
 umask 077
-mkdir -p "$BACKUP_DIR"
 
-PG_TMP="${BACKUP_DIR}/icpe_prod_${TS}.dump.tmp"
+STACK_DIR="/var/www/vhosts/pakzhi.com/icpe.pakzhi.com/icpe-stack"
+BACKUP_DIR="/var/backups/icpe-plesk"
+TS="$(date -u +%Y%m%dT%H%M%SZ)"
+mkdir -p "$BACKUP_DIR"
+chmod 700 "$BACKUP_DIR"
+
 PG_FINAL="${BACKUP_DIR}/icpe_prod_${TS}.dump"
 PG_SHA="${PG_FINAL}.sha256"
+[[ ! -e "$PG_FINAL" && ! -e "$PG_SHA" ]] || { echo "ABORT: backup file already exists"; exit 1; }
 
-cleanup_pg() { rm -f "$PG_TMP"; }
+PG_TMP="$(mktemp "${BACKUP_DIR}/.icpe_prod_${TS}.dump.XXXXXX")"
+PG_SHA_TMP="$(mktemp "${BACKUP_DIR}/.icpe_prod_${TS}.sha256.XXXXXX")"
+cleanup_pg() { rm -f "$PG_TMP" "$PG_SHA_TMP"; }
 trap cleanup_pg EXIT
 
 docker compose -p icpe-plesk -f "$STACK_DIR/docker-compose.plesk.yml" --env-file "$STACK_DIR/.env" \
@@ -84,119 +117,201 @@ docker compose -p icpe-plesk -f "$STACK_DIR/docker-compose.plesk.yml" --env-file
 
 test -s "$PG_TMP"
 pg_restore --list "$PG_TMP" >/dev/null
-sha256sum "$PG_TMP" | sed "s|${PG_TMP}|${PG_FINAL}|" > "${PG_SHA}.tmp"
-mv -f "$PG_TMP" "$PG_FINAL"
-mv -f "${PG_SHA}.tmp" "$PG_SHA"
+sha256sum "$PG_TMP" | sed "s|${PG_TMP}|${PG_FINAL}|" > "$PG_SHA_TMP"
+test -s "$PG_SHA_TMP"
+
+mv -n "$PG_TMP" "$PG_FINAL"
+mv -n "$PG_SHA_TMP" "$PG_SHA"
+test -f "$PG_FINAL" && test -f "$PG_SHA"
 trap - EXIT
 echo "PG_BACKUP_OK: $PG_FINAL"
 ```
 
-### 3.3 Fail-Closed ICPE MinIO Volume Backup (`icpe_plesk_minio_data`)
+### 3.4 MinIO Backup Consistency & Fail-Closed Archive (`icpe_plesk_minio_data`)
 
-Backs up **only** the dedicated Docker named volume `icpe-plesk_icpe_plesk_minio_data` (read-only mount `:ro`). **Never** mounts or reads `/var/lib/minio`.
+> **Important consistency warning:** A `tar` archive of a **live, actively written** MinIO data volume is **not** a verified application-consistent backup. Concurrent writes can cause torn metadata/object pairs.
+>
+> **Recommended consistency boundary (requires brief media maintenance window):**
+> 1. Quiesce all media writers (`api`, `worker-media-process`, `worker-media-retention`) and stop `minio` briefly for a **quiescent filesystem archive** (availability impact: media uploads, reads, and API requests are unavailable during this window), **or** use a storage-level atomic snapshot / S3-compatible mirror (`mc mirror`) validated separately.
+> 2. **Do not claim the procedure is verified** until an isolated restore drill (restoring the archive into a disposable test volume and verifying object readability against a test MinIO instance) has been executed and recorded. No restore drill evidence is recorded in this repository yet.
+
+Set `VERIFIED_MINIO_VOL` **only** to the exact volume name verified in §3.1 (`project=icpe-plesk`, `volume=icpe_plesk_minio_data`, mountpoint ≠ `/var/lib/minio`):
 
 ```bash
 set -euo pipefail
 umask 077
+
+STACK_DIR="/var/www/vhosts/pakzhi.com/icpe.pakzhi.com/icpe-stack"
+BACKUP_DIR="/var/backups/icpe-plesk"
+VERIFIED_MINIO_VOL="${VERIFIED_MINIO_VOL:?Set VERIFIED_MINIO_VOL from section 3.1 live inspection}"
+TS="$(date -u +%Y%m%dT%H%M%SZ)"
 mkdir -p "$BACKUP_DIR"
+chmod 700 "$BACKUP_DIR"
 
-MINIO_VOL="icpe-plesk_icpe_plesk_minio_data"
-# Hard guard: refuse to run if volume name does not match dedicated ICPE Plesk volume
-[[ "$MINIO_VOL" == "icpe-plesk_icpe_plesk_minio_data" ]]
-docker volume inspect "$MINIO_VOL" >/dev/null
+# Verify live volume metadata before touching it
+VOL_PROJECT="$(docker volume inspect --format '{{index .Labels "com.docker.compose.project"}}' "$VERIFIED_MINIO_VOL")"
+VOL_KEY="$(docker volume inspect --format '{{index .Labels "com.docker.compose.volume"}}' "$VERIFIED_MINIO_VOL")"
+VOL_MOUNT="$(docker volume inspect --format '{{.Mountpoint}}' "$VERIFIED_MINIO_VOL")"
+[[ "$VOL_PROJECT" == "icpe-plesk" ]] || { echo "ABORT: unexpected project label: $VOL_PROJECT"; exit 1; }
+[[ "$VOL_KEY" == "icpe_plesk_minio_data" ]] || { echo "ABORT: unexpected volume key: $VOL_KEY"; exit 1; }
+[[ "$VOL_MOUNT" != "/var/lib/minio"* ]] || { echo "ABORT: refusing host MinIO path"; exit 1; }
 
-MINIO_TMP="${BACKUP_DIR}/icpe_minio_${TS}.tar.gz.tmp"
 MINIO_FINAL="${BACKUP_DIR}/icpe_minio_${TS}.tar.gz"
 MINIO_SHA="${MINIO_FINAL}.sha256"
+[[ ! -e "$MINIO_FINAL" && ! -e "$MINIO_SHA" ]] || { echo "ABORT: backup file already exists"; exit 1; }
 
-cleanup_minio() { rm -f "$MINIO_TMP"; }
+MINIO_TMP="$(mktemp "${BACKUP_DIR}/.icpe_minio_${TS}.tar.gz.XXXXXX")"
+MINIO_SHA_TMP="$(mktemp "${BACKUP_DIR}/.icpe_minio_${TS}.sha256.XXXXXX")"
+RESTART_SERVICES=(minio api worker-media-process worker-media-retention)
+cleanup_minio() { rm -f "$MINIO_TMP" "$MINIO_SHA_TMP"; }
 trap cleanup_minio EXIT
 
+# Quiesce writers and MinIO for a consistent filesystem archive
+docker compose -p icpe-plesk -f "$STACK_DIR/docker-compose.plesk.yml" --env-file "$STACK_DIR/.env" \
+  stop api worker-media-process worker-media-retention minio
+
 docker run --rm --network none \
-  -v "${MINIO_VOL}:/source:ro" \
+  -v "${VERIFIED_MINIO_VOL}:/source:ro" \
   -v "${BACKUP_DIR}:/backup" \
   alpine:3.21 tar -C /source -czf "/backup/$(basename "$MINIO_TMP")" .
 
+# Restart services immediately after snapshot capture (confirm health via §5)
+docker compose -p icpe-plesk -f "$STACK_DIR/docker-compose.plesk.yml" --env-file "$STACK_DIR/.env" \
+  up -d --no-deps "${RESTART_SERVICES[@]}"
+
 test -s "$MINIO_TMP"
 tar -tzf "$MINIO_TMP" >/dev/null
-sha256sum "$MINIO_TMP" | sed "s|${MINIO_TMP}|${MINIO_FINAL}|" > "${MINIO_SHA}.tmp"
-mv -f "$MINIO_TMP" "$MINIO_FINAL"
-mv -f "${MINIO_SHA}.tmp" "$MINIO_SHA"
+sha256sum "$MINIO_TMP" | sed "s|${MINIO_TMP}|${MINIO_FINAL}|" > "$MINIO_SHA_TMP"
+test -s "$MINIO_SHA_TMP"
+
+mv -n "$MINIO_TMP" "$MINIO_FINAL"
+mv -n "$MINIO_SHA_TMP" "$MINIO_SHA"
+test -f "$MINIO_FINAL" && test -f "$MINIO_SHA"
 trap - EXIT
-echo "MINIO_BACKUP_OK: $MINIO_FINAL"
+echo "MINIO_QUIESCENT_ARCHIVE_OK: $MINIO_FINAL"
 ```
 
 > **Note on `deploy/prod/backup.sh`:** The legacy script defaults to `icpe-prod` paths and volume `icpe-prod_icpe_prod_minio_data`. Do **not** run it with defaults on Plesk.
 
-### 3.4 Restore Procedures (Only During Approved Recovery)
+### 3.5 Restore Procedures & Isolated Restore Drill
 
 - **PostgreSQL restore:** See [Rollback Procedure §4](rollback-procedure.md#4-schema-changing-rollback--postgresql-restore).
-- **ICPE MinIO volume restore:** See [Rollback Procedure §5](rollback-procedure.md#5-icpe-minio-volume-restore-icpe-plesk_icpe_plesk_minio_data).
+- **ICPE MinIO volume restore:** See [Rollback Procedure §5](rollback-procedure.md#5-icpe-minio-volume-restore-verified-volume-only).
+- **Verification status:** Before relying on these backups for disaster recovery, execute an isolated restore drill into a temporary PostgreSQL database and disposable Docker volume (never targeting production volumes or `/var/lib/minio`) and record the date, checksum, row counts, and object count.
 
 ---
 
-## 4. Controlled Production Update Sequence
+## 4. TLS Initialization Policy (Do NOT Run Automatically on App-Only Releases)
 
-Execute only after Sections 1 and 3 pass:
+- **Ordinary app-only releases:** **Skip `tls-init`.** Existing valid CA and leaf certificates in `icpe_plesk_internal_certs` are preserved untouched.
+- **When `tls-init` is required:** Initial stack creation, missing/corrupt/expired certificate, missing X.509 SKI/AKI extensions, or planned certificate rotation (**requires separate PO approval and maintenance window**).
+- **Read-only detection of regeneration risk:** Record SHA-256 fingerprints of `/certs/internal-ca.crt`, `/certs/redis/redis.crt`, and `/certs/minio/public.crt` inside the cert volume before running `tls-init`, and compare afterwards.
+- **If CA or any leaf certificate changed:** You **must** recreate `redis`, `minio`, `api`, and all 4 workers (`up -d --force-recreate --no-deps ...`) so no consumer retains stale TLS material, then verify all endpoints in §5 before running `migrate`.
+
+---
+
+## 5. Controlled Production Update Sequence
+
+Execute only after §1 and §3 pass:
 
 ```bash
 set -euo pipefail
 cd /var/www/vhosts/pakzhi.com/icpe.pakzhi.com/icpe-stack
 
-# 1. Back up previous Compose file if Compose itself is changing (never overwrite .env blindly)
+# 1. Back up previous Compose file if Compose itself is changing
 cp -p docker-compose.plesk.yml "docker-compose.plesk.yml.bak-$(date -u +%Y%m%dT%H%M%SZ)"
 
 # 2. Update ONLY ICPE_BACKEND_IMAGE and ICPE_FRONTEND_IMAGE in .env to the approved immutable refs
-#    (and replace docker-compose.plesk.yml if this release includes Compose changes)
+#    (and replace docker-compose.plesk.yml only if this release includes Compose changes)
 
 # 3. Validate Compose syntax & interpolation silently (never prints secrets)
 docker compose -p icpe-plesk -f docker-compose.plesk.yml --env-file .env config --quiet
 
-# 4. Pull immutable images from GHCR
-docker compose -p icpe-plesk -f docker-compose.plesk.yml --env-file .env pull
+# 4. Pull immutable images for ALL services that will be recreated
+docker compose -p icpe-plesk -f docker-compose.plesk.yml --env-file .env pull \
+  api frontend worker-wp-sync worker-wp-media-sync worker-media-process worker-media-retention migrate
 
-# 5. Ensure internal TLS certs are valid (idempotent; preserves existing valid CA/leaves)
-docker compose -p icpe-plesk -f docker-compose.plesk.yml --env-file .env run --rm --no-deps tls-init
-
-# 6. Confirm dependencies (postgres, redis, minio) are running and healthy BEFORE migrate
+# 5. Confirm dependencies (postgres, redis, minio) are running and healthy BEFORE migrate
+#    (Skip tls-init for ordinary app-only releases; see §4 if TLS changes are approved.)
 docker compose -p icpe-plesk -f docker-compose.plesk.yml --env-file .env ps postgres redis minio
 
-# 7. Run migrate as an isolated one-shot container (--no-deps avoids stopping/recreating active services;
-#    DO NOT use `up --abort-on-container-exit`, which stops attached production dependencies)
+# 6. Run migrate as an isolated one-shot container ONLY when the release is schema-changing
+#    or requires bootstrap verification (--no-deps avoids stopping active dependencies;
+#    DO NOT use `up --abort-on-container-exit`, which stops attached production services)
 docker compose -p icpe-plesk -f docker-compose.plesk.yml --env-file .env run --rm --no-deps migrate
 
-# 8. Roll application services only after migrate exits 0 (preserving all named volumes)
+# 7. Roll application services only after migrate exits 0 (preserving all named volumes)
 docker compose -p icpe-plesk -f docker-compose.plesk.yml --env-file .env up -d --no-deps \
   api frontend worker-wp-sync worker-wp-media-sync worker-media-process worker-media-retention
 ```
 
-> **If `tls-init` rotated the CA or leaf certificates:** Restart `redis` and `minio` (`up -d --force-recreate --no-deps redis minio`) and confirm both are healthy before Step 7.
 > **If `migrate` exits non-zero:** **STOP.** Do **not** restart `api` or workers, do **not** retry blindly, and proceed to failure triage / [Rollback Procedure](rollback-procedure.md).
 
 ---
 
-## 5. Post-Deployment Verification (Read-Only Smoke Checks)
+## 6. Explicit Readiness Verification (Do NOT Rely on `running` Status Alone)
+
+`docker-compose.plesk.yml` does **not** define a Docker Compose `healthcheck` on `minio` (only `condition: service_started`). Therefore, `docker compose ps` alone cannot confirm full stack health. Run every independent check below:
 
 ```bash
-# Container health states (all 9 steady-state services running/healthy)
+set -euo pipefail
+cd /var/www/vhosts/pakzhi.com/icpe.pakzhi.com/icpe-stack
+
+# 1. Container states (reference only)
 docker compose -p icpe-plesk -f docker-compose.plesk.yml --env-file .env ps -a
 
-# Loopback-only direct backend & frontend checks
+# 2. PostgreSQL readiness
+docker compose -p icpe-plesk -f docker-compose.plesk.yml --env-file .env \
+  exec -T postgres pg_isready -U icpe_migrator -d icpe_prod
+
+# 3. Redis TLS connectivity
+docker compose -p icpe-plesk -f docker-compose.plesk.yml --env-file .env \
+  exec -T redis redis-cli --tls --cacert /certs/redis/internal-ca.crt ping
+
+# 4. MinIO HTTPS readiness (strict TLS verification against internal CA; no Docker healthcheck exists)
+docker compose -p icpe-plesk -f docker-compose.plesk.yml --env-file .env \
+  exec -T api /app/backend/.venv/bin/python -c "
+import ssl, urllib.request
+ctx = ssl.create_default_context(cafile='/tmp/icpe-ca-bundle.crt')
+ctx.check_hostname = True
+ctx.verify_mode = ssl.CERT_REQUIRED
+with urllib.request.urlopen('https://minio:9000/minio/health/ready', timeout=5, context=ctx) as r:
+    assert r.status == 200, f'unexpected status: {r.status}'
+print('MINIO_HTTPS_READY: 200')
+"
+
+# 5. All four worker /readyz endpoints
+for w in worker-wp-sync worker-wp-media-sync worker-media-process worker-media-retention; do
+  docker compose -p icpe-plesk -f docker-compose.plesk.yml --env-file .env \
+    exec -T "$w" /app/backend/.venv/bin/python -c "
+import urllib.request
+with urllib.request.urlopen('http://127.0.0.1:8081/readyz', timeout=3) as r:
+    assert 200 <= r.status < 300, f'unexpected status: {r.status}'
+print('$w READY:', r.status)
+"
+done
+
+# 6. Loopback-only direct API & Frontend checks
 curl -fsS http://127.0.0.1:18000/api/v1/health/ready
 curl -sS -o /dev/null -w "frontend_loopback=%{http_code}\n" http://127.0.0.1:13000/
 
-# Public HTTPS checks (verifies Plesk Nginx `location ^~ /api/` precedence)
+# 7. Public HTTPS routing & auth smoke checks (verifies Plesk Nginx `location ^~ /api/`)
 curl -fsS -i https://icpe.pakzhi.com/api/v1/health/ready
 curl -sS -o /dev/null -w "auth_me=%{http_code} %{content_type}\n" https://icpe.pakzhi.com/api/v1/auth/me
 curl -sS -o /dev/null -w "frontend_public=%{http_code} %{content_type}\n" https://icpe.pakzhi.com/
 curl -sS -X POST -o /dev/null -w "auth_refresh=%{http_code} %{content_type}\n" https://icpe.pakzhi.com/api/v1/auth/refresh
 
-# Confirm zero unexpected public ports
+# 8. Confirm loopback-only bindings
 ss -tlnp | grep -E ':(13000|18000)\b'
 ```
 
 Expected results:
+- PostgreSQL → `accepting connections`.
+- Redis TLS → `PONG`.
+- MinIO HTTPS → `MINIO_HTTPS_READY: 200`.
+- All 4 workers → `READY: 200`.
 - `/api/v1/health/ready` → HTTP `200` JSON (`"status":"ok"`, `"database":"ok"`, `"redis":"ok"`).
 - `/api/v1/auth/me` (unauthenticated) → HTTP `401` JSON (never frontend `404` HTML).
+- `POST /api/v1/auth/refresh` (no cookie) → auth error JSON (never frontend `404` HTML).
 - `/` → HTTP `200` HTML.
 - `13000` and `18000` bound **only** to `127.0.0.1`.
