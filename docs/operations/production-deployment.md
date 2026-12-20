@@ -91,7 +91,7 @@ df -h "$STACK_DIR" "$BACKUP_DIR" 2>/dev/null || df -h "$STACK_DIR"
 
 ### 3.3 Fail-Closed PostgreSQL Backup
 
-Uses `set -euo pipefail`, `umask 077`, refuses to overwrite existing backup/checksum files, cleans up **both** temp files on failure, validates `pg_dump` exit status, non-empty size, and `pg_restore --list`, records SHA-256, and finalizes atomically with `mv -n`.
+Stages both dump and checksum inside a private temporary directory on the same filesystem (`mktemp -d`), registers cleanup immediately (preserving the original exit code and preventing recursive trap calls), refuses to overwrite existing artifacts via atomic hard-link publication (`ln`, which fails with non-zero if the target exists — unlike `mv -n`), cleans up only artifacts created by this execution if verification or publication fails, and verifies both `pg_restore --list` and `sha256sum -c` on the final files.
 
 ```bash
 set -euo pipefail
@@ -105,35 +105,70 @@ chmod 700 "$BACKUP_DIR"
 
 PG_FINAL="${BACKUP_DIR}/icpe_prod_${TS}.dump"
 PG_SHA="${PG_FINAL}.sha256"
-[[ ! -e "$PG_FINAL" && ! -e "$PG_SHA" ]] || { echo "ABORT: backup file already exists"; exit 1; }
+[[ ! -e "$PG_FINAL" && ! -e "$PG_SHA" ]] || { echo "ABORT: backup file already exists" >&2; exit 1; }
 
-PG_TMP="$(mktemp "${BACKUP_DIR}/.icpe_prod_${TS}.dump.XXXXXX")"
-PG_SHA_TMP="$(mktemp "${BACKUP_DIR}/.icpe_prod_${TS}.sha256.XXXXXX")"
-cleanup_pg() { rm -f "$PG_TMP" "$PG_SHA_TMP"; }
+WORK_DIR=""
+PUBLISHED_FINAL=0
+PUBLISHED_SHA=0
+COMMITTED=0
+IN_CLEANUP=0
+
+cleanup_pg() {
+  local rc=$?
+  if [[ "$IN_CLEANUP" -eq 1 ]]; then
+    exit "$rc"
+  fi
+  IN_CLEANUP=1
+  trap - EXIT INT TERM
+
+  if [[ "$COMMITTED" -ne 1 ]]; then
+    [[ "$PUBLISHED_SHA" -eq 1 ]] && rm -f "$PG_SHA" || true
+    [[ "$PUBLISHED_FINAL" -eq 1 ]] && rm -f "$PG_FINAL" || true
+  fi
+  if [[ -n "$WORK_DIR" && -d "$WORK_DIR" ]]; then
+    rm -rf "$WORK_DIR" || true
+  fi
+  exit "$rc"
+}
+trap 'exit 130' INT
+trap 'exit 143' TERM
 trap cleanup_pg EXIT
 
+WORK_DIR="$(mktemp -d "${BACKUP_DIR}/.pg_backup_${TS}.XXXXXX")"
+PG_STAGE="${WORK_DIR}/icpe_prod_${TS}.dump"
+SHA_STAGE="${WORK_DIR}/icpe_prod_${TS}.dump.sha256"
+
 docker compose -p icpe-plesk -f "$STACK_DIR/docker-compose.plesk.yml" --env-file "$STACK_DIR/.env" \
-  exec -T postgres pg_dump -U icpe_migrator -d icpe_prod -Fc > "$PG_TMP"
+  exec -T postgres pg_dump -U icpe_migrator -d icpe_prod -Fc > "$PG_STAGE"
 
-test -s "$PG_TMP"
-pg_restore --list "$PG_TMP" >/dev/null
-sha256sum "$PG_TMP" | sed "s|${PG_TMP}|${PG_FINAL}|" > "$PG_SHA_TMP"
-test -s "$PG_SHA_TMP"
+test -s "$PG_STAGE"
+pg_restore --list "$PG_STAGE" >/dev/null
+sha256sum "$PG_STAGE" | sed "s|${PG_STAGE}|${PG_FINAL}|" > "$SHA_STAGE"
+test -s "$SHA_STAGE"
 
-mv -n "$PG_TMP" "$PG_FINAL"
-mv -n "$PG_SHA_TMP" "$PG_SHA"
-test -f "$PG_FINAL" && test -f "$PG_SHA"
-trap - EXIT
+# Atomic no-overwrite publish on same filesystem (`ln` fails non-zero if destination exists)
+ln "$PG_STAGE" "$PG_FINAL"
+PUBLISHED_FINAL=1
+ln "$SHA_STAGE" "$PG_SHA"
+PUBLISHED_SHA=1
+
+# Verify published final artifacts before committing
+pg_restore --list "$PG_FINAL" >/dev/null
+sha256sum -c "$PG_SHA" >/dev/null
+
+COMMITTED=1
 echo "PG_BACKUP_OK: $PG_FINAL"
 ```
 
 ### 3.4 MinIO Backup Consistency & Fail-Closed Archive (`icpe_plesk_minio_data`)
 
-> **Important consistency warning:** A `tar` archive of a **live, actively written** MinIO data volume is **not** a verified application-consistent backup. Concurrent writes can cause torn metadata/object pairs.
+> **Important consistency & availability warning:** A `tar` archive of a **live, actively written** MinIO data volume is **not** a verified application-consistent backup. Concurrent writes can cause torn metadata/object pairs.
 >
-> **Recommended consistency boundary (requires brief media maintenance window):**
-> 1. Quiesce all media writers (`api`, `worker-media-process`, `worker-media-retention`) and stop `minio` briefly for a **quiescent filesystem archive** (availability impact: media uploads, reads, and API requests are unavailable during this window), **or** use a storage-level atomic snapshot / S3-compatible mirror (`mc mirror`) validated separately.
-> 2. **Do not claim the procedure is verified** until an isolated restore drill (restoring the archive into a disposable test volume and verifying object readability against a test MinIO instance) has been executed and recorded. No restore drill evidence is recorded in this repository yet.
+> **Maintenance window impact:** This procedure temporarily stops `api`, `worker-media-process`, `worker-media-retention`, and `minio` to obtain a **quiescent filesystem archive**. During this window, the API, media uploads, and media reads are unavailable. It **must** be executed inside an approved maintenance window.
+>
+> **Recovery guarantee:** A non-recursive `EXIT`/`INT`/`TERM` trap is installed **before** stopping any service. It tracks whether stopping began (`SERVICES_STOPPED`), attempts recovery on every exit path (including archive failure or interruption), verifies that every stopped service returned to `running` state, never masks the original backup exit code, and alerts the operator if automatic recovery fails.
+>
+> **Do not claim the procedure is verified** until an isolated restore drill (restoring the archive into a disposable test volume and verifying object readability against a test MinIO instance) has been executed and recorded. No restore drill evidence is recorded in this repository yet.
 
 Set `VERIFIED_MINIO_VOL` **only** to the exact volume name verified in §3.1 (`project=icpe-plesk`, `volume=icpe_plesk_minio_data`, mountpoint ≠ `/var/lib/minio`):
 
@@ -148,46 +183,114 @@ TS="$(date -u +%Y%m%dT%H%M%SZ)"
 mkdir -p "$BACKUP_DIR"
 chmod 700 "$BACKUP_DIR"
 
-# Verify live volume metadata before touching it
+# Verify live volume metadata before stopping anything (hard-excludes /var/lib/minio)
 VOL_PROJECT="$(docker volume inspect --format '{{index .Labels "com.docker.compose.project"}}' "$VERIFIED_MINIO_VOL")"
 VOL_KEY="$(docker volume inspect --format '{{index .Labels "com.docker.compose.volume"}}' "$VERIFIED_MINIO_VOL")"
 VOL_MOUNT="$(docker volume inspect --format '{{.Mountpoint}}' "$VERIFIED_MINIO_VOL")"
-[[ "$VOL_PROJECT" == "icpe-plesk" ]] || { echo "ABORT: unexpected project label: $VOL_PROJECT"; exit 1; }
-[[ "$VOL_KEY" == "icpe_plesk_minio_data" ]] || { echo "ABORT: unexpected volume key: $VOL_KEY"; exit 1; }
-[[ "$VOL_MOUNT" != "/var/lib/minio"* ]] || { echo "ABORT: refusing host MinIO path"; exit 1; }
+[[ "$VOL_PROJECT" == "icpe-plesk" ]] || { echo "ABORT: unexpected project label: $VOL_PROJECT" >&2; exit 1; }
+[[ "$VOL_KEY" == "icpe_plesk_minio_data" ]] || { echo "ABORT: unexpected volume key: $VOL_KEY" >&2; exit 1; }
+[[ "$VOL_MOUNT" != "/var/lib/minio"* ]] || { echo "ABORT: refusing host MinIO path" >&2; exit 1; }
 
 MINIO_FINAL="${BACKUP_DIR}/icpe_minio_${TS}.tar.gz"
 MINIO_SHA="${MINIO_FINAL}.sha256"
-[[ ! -e "$MINIO_FINAL" && ! -e "$MINIO_SHA" ]] || { echo "ABORT: backup file already exists"; exit 1; }
+[[ ! -e "$MINIO_FINAL" && ! -e "$MINIO_SHA" ]] || { echo "ABORT: backup file already exists" >&2; exit 1; }
 
-MINIO_TMP="$(mktemp "${BACKUP_DIR}/.icpe_minio_${TS}.tar.gz.XXXXXX")"
-MINIO_SHA_TMP="$(mktemp "${BACKUP_DIR}/.icpe_minio_${TS}.sha256.XXXXXX")"
-RESTART_SERVICES=(minio api worker-media-process worker-media-retention)
-cleanup_minio() { rm -f "$MINIO_TMP" "$MINIO_SHA_TMP"; }
+COMPOSE_ARGS=(-p icpe-plesk -f "$STACK_DIR/docker-compose.plesk.yml" --env-file "$STACK_DIR/.env")
+STOP_SERVICES=(api worker-media-process worker-media-retention minio)
+RECOVERY_SERVICES=(minio api worker-media-process worker-media-retention)
+
+WORK_DIR=""
+PUBLISHED_FINAL=0
+PUBLISHED_SHA=0
+COMMITTED=0
+SERVICES_STOPPED=0
+IN_CLEANUP=0
+
+recover_services() {
+  local recovery_ok=1
+  if ! docker compose "${COMPOSE_ARGS[@]}" up -d --no-deps "${RECOVERY_SERVICES[@]}"; then
+    echo "ERROR: SERVICE RECOVERY COMMAND FAILED — operator intervention required immediately!" >&2
+    return 1
+  fi
+  local running
+  running="$(docker compose "${COMPOSE_ARGS[@]}" ps --status running --services 2>/dev/null || true)"
+  for svc in "${RECOVERY_SERVICES[@]}"; do
+    if ! grep -Fxq "$svc" <<<"$running"; then
+      echo "ERROR: SERVICE NOT RUNNING AFTER RECOVERY: $svc — operator intervention required!" >&2
+      recovery_ok=0
+    fi
+  done
+  if [[ "$recovery_ok" -ne 1 ]]; then
+    return 1
+  fi
+  echo "SERVICE_RECOVERY_VERIFIED: ${RECOVERY_SERVICES[*]}"
+  return 0
+}
+
+cleanup_minio() {
+  local rc=$?
+  if [[ "$IN_CLEANUP" -eq 1 ]]; then
+    exit "$rc"
+  fi
+  IN_CLEANUP=1
+  trap - EXIT INT TERM
+
+  local final_rc=$rc
+  if [[ "$SERVICES_STOPPED" -eq 1 ]]; then
+    if recover_services; then
+      SERVICES_STOPPED=0
+    else
+      if [[ "$final_rc" -eq 0 ]]; then
+        final_rc=1
+      fi
+    fi
+  fi
+
+  if [[ "$COMMITTED" -ne 1 ]]; then
+    [[ "$PUBLISHED_SHA" -eq 1 ]] && rm -f "$MINIO_SHA" || true
+    [[ "$PUBLISHED_FINAL" -eq 1 ]] && rm -f "$MINIO_FINAL" || true
+  fi
+  if [[ -n "$WORK_DIR" && -d "$WORK_DIR" ]]; then
+    rm -rf "$WORK_DIR" || true
+  fi
+  exit "$final_rc"
+}
+trap 'exit 130' INT
+trap 'exit 143' TERM
 trap cleanup_minio EXIT
 
-# Quiesce writers and MinIO for a consistent filesystem archive
-docker compose -p icpe-plesk -f "$STACK_DIR/docker-compose.plesk.yml" --env-file "$STACK_DIR/.env" \
-  stop api worker-media-process worker-media-retention minio
+WORK_DIR="$(mktemp -d "${BACKUP_DIR}/.minio_backup_${TS}.XXXXXX")"
+MINIO_STAGE="${WORK_DIR}/icpe_minio_${TS}.tar.gz"
+SHA_STAGE="${WORK_DIR}/icpe_minio_${TS}.tar.gz.sha256"
+
+# Mark stopped BEFORE issuing stop so partial stops/interruptions still trigger recovery
+SERVICES_STOPPED=1
+docker compose "${COMPOSE_ARGS[@]}" stop "${STOP_SERVICES[@]}"
 
 docker run --rm --network none \
   -v "${VERIFIED_MINIO_VOL}:/source:ro" \
-  -v "${BACKUP_DIR}:/backup" \
-  alpine:3.21 tar -C /source -czf "/backup/$(basename "$MINIO_TMP")" .
+  -v "${WORK_DIR}:/backup" \
+  alpine:3.21 tar -C /source -czf "/backup/$(basename "$MINIO_STAGE")" .
 
-# Restart services immediately after snapshot capture (confirm health via §5)
-docker compose -p icpe-plesk -f "$STACK_DIR/docker-compose.plesk.yml" --env-file "$STACK_DIR/.env" \
-  up -d --no-deps "${RESTART_SERVICES[@]}"
+# Recover and verify services before finalizing backup status
+recover_services
+SERVICES_STOPPED=0
 
-test -s "$MINIO_TMP"
-tar -tzf "$MINIO_TMP" >/dev/null
-sha256sum "$MINIO_TMP" | sed "s|${MINIO_TMP}|${MINIO_FINAL}|" > "$MINIO_SHA_TMP"
-test -s "$MINIO_SHA_TMP"
+test -s "$MINIO_STAGE"
+tar -tzf "$MINIO_STAGE" >/dev/null
+sha256sum "$MINIO_STAGE" | sed "s|${MINIO_STAGE}|${MINIO_FINAL}|" > "$SHA_STAGE"
+test -s "$SHA_STAGE"
 
-mv -n "$MINIO_TMP" "$MINIO_FINAL"
-mv -n "$MINIO_SHA_TMP" "$MINIO_SHA"
-test -f "$MINIO_FINAL" && test -f "$MINIO_SHA"
-trap - EXIT
+# Atomic no-overwrite publish on same filesystem (`ln` fails non-zero if destination exists)
+ln "$MINIO_STAGE" "$MINIO_FINAL"
+PUBLISHED_FINAL=1
+ln "$SHA_STAGE" "$MINIO_SHA"
+PUBLISHED_SHA=1
+
+tar -tzf "$MINIO_FINAL" >/dev/null
+sha256sum -c "$MINIO_SHA" >/dev/null
+
+COMMITTED=1
 echo "MINIO_QUIESCENT_ARCHIVE_OK: $MINIO_FINAL"
 ```
 
