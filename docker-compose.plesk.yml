@@ -59,17 +59,42 @@ services:
         now = datetime.datetime.now(datetime.timezone.utc)
         days = int(os.environ.get("INTERNAL_CERT_DAYS", "825"))
 
-        if (
-            ca_key_path.exists()
-            and ca_crt_path.exists()
-            and ca_key_path.stat().st_size > 0
-            and ca_crt_path.stat().st_size > 0
-        ):
-            ca_key = serialization.load_pem_private_key(ca_key_path.read_bytes(), password=None)
-            ca_cert = x509.load_pem_x509_certificate(ca_crt_path.read_bytes())
-        else:
+        def pub_bytes(pub) -> bytes:
+            return pub.public_bytes(
+                serialization.Encoding.DER,
+                serialization.PublicFormat.SubjectPublicKeyInfo,
+            )
+
+        def is_valid_ca(key_path: pathlib.Path, crt_path: pathlib.Path):
+            if not (
+                key_path.exists()
+                and crt_path.exists()
+                and key_path.stat().st_size > 0
+                and crt_path.stat().st_size > 0
+            ):
+                return None, None, None
+            try:
+                key = serialization.load_pem_private_key(key_path.read_bytes(), password=None)
+                cert = x509.load_pem_x509_certificate(crt_path.read_bytes())
+                if pub_bytes(key.public_key()) != pub_bytes(cert.public_key()):
+                    return None, None, None
+                if cert.not_valid_after_utc <= now:
+                    return None, None, None
+                bc = cert.extensions.get_extension_for_class(x509.BasicConstraints).value
+                if not bc.ca:
+                    return None, None, None
+                ski = cert.extensions.get_extension_for_class(x509.SubjectKeyIdentifier).value
+                return key, cert, ski
+            except (ValueError, TypeError, x509.ExtensionNotFound):
+                return None, None, None
+
+        ca_key, ca_cert, ca_ski = is_valid_ca(ca_key_path, ca_crt_path)
+        ca_regenerated = False
+        if ca_key is None or ca_cert is None or ca_ski is None:
+            ca_regenerated = True
             ca_key = ec.generate_private_key(ec.SECP256R1())
             ca_subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "icpe-plesk-internal-ca")])
+            ca_ski = x509.SubjectKeyIdentifier.from_public_key(ca_key.public_key())
             ca_cert = (
                 x509.CertificateBuilder()
                 .subject_name(ca_subject)
@@ -93,6 +118,11 @@ services:
                     ),
                     critical=True,
                 )
+                .add_extension(ca_ski, critical=False)
+                .add_extension(
+                    x509.AuthorityKeyIdentifier.from_issuer_subject_key_identifier(ca_ski),
+                    critical=False,
+                )
                 .sign(ca_key, hashes.SHA256())
             )
             write_bytes(
@@ -106,8 +136,38 @@ services:
             )
             write_bytes(ca_crt_path, ca_cert.public_bytes(serialization.Encoding.PEM), 0o644)
 
+        def is_valid_leaf(name: str, key_path: pathlib.Path, crt_path: pathlib.Path) -> bool:
+            if ca_regenerated:
+                return False
+            if not (
+                key_path.exists()
+                and crt_path.exists()
+                and key_path.stat().st_size > 0
+                and crt_path.stat().st_size > 0
+            ):
+                return False
+            try:
+                key = serialization.load_pem_private_key(key_path.read_bytes(), password=None)
+                cert = x509.load_pem_x509_certificate(crt_path.read_bytes())
+                if pub_bytes(key.public_key()) != pub_bytes(cert.public_key()):
+                    return False
+                if cert.not_valid_after_utc <= now:
+                    return False
+                if cert.issuer != ca_cert.subject:
+                    return False
+                cert.verify_directly_issued_by(ca_cert)
+                aki = cert.extensions.get_extension_for_class(x509.AuthorityKeyIdentifier).value
+                if aki.key_identifier != ca_ski.digest:
+                    return False
+                san_names = cert.extensions.get_extension_for_class(
+                    x509.SubjectAlternativeName
+                ).value.get_values_for_type(x509.DNSName)
+                return name in san_names
+            except Exception:
+                return False
+
         def ensure_leaf(name: str, key_path: pathlib.Path, crt_path: pathlib.Path, uid: int, gid: int) -> None:
-            if key_path.exists() and crt_path.exists() and key_path.stat().st_size > 0 and crt_path.stat().st_size > 0:
+            if is_valid_leaf(name, key_path, crt_path):
                 return
             key = ec.generate_private_key(ec.SECP256R1())
             san = x509.SubjectAlternativeName([
@@ -140,6 +200,11 @@ services:
                 )
                 .add_extension(x509.ExtendedKeyUsage([ExtendedKeyUsageOID.SERVER_AUTH]), critical=False)
                 .add_extension(san, critical=False)
+                .add_extension(x509.SubjectKeyIdentifier.from_public_key(key.public_key()), critical=False)
+                .add_extension(
+                    x509.AuthorityKeyIdentifier.from_issuer_subject_key_identifier(ca_ski),
+                    critical=False,
+                )
                 .sign(ca_key, hashes.SHA256())
             )
             write_bytes(
