@@ -35,8 +35,8 @@ def test_plesk_nginx_proxies_only_to_loopback_backend_and_preserves_headers() ->
     assert "proxy_set_header X-Real-IP $remote_addr;" in active
     assert "proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;" in active
     assert "proxy_set_header X-Forwarded-Proto https;" in active
-    assert "proxy_set_header Upgrade $http_upgrade;" in active
-    assert 'proxy_set_header Connection "upgrade";' in active
+    assert "Upgrade" not in active
+    assert 'Connection "upgrade"' not in active
     assert "18000" in _COMPOSE.read_text(encoding="utf-8")
 
 
