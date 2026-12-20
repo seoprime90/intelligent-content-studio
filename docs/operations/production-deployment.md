@@ -1,77 +1,202 @@
-# ICPE Production Deployment & Portability Guide
+# ICPE Production Deployment & Update Runbook (`icpe-plesk`)
 
-This guide documents the isolated `icpe-prod` Docker Compose deployment (`docker-compose.prod.yml`) for `icpe.pishrotak.ir` and any compatible Linux host.
+> **Current Production Topology:**
+> - **Domain:** `https://icpe.pakzhi.com` (public IPv4-only DNS; TLS terminated by Plesk Nginx)
+> - **Platform:** Plesk Obsidian + Docker Compose
+> - **Project name:** `icpe-plesk`
+> - **Compose directory:** `/var/www/vhosts/pakzhi.com/icpe.pakzhi.com/icpe-stack`
+> - **Compose file:** `docker-compose.plesk.yml`
+> - **Environment file:** `.env` (outside `httpdocs/`, mode `0600` / minimal `psaadm` read access)
+> - **Registry:** `ghcr.io` (immutable `sha-<40-char-sha>` tags, optional `@sha256:<digest>` pinning)
+> - **Dedicated ICPE volumes:** `icpe-plesk_icpe_plesk_pg_data`, `icpe-plesk_icpe_plesk_redis_data`, `icpe-plesk_icpe_plesk_minio_data`, `icpe-plesk_icpe_plesk_internal_certs`
+> - **Protected host MinIO (NEVER TOUCH):** `/var/lib/minio`
+>
+> **Legacy Topology Notice:** `docker-compose.prod.yml`, `.env.prod.example`, `deploy/prod/Caddyfile`, and references to `icpe-prod` / `icpe.pishrotak.ir` represent the **legacy Caddy deployment topology** and are retained only as historical reference. They are **not** the active production stack on Plesk.
+>
+> **Related runbooks:** [Release Process](release-process.md) · [Rollback Procedure](rollback-procedure.md) · [Plesk Deployment Details](plesk-production-deployment.md) · [Operator Auth CLI](operator-auth-cli.md)
 
-## 1. Architecture & Security Invariants
-- **Separate Project & Isolation:** Compose project `icpe-prod` with dedicated bridge network `icpe_prod_net` (`172.29.0.0/24`, dynamic range `172.29.0.128/25`, static proxy IP `172.29.0.10`) and independent named volumes (`icpe_prod_pg_data`, `icpe_prod_redis_data`, `icpe_prod_minio_data`, `icpe_prod_caddy_data`, `icpe_prod_caddy_config`). Never share staging volumes, databases, or credentials.
-- **Public Ingress & Automatic ACME TLS:** Caddy (`caddy:2.9.1-alpine`) binds `80`/`443`, issues/renews Let's Encrypt certificates for `ICPE_DOMAIN` (`icpe.pishrotak.ir`), routes `/api/*` → `api:8000` and `/*` → `frontend:3000`, and exposes an internal-only `127.0.0.1:8080/api/v1/health/live` listener for its container healthcheck.
-- **Trusted Proxy Boundary:** Uvicorn trusts forwarded headers only from Caddy's pinned static IP `172.29.0.10` (hardcoded in `docker-compose.prod.yml` and not overridable via environment variables).
-- **Internal TLS (`rediss://` & MinIO HTTPS):**
-  - `redis:7-alpine` runs TLS-only (`--port 0 --tls-port 6379`) with password auth (`REDISCLI_AUTH` / `rediss://`).
-  - MinIO (`cgr.dev/chainguard/minio` pinned digest) runs HTTPS (`--certs-dir /etc/minio/certs`) with `MINIO_USE_SSL=true`.
-  - Backend containers mount `deploy/prod/certs/internal-ca.crt` read-only and build `/tmp/icpe-ca-bundle.crt` (`ca-certificates.crt` + `internal-ca.crt`, exported via `SSL_CERT_FILE`) so both internal TLS and external public HTTPS calls verify cleanly.
-- **Feature Guardrails:** `CP07_WORKFLOWS_ENABLED=false` (hardcoded); WordPress publishing remains draft-only.
+---
 
-## 2. GHCR Image Naming, Tagging & Version Selection
-Images are built by `.github/workflows/release-images.yml` using `GITHUB_TOKEN` (`contents: read`, `packages: write`) on `main` pushes, `v*.*.*` tags, and manual `workflow_dispatch`:
-- **Backend / Workers:** `ghcr.io/<owner>/icpe-backend:sha-<full_git_sha>` (plus semver tags on `v*.*.*` releases)
-- **Frontend:** `ghcr.io/<owner>/icpe-frontend:sha-<full_git_sha>` (plus semver tags on `v*.*.*` releases)
+## 1. Mandatory Product Owner Approval Gate
 
-Always pin `ICPE_BACKEND_IMAGE` and `ICPE_FRONTEND_IMAGE` in `.env.prod` to an immutable `sha-<full_git_sha>` (or release) tag before running `docker compose pull`—never build images on the production VPS.
+Do **not** execute any command that pulls images, modifies `.env`, runs migrations, or restarts containers until explicit written Product Owner approval is recorded per [Release Process §5](release-process.md#5-mandatory-product-owner-approval-gate).
 
-## 3. Server Portability & Migration Points
-`docker-compose.prod.yml` has zero Hetzner-specific APIs or hardcoded host paths. To move to another Linux server:
-1. Install Docker Engine + Docker Compose plugin and allow `80/tcp`, `443/tcp` (and your SSH port) in the host firewall.
-2. Clone the repository at the target commit and copy `.env.prod.example` → `.env.prod` (`chmod 600`). Adjust `ICPE_DOMAIN`, `ICPE_CORS_ORIGINS`, and `ACME_EMAIL` if the domain changes.
-3. Run `./deploy/prod/generate-internal-certs.sh` to generate host-local internal CA/TLS certs for Redis and MinIO (ensure key files are readable by container UIDs `999` for Redis and `10001` for MinIO, or `chmod 640` with appropriate group/owner).
-4. Restore PostgreSQL (`pg_restore`) and MinIO data (`mc mirror`) into the new server's volumes before starting `api` and workers.
+**Permanent safety prohibitions:**
+- Never run `docker compose down -v` or delete/prune ICPE named volumes.
+- Never touch, mount, restart, or back up into `/var/lib/minio` (separate host MinIO service).
+- Never deploy mutable image tags such as `latest`.
+- Never disable TLS verification (`rediss://` and `MINIO_USE_SSL=true` are strictly enforced).
+- Never print `.env` values or run `docker compose config` without `--quiet` in shared logs.
 
-## 4. Bootstrap Sequence (After `PROD-01` Firewall & DNS Verification)
+---
+
+## 2. Redis Data & Queue Recovery Classification
+
+| Store | Volume | Authoritative? | Contents & Recovery Classification |
+| --- | --- | --- | --- |
+| **PostgreSQL 17** | `icpe_plesk_pg_data` | **Yes (primary)** | All tenants, users, auth events, content, SEO, media metadata, workflow/sync job records |
+| **ICPE MinIO** | `icpe_plesk_minio_data` | **Yes (media objects)** | Uploaded originals, derived media assets, object binaries in bucket `icpe-plesk-media` |
+| **Redis 7 (TLS)** | `icpe_plesk_redis_data` | **No (cache & wake-up signals)** | AOF-persisted authz cache (TTL ≤ 30s), rate-limit counters, and ephemeral worker wake-up notifications (`wp_wakeup.py`). Authoritative job state lives in PostgreSQL; after Redis loss/restart, workers resume polling PostgreSQL automatically. No separate Redis restore is required beyond starting a healthy TLS Redis container. |
+| **Internal TLS certs** | `icpe_plesk_internal_certs` | **Yes (internal PKI)** | Internal ECDSA CA (`internal-ca.{key,crt}`) and leaf certs for Redis and MinIO. Preserved by `tls-init` (regenerates only if missing/invalid). |
+
+---
+
+## 3. Pre-Deployment Checklist & Fail-Closed Backups
+
+All commands below assume:
+
 ```bash
-# 0. Log in to GHCR with a read-only `read:packages` PAT (GHCR packages are private by default)
-echo "<GHCR_READ_PAT>" | docker login ghcr.io -u <github-user> --password-stdin
-
-# 1. Generate internal CA + Redis/MinIO TLS certs (outside Git)
-./deploy/prod/generate-internal-certs.sh
-
-# 2. Pull immutable GHCR images
-docker compose -f docker-compose.prod.yml --env-file .env.prod pull
-
-# 3. Start PostgreSQL, Redis (TLS), and MinIO (TLS)
-docker compose -f docker-compose.prod.yml --env-file .env.prod up -d postgres redis minio
-
-# 4. Run Alembic migrations, provision non-owner roles, seed ai_capabilities, and create MinIO bucket
-docker compose -f docker-compose.prod.yml --env-file .env.prod --profile init run --rm migrate
-
-# 5. Start API, Nitro frontend, Caddy proxy, and workers
-docker compose -f docker-compose.prod.yml --env-file .env.prod up -d
+STACK_DIR="/var/www/vhosts/pakzhi.com/icpe.pakzhi.com/icpe-stack"
+BACKUP_DIR="/var/backups/icpe-plesk"
+COMPOSE_ARGS=(-p icpe-plesk -f docker-compose.plesk.yml --env-file .env)
+TS="$(date -u +%Y%m%dT%H%M%SZ)"
 ```
 
-## 5. Backup, Restore, Encryption & Handover Operations
-- **Initial Tenant Owner Bootstrap (Interactive, Masked Prompt):** Run with a TTY (no `-T`, no `--password-stdin`) so the CLI uses its masked `getpass` prompt with confirmation (minimum 12 characters):
-  ```bash
-  docker compose -f docker-compose.prod.yml --env-file .env.prod exec api \
-    uv run --no-sync icpe auth bootstrap-admin \
-      --email "<owner-email>" \
-      --tenant-id "<tenant-id>" \
-      --tenant-name "<tenant-name>" \
-      --ensure
-  ```
-  Never pipe a password through `exec -T` from an interactive terminal (stdin would be echoed).
-- **9Router Provider Setup:** Run `python3 deploy/prod/configure-9router.py` in an interactive SSH session. It prompts for the owner login and 9Router API key with `getpass`, stores the key only via `PATCH /api/v1/ai/providers/{id}` (Fernet-encrypted CredentialVault), registers the model, and runs a bounded `POST /api/v1/ai/models/{id}/test`. Output is allowlisted and redacted. Keep `CP07_WORKFLOWS_ENABLED=false`.
-- **Daily Scheduled Backup (`cron`):** Run `./deploy/prod/backup.sh` daily via `flock` (`0 3 * * * cd /opt/icpe-prod && /usr/bin/flock -n /var/backups/icpe-prod/.backup.lock ./deploy/prod/backup.sh >> /var/backups/icpe-prod/cron.log 2>&1`). Creates `0600` `pg_dump -Fc` (verified via `pg_restore --list`) and MinIO `.tar.gz` in `/var/backups/icpe-prod` with `14`-day retention (`BACKUP_RETENTION_DAYS`).
-- **Client-Side Encryption & Off-Host Replication (`.backup.env`):**
-  - Generate a dedicated `0600` backup encryption key outside `.env.prod` (`openssl rand -base64 32 > /opt/icpe-prod/.backup-enc-key && chmod 600 /opt/icpe-prod/.backup-enc-key`) and store a copy off-host.
-  - Set `BACKUP_ENCRYPTION_KEY_FILE=/opt/icpe-prod/.backup-enc-key` in `/opt/icpe-prod/.backup.env` (`0600`) to produce `.dump.enc` and `.tar.gz.enc` (`AES-256-CBC`, `PBKDF2`, `600000` iterations).
-  - Set `BACKUP_REMOTE_TARGET=<user>@<backup-host>:<dir>` (and optional `BACKUP_REMOTE_SSH_KEY`) in `.backup.env` to `rsync` encrypted `.enc` archives off-host over SSH (`backup.sh` refuses off-host sync if encryption is disabled).
-  - Decrypt an archive before restore: `openssl enc -d -aes-256-cbc -pbkdf2 -iter 600000 -pass file:/opt/icpe-prod/.backup-enc-key -in <file>.enc -out <file>`.
-- **Google Drive Off-Host Replication (`rclone`, no paid services):**
-  1. Install: `sudo apt-get install -y rclone`.
-  2. Use a dedicated Google account for ICPE backups. Run `rclone config` → `n` (new) → name `icpe-gdrive` → storage `drive` → leave client ID/secret empty (or use your own OAuth client) → scope `drive.file` (rclone can access only files it creates) → leave root folder empty → `n` for advanced config → `n` for auto config. On a workstation with a browser and rclone installed, run the printed `rclone authorize "drive" "..."` command, sign in with the dedicated account, and paste the token back. The token is stored in `~/.config/rclone/rclone.conf` (`0600`).
-  3. `rclone mkdir icpe-gdrive:icpe-prod-backups` and add `BACKUP_RCLONE_REMOTE=icpe-gdrive:icpe-prod-backups` (optional `BACKUP_RCLONE_RETENTION_DAYS`, default `30`) to `.backup.env`.
-  4. `backup.sh` uploads only the `.enc` archives (refuses if encryption is disabled), verifies remote size equals local size, and prunes remote archives older than the retention window (Drive trash keeps them for 30 more days).
-  - **Recovery requirements:** (a) access to the dedicated Google account, (b) the backup encryption key (`.backup-enc-key`, kept off-host separately from Drive), (c) `rclone copy icpe-gdrive:icpe-prod-backups/<file>.enc .` (or download via the Drive web UI), then decrypt with `openssl` as above and run `restore-drill.sh` before any real restore.
-- **Failure Alerts & Status:** `backup.sh` writes `OK` / `FAILED` to `/var/backups/icpe-prod/LAST_STATUS`, logs to syslog/journald (`icpe-prod-backup`), and posts JSON alerts to `BACKUP_ALERT_WEBHOOK_URL` if configured in `.backup.env`.
-- **Non-Destructive Restore Drill:** Run `./deploy/prod/restore-drill.sh /var/backups/icpe-prod/icpe_prod_pg_<timestamp>.dump` to verify restore into an isolated ephemeral Postgres 17 container without touching live data.
-- **Application Rollback:** Update `ICPE_BACKEND_IMAGE` / `ICPE_FRONTEND_IMAGE` in `.env.prod` to the previous verified `sha-<commit>` tag and run `docker compose -f docker-compose.prod.yml --env-file .env.prod up -d` (never `down -v`).
-- **Database Rollback:** Forward-fix migrations only for live data (never `alembic downgrade` on live production data).
+### 3.1 Verify Host & Stack State (Read-Only)
+
+```bash
+cd "$STACK_DIR"
+docker compose "${COMPOSE_ARGS[@]}" ps -a
+docker volume ls --format '{{.Name}}' | grep '^icpe-plesk_' | sort
+# Record current image references (names/tags only — never print secrets)
+grep -E '^(ICPE_BACKEND_IMAGE|ICPE_FRONTEND_IMAGE)=' .env
+df -h "$STACK_DIR" "$BACKUP_DIR" 2>/dev/null || df -h "$STACK_DIR"
+```
+
+### 3.2 Fail-Closed PostgreSQL Backup
+
+Writes to a temporary `.tmp` file, checks non-empty size, validates archive integrity with `pg_restore --list`, computes SHA-256, and atomically moves to the final path. Cleans up the temp file on failure.
+
+```bash
+set -euo pipefail
+umask 077
+mkdir -p "$BACKUP_DIR"
+
+PG_TMP="${BACKUP_DIR}/icpe_prod_${TS}.dump.tmp"
+PG_FINAL="${BACKUP_DIR}/icpe_prod_${TS}.dump"
+PG_SHA="${PG_FINAL}.sha256"
+
+cleanup_pg() { rm -f "$PG_TMP"; }
+trap cleanup_pg EXIT
+
+docker compose -p icpe-plesk -f "$STACK_DIR/docker-compose.plesk.yml" --env-file "$STACK_DIR/.env" \
+  exec -T postgres pg_dump -U icpe_migrator -d icpe_prod -Fc > "$PG_TMP"
+
+test -s "$PG_TMP"
+pg_restore --list "$PG_TMP" >/dev/null
+sha256sum "$PG_TMP" | sed "s|${PG_TMP}|${PG_FINAL}|" > "${PG_SHA}.tmp"
+mv -f "$PG_TMP" "$PG_FINAL"
+mv -f "${PG_SHA}.tmp" "$PG_SHA"
+trap - EXIT
+echo "PG_BACKUP_OK: $PG_FINAL"
+```
+
+### 3.3 Fail-Closed ICPE MinIO Volume Backup (`icpe_plesk_minio_data`)
+
+Backs up **only** the dedicated Docker named volume `icpe-plesk_icpe_plesk_minio_data` (read-only mount `:ro`). **Never** mounts or reads `/var/lib/minio`.
+
+```bash
+set -euo pipefail
+umask 077
+mkdir -p "$BACKUP_DIR"
+
+MINIO_VOL="icpe-plesk_icpe_plesk_minio_data"
+# Hard guard: refuse to run if volume name does not match dedicated ICPE Plesk volume
+[[ "$MINIO_VOL" == "icpe-plesk_icpe_plesk_minio_data" ]]
+docker volume inspect "$MINIO_VOL" >/dev/null
+
+MINIO_TMP="${BACKUP_DIR}/icpe_minio_${TS}.tar.gz.tmp"
+MINIO_FINAL="${BACKUP_DIR}/icpe_minio_${TS}.tar.gz"
+MINIO_SHA="${MINIO_FINAL}.sha256"
+
+cleanup_minio() { rm -f "$MINIO_TMP"; }
+trap cleanup_minio EXIT
+
+docker run --rm --network none \
+  -v "${MINIO_VOL}:/source:ro" \
+  -v "${BACKUP_DIR}:/backup" \
+  alpine:3.21 tar -C /source -czf "/backup/$(basename "$MINIO_TMP")" .
+
+test -s "$MINIO_TMP"
+tar -tzf "$MINIO_TMP" >/dev/null
+sha256sum "$MINIO_TMP" | sed "s|${MINIO_TMP}|${MINIO_FINAL}|" > "${MINIO_SHA}.tmp"
+mv -f "$MINIO_TMP" "$MINIO_FINAL"
+mv -f "${MINIO_SHA}.tmp" "$MINIO_SHA"
+trap - EXIT
+echo "MINIO_BACKUP_OK: $MINIO_FINAL"
+```
+
+> **Note on `deploy/prod/backup.sh`:** The legacy script defaults to `icpe-prod` paths and volume `icpe-prod_icpe_prod_minio_data`. Do **not** run it with defaults on Plesk.
+
+### 3.4 Restore Procedures (Only During Approved Recovery)
+
+- **PostgreSQL restore:** See [Rollback Procedure §4](rollback-procedure.md#4-schema-changing-rollback--postgresql-restore).
+- **ICPE MinIO volume restore:** See [Rollback Procedure §5](rollback-procedure.md#5-icpe-minio-volume-restore-icpe-plesk_icpe_plesk_minio_data).
+
+---
+
+## 4. Controlled Production Update Sequence
+
+Execute only after Sections 1 and 3 pass:
+
+```bash
+set -euo pipefail
+cd /var/www/vhosts/pakzhi.com/icpe.pakzhi.com/icpe-stack
+
+# 1. Back up previous Compose file if Compose itself is changing (never overwrite .env blindly)
+cp -p docker-compose.plesk.yml "docker-compose.plesk.yml.bak-$(date -u +%Y%m%dT%H%M%SZ)"
+
+# 2. Update ONLY ICPE_BACKEND_IMAGE and ICPE_FRONTEND_IMAGE in .env to the approved immutable refs
+#    (and replace docker-compose.plesk.yml if this release includes Compose changes)
+
+# 3. Validate Compose syntax & interpolation silently (never prints secrets)
+docker compose -p icpe-plesk -f docker-compose.plesk.yml --env-file .env config --quiet
+
+# 4. Pull immutable images from GHCR
+docker compose -p icpe-plesk -f docker-compose.plesk.yml --env-file .env pull
+
+# 5. Ensure internal TLS certs are valid (idempotent; preserves existing valid CA/leaves)
+docker compose -p icpe-plesk -f docker-compose.plesk.yml --env-file .env run --rm --no-deps tls-init
+
+# 6. Confirm dependencies (postgres, redis, minio) are running and healthy BEFORE migrate
+docker compose -p icpe-plesk -f docker-compose.plesk.yml --env-file .env ps postgres redis minio
+
+# 7. Run migrate as an isolated one-shot container (--no-deps avoids stopping/recreating active services;
+#    DO NOT use `up --abort-on-container-exit`, which stops attached production dependencies)
+docker compose -p icpe-plesk -f docker-compose.plesk.yml --env-file .env run --rm --no-deps migrate
+
+# 8. Roll application services only after migrate exits 0 (preserving all named volumes)
+docker compose -p icpe-plesk -f docker-compose.plesk.yml --env-file .env up -d --no-deps \
+  api frontend worker-wp-sync worker-wp-media-sync worker-media-process worker-media-retention
+```
+
+> **If `tls-init` rotated the CA or leaf certificates:** Restart `redis` and `minio` (`up -d --force-recreate --no-deps redis minio`) and confirm both are healthy before Step 7.
+> **If `migrate` exits non-zero:** **STOP.** Do **not** restart `api` or workers, do **not** retry blindly, and proceed to failure triage / [Rollback Procedure](rollback-procedure.md).
+
+---
+
+## 5. Post-Deployment Verification (Read-Only Smoke Checks)
+
+```bash
+# Container health states (all 9 steady-state services running/healthy)
+docker compose -p icpe-plesk -f docker-compose.plesk.yml --env-file .env ps -a
+
+# Loopback-only direct backend & frontend checks
+curl -fsS http://127.0.0.1:18000/api/v1/health/ready
+curl -sS -o /dev/null -w "frontend_loopback=%{http_code}\n" http://127.0.0.1:13000/
+
+# Public HTTPS checks (verifies Plesk Nginx `location ^~ /api/` precedence)
+curl -fsS -i https://icpe.pakzhi.com/api/v1/health/ready
+curl -sS -o /dev/null -w "auth_me=%{http_code} %{content_type}\n" https://icpe.pakzhi.com/api/v1/auth/me
+curl -sS -o /dev/null -w "frontend_public=%{http_code} %{content_type}\n" https://icpe.pakzhi.com/
+curl -sS -X POST -o /dev/null -w "auth_refresh=%{http_code} %{content_type}\n" https://icpe.pakzhi.com/api/v1/auth/refresh
+
+# Confirm zero unexpected public ports
+ss -tlnp | grep -E ':(13000|18000)\b'
+```
+
+Expected results:
+- `/api/v1/health/ready` → HTTP `200` JSON (`"status":"ok"`, `"database":"ok"`, `"redis":"ok"`).
+- `/api/v1/auth/me` (unauthenticated) → HTTP `401` JSON (never frontend `404` HTML).
+- `/` → HTTP `200` HTML.
+- `13000` and `18000` bound **only** to `127.0.0.1`.
