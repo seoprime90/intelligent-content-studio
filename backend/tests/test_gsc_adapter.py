@@ -14,6 +14,7 @@ from httpx import AsyncClient
 
 from icpe.integrations.gsc import (
     GoogleSearchConsoleAdapter,
+    GscApiError,
     GscCredentialFormatError,
     normalize_and_validate_service_account_info,
 )
@@ -285,6 +286,82 @@ async def test_wordpress_configure_and_discovery_syncs_rankmath_indicator(
     site2 = (await api_client.get(f"/api/v1/sites/{site_id}", headers=headers)).json()
     rm2 = next(i for i in site2["integrations"] if i["provider"] == "rankmath")
     assert rm2["status"] == "unavailable"
+
+
+@pytest.mark.asyncio
+async def test_gsc_fetch_performance_retries_transient_errors_and_recovers() -> None:
+    prop = "sc-domain:shop.example"
+    url = "https://www.googleapis.com/webmasters/v3/sites/sc-domain%3Ashop.example/searchAnalytics/query"
+    with respx.mock() as mock:
+        route = mock.post(url).mock(
+            side_effect=[
+                httpx.Response(429, headers={"Retry-After": "0"}, json={"error": "rate limit"}),
+                httpx.Response(503, json={"error": "unavailable"}),
+                httpx.Response(
+                    200,
+                    json={
+                        "rows": [
+                            {
+                                "keys": ["تست ریترای", "https://shop.example/", "2026-12-10"],
+                                "clicks": 7,
+                                "impressions": 70,
+                                "ctr": 0.1,
+                                "position": 3.0,
+                            }
+                        ]
+                    },
+                ),
+            ]
+        )
+        adapter = GoogleSearchConsoleAdapter(
+            access_token="secret-test-bearer-token",
+            max_retries=2,
+            backoff_base_seconds=0.0,
+            backoff_max_seconds=0.0,
+        )
+        rows = await adapter.fetch_performance(prop, date(2026, 12, 1), date(2026, 12, 10))
+        assert len(rows) == 1
+        assert route.call_count == 3
+
+
+@pytest.mark.asyncio
+async def test_gsc_fetch_performance_exhausts_retries_and_does_not_retry_permanent_errors() -> (
+    None
+):
+    prop = "sc-domain:shop.example"
+    url = "https://www.googleapis.com/webmasters/v3/sites/sc-domain%3Ashop.example/searchAnalytics/query"
+    secret = "super-secret-oauth-token"
+
+    with respx.mock() as mock:
+        route_502 = mock.post(url).mock(return_value=httpx.Response(502, text="bad gateway"))
+        adapter = GoogleSearchConsoleAdapter(
+            access_token=secret,
+            max_retries=2,
+            backoff_base_seconds=0.0,
+            backoff_max_seconds=0.0,
+        )
+        with pytest.raises(GscApiError) as exc_info:
+            await adapter.fetch_performance(prop, date(2026, 12, 1), date(2026, 12, 10))
+        assert exc_info.value.status_code == 502
+        assert exc_info.value.error_kind == "transient_server_error"
+        assert route_502.call_count == 3
+        assert secret not in str(exc_info.value)
+
+    for status_code, expected_kind in ((403, "permission_denied"), (404, "property_not_found")):
+        with respx.mock() as mock:
+            route = mock.post(url).mock(return_value=httpx.Response(status_code, text="denied"))
+            adapter = GoogleSearchConsoleAdapter(
+                access_token=secret,
+                max_retries=3,
+                backoff_base_seconds=0.0,
+                backoff_max_seconds=0.0,
+            )
+            with pytest.raises(GscApiError) as exc_info:
+                await adapter.fetch_performance(prop, date(2026, 12, 1), date(2026, 12, 10))
+            assert exc_info.value.status_code == status_code
+            assert exc_info.value.error_kind == expected_kind
+            assert route.call_count == 1  # No retry on permanent error
+            assert secret not in str(exc_info.value)
 
 
 @pytest.mark.asyncio
