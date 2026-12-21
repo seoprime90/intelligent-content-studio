@@ -100,7 +100,10 @@ case "$*" in
     exit 0
     ;;
   *"volume inspect"*"com.docker.compose.project"*)
-    echo "${MOCK_PROJECT:-icpe-plesk}"
+    echo "${MOCK_PROJECT-}"
+    ;;
+  *"volume inspect"*"icpe.restore_drill_id"*)
+    echo "${MOCK_DRILL_LABEL-}"
     ;;
   *"volume inspect"*"com.docker.compose.volume"*)
     echo "${MOCK_VOL_KEY:-icpe_plesk_minio_data}"
@@ -244,7 +247,11 @@ def test_minio_backup_tar_failure_recovers_services_and_preserves_rc(
         script,
         docker_body=_DEFAULT_DOCKER,
         extra_bins={"tar": "exit 19"},
-        extra_env={"VERIFIED_MINIO_VOL": "icpe_plesk_minio_data", "MOCK_MOUNT": str(src_dir)},
+        extra_env={
+            "VERIFIED_MINIO_VOL": "icpe_plesk_minio_data",
+            "MOCK_PROJECT": "icpe-plesk",
+            "MOCK_MOUNT": str(src_dir),
+        },
     )
     assert proc.returncode == 19
     assert "STOPPED" in log_text and "UP_CALLED" in log_text
@@ -261,6 +268,7 @@ def test_minio_backup_recovery_failure_alerts_and_fails_closed(tmp_path: pathlib
         docker_body=_DEFAULT_DOCKER,
         extra_env={
             "VERIFIED_MINIO_VOL": "icpe_plesk_minio_data",
+            "MOCK_PROJECT": "icpe-plesk",
             "MOCK_MOUNT": str(src_dir),
             "FAIL_RECOVER_VERIFY": "1",
         },
@@ -270,27 +278,89 @@ def test_minio_backup_recovery_failure_alerts_and_fails_closed(tmp_path: pathlib
     assert list(bdir.iterdir()) == []
 
 
-def test_minio_restore_rejects_non_empty_target_and_host_minio(tmp_path: pathlib.Path) -> None:
+@pytest.mark.parametrize(
+    ("drill_id", "target_vol", "mock_project", "mock_drill_label", "mock_mount"),
+    [
+        ("20261221t090000z", "icpe-plesk_icpe_plesk_minio_data", "", "20261221t090000z", None),
+        (
+            "20261221t090000z",
+            "icpe_minio_restore_20261221t090000z",
+            "icpe-plesk",
+            "20261221t090000z",
+            None,
+        ),
+        ("20261221t090000z", "icpe_minio_restore_20261221t090000z", "", "", None),
+        ("", "icpe_minio_restore_20261221t090000z", "", "", None),
+        (
+            "20261221t090000z",
+            "icpe_minio_restore_20261221t090000z",
+            "",
+            "20261221t090000z",
+            "/var/lib/minio",
+        ),
+        (
+            "20261221t090000z",
+            "icpe_minio_restore_20261221t090000z",
+            "",
+            "20261221t090000z",
+            "/var/lib/docker/volumes/icpe-plesk_icpe_plesk_minio_data/_data",
+        ),
+    ],
+)
+def test_minio_restore_rejects_prod_labeled_and_unverified_targets(
+    tmp_path: pathlib.Path,
+    drill_id: str,
+    target_vol: str,
+    mock_project: str,
+    mock_drill_label: str,
+    mock_mount: str | None,
+) -> None:
+    empty_dir = tmp_path / "empty_target"
+    empty_dir.mkdir()
+    script = _extract_section_bash(_ROLLBACK_DOC, "## 5. ")
+    env: dict[str, str] = {
+        "RESTORE_TARGET_VOL": target_vol,
+        "MOCK_PROJECT": mock_project,
+        "MOCK_DRILL_LABEL": mock_drill_label,
+        "MOCK_MOUNT": mock_mount or str(empty_dir),
+    }
+    if drill_id:
+        env["DRILL_ID"] = drill_id
+    else:
+        env.pop("DRILL_ID", None)
+    proc, _, _ = _run_mocked(tmp_path, script, docker_body=_DEFAULT_DOCKER, extra_env=env)
+    assert proc.returncode != 0
+
+
+def test_minio_restore_rejects_non_empty_isolated_target(tmp_path: pathlib.Path) -> None:
     script = _extract_section_bash(_ROLLBACK_DOC, "## 5. ")
     non_empty = tmp_path / "non_empty"
     non_empty.mkdir()
     (non_empty / "existing_file").write_text("KEEP", encoding="utf-8")
 
-    proc1, _, _ = _run_mocked(
+    proc, _, _ = _run_mocked(
         tmp_path,
         script,
         docker_body=_DEFAULT_DOCKER,
-        extra_env={"RESTORE_TARGET_VOL": "v1", "MOCK_MOUNT": str(non_empty)},
+        extra_env={
+            "DRILL_ID": "20261221t090000z",
+            "RESTORE_TARGET_VOL": "icpe_minio_restore_20261221t090000z",
+            "MOCK_PROJECT": "",
+            "MOCK_DRILL_LABEL": "20261221t090000z",
+            "MOCK_MOUNT": str(non_empty),
+        },
     )
-    assert proc1.returncode == 1
+    assert proc.returncode == 1
     assert (non_empty / "existing_file").read_text(encoding="utf-8") == "KEEP"
 
-    tmp2 = tmp_path / "case2"
-    tmp2.mkdir()
-    proc2, _, _ = _run_mocked(
-        tmp2,
-        script,
-        docker_body=_DEFAULT_DOCKER,
-        extra_env={"RESTORE_TARGET_VOL": "v2", "MOCK_MOUNT": "/var/lib/minio"},
-    )
-    assert proc2.returncode == 1
+
+def test_pg_restore_drill_doc_forbids_production_instance() -> None:
+    text = _PROD_DOC.read_text(encoding="utf-8")
+    section = re.search(r"### 3\.5 .*?---", text, re.S)
+    assert section is not None
+    body = section.group(0)
+    assert "temporary db inside postgres" not in body.lower()
+    assert "disposable" in body.lower()
+    assert "--network none" in body
+    assert "icpe_pg_drill_" in body
+    assert "icpe_migrator" in body and "do not assume" in body.lower()
