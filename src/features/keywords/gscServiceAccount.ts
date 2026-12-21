@@ -411,7 +411,7 @@ export function parseAndValidateServiceAccountJson(raw: string): ParsedServiceAc
  * Convenience wrapper returning only the validated Service Account object.
  */
 export function parseServiceAccountJson(raw: string): Record<string, unknown> {
-  const cleaned = raw.replace(/^\\uFEFF/, "").trim();
+  const cleaned = raw.replace(/^\uFEFF/, "").trim();
   if (!cleaned) {
     throw new GscJsonError("empty", "محتوای Service Account JSON خالی است.");
   }
