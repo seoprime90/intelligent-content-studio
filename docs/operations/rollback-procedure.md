@@ -78,10 +78,11 @@ cd /var/www/vhosts/pakzhi.com/icpe.pakzhi.com/icpe-stack
 BACKUP_FILE="/var/backups/icpe-plesk/icpe_prod_<TIMESTAMP>.dump"
 SHA_FILE="${BACKUP_FILE}.sha256"
 
-# 1. Verify backup integrity BEFORE stopping services
+# 1. Verify backup integrity inside postgres container (no host pg_restore required) BEFORE stopping services
 test -s "$BACKUP_FILE"
 sha256sum -c "$SHA_FILE"
-pg_restore --list "$BACKUP_FILE" >/dev/null
+docker compose -p icpe-plesk -f docker-compose.plesk.yml --env-file .env \
+  exec -T postgres pg_restore --list < "$BACKUP_FILE" >/dev/null
 
 # 2. Stop writers so no new DB transactions occur (postgres stays UP; volumes preserved)
 docker compose -p icpe-plesk -f docker-compose.plesk.yml --env-file .env stop \
@@ -105,9 +106,9 @@ docker compose -p icpe-plesk -f docker-compose.plesk.yml --env-file .env up -d -
 
 ---
 
-## 5. ICPE MinIO Volume Restore (Verified Volume Only)
+## 5. ICPE MinIO Volume Restore (Nonce-Isolated Fresh Volume — No `rm -rf`)
 
-**Never** rely on a hard-coded volume name. Set `VERIFIED_MINIO_VOL` from the live read-only inspection in [Production Deployment §3.1](production-deployment.md#31-read-only-live-docker-volume-identity-verification-required-first). **Never** mount or modify `/var/lib/minio`.
+**Never** silently wipe an existing volume with `rm -rf`, **never** reuse a pre-existing volume (even if it already carries a matching drill label), and **never** extract directly into `icpe-plesk_icpe_plesk_minio_data` or any volume labeled `com.docker.compose.project=icpe-plesk`. This script acquires a local `flock` lock before preflight (held until cleanup exits), generates an unpredictable 128-bit `RUN_NONCE` inside the script, builds a unique volume name `icpe_minio_restore_${DRILL_ID}-${RUN_NONCE}`, refuses any pre-existing volume, creates the volume with `icpe.restore_run_nonce=${RUN_NONCE}`, and verifies ownership nonce, `Driver`, `Options` (no bind mounts), `Labels`, `Mountpoint`, and zero container attachments before extracting.
 
 ```bash
 set -euo pipefail
@@ -115,35 +116,74 @@ cd /var/www/vhosts/pakzhi.com/icpe.pakzhi.com/icpe-stack
 
 MINIO_BACKUP="/var/backups/icpe-plesk/icpe_minio_<TIMESTAMP>.tar.gz"
 MINIO_SHA="${MINIO_BACKUP}.sha256"
-VERIFIED_MINIO_VOL="${VERIFIED_MINIO_VOL:?Set VERIFIED_MINIO_VOL from Production Deployment section 3.1}"
+DRILL_ID="${DRILL_ID:?Set DRILL_ID prefix for this isolated restore}"
+LOCK_FILE="${LOCK_FILE:-/var/lock/icpe-restore-drill.lock}"
 
-# Verify live volume identity & archive integrity BEFORE stopping services
-VOL_PROJECT="$(docker volume inspect --format '{{index .Labels "com.docker.compose.project"}}' "$VERIFIED_MINIO_VOL")"
-VOL_KEY="$(docker volume inspect --format '{{index .Labels "com.docker.compose.volume"}}' "$VERIFIED_MINIO_VOL")"
-VOL_MOUNT="$(docker volume inspect --format '{{.Mountpoint}}' "$VERIFIED_MINIO_VOL")"
-[[ "$VOL_PROJECT" == "icpe-plesk" ]] || { echo "ABORT: unexpected project label: $VOL_PROJECT"; exit 1; }
-[[ "$VOL_KEY" == "icpe_plesk_minio_data" ]] || { echo "ABORT: unexpected volume key: $VOL_KEY"; exit 1; }
-[[ "$VOL_MOUNT" != "/var/lib/minio"* ]] || { echo "ABORT: refusing host MinIO path"; exit 1; }
+# 1. Acquire exclusive advisory lock BEFORE preflight (held on fd 9 until exit)
+mkdir -p "$(dirname "$LOCK_FILE")"
+exec 9>"$LOCK_FILE"
+flock -n 9 || { echo "ABORT: another restore drill holds lock: $LOCK_FILE" >&2; exit 1; }
 
+# 2. Validate DRILL_ID and generate unpredictable per-run 128-bit nonce
+[[ "$DRILL_ID" =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]{7,40}$ ]] || { echo "ABORT: invalid DRILL_ID format" >&2; exit 1; }
+RUN_NONCE="$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+[[ "$RUN_NONCE" =~ ^[0-9a-f]{32}$ ]] || { echo "ABORT: failed to generate valid RUN_NONCE" >&2; exit 1; }
+
+RESTORE_TARGET_VOL="icpe_minio_restore_${DRILL_ID}-${RUN_NONCE}"
+case "$RESTORE_TARGET_VOL" in
+  icpe-plesk_icpe_plesk_minio_data|icpe_plesk_minio_data|icpe-plesk_*|*pg_data*|*redis_data*|*internal_certs*)
+    echo "ABORT: refusing production volume name: $RESTORE_TARGET_VOL" >&2
+    exit 1
+    ;;
+esac
+
+# 3. Refuse reuse: target volume MUST NOT already exist
+if docker volume inspect "$RESTORE_TARGET_VOL" >/dev/null 2>&1; then
+  echo "ABORT: target volume already exists; refusing to reuse: $RESTORE_TARGET_VOL" >&2
+  exit 1
+fi
+
+# 4. Verify archive integrity BEFORE creating the volume
 test -s "$MINIO_BACKUP"
 sha256sum -c "$MINIO_SHA"
 tar -tzf "$MINIO_BACKUP" >/dev/null
 
-# Stop MinIO and media consumers
-docker compose -p icpe-plesk -f docker-compose.plesk.yml --env-file .env stop \
-  minio api worker-media-process worker-media-retention
+# 5. Create fresh isolated volume in THIS run tagged with RUN_NONCE
+CREATED_NAME="$(docker volume create --driver local \
+  --label "icpe.restore_drill_id=${DRILL_ID}" \
+  --label "icpe.restore_run_nonce=${RUN_NONCE}" \
+  "$RESTORE_TARGET_VOL")"
+[[ "$CREATED_NAME" == "$RESTORE_TARGET_VOL" ]] || { echo "ABORT: unexpected created volume name: $CREATED_NAME" >&2; exit 1; }
 
-# Restore archive into the verified ICPE MinIO volume
-docker run --rm --network none \
-  -v "${VERIFIED_MINIO_VOL}:/target" \
-  -v "$(dirname "$MINIO_BACKUP"):/backup:ro" \
-  alpine:3.21 sh -c "rm -rf /target/* /target/.[!.]* /target/..?* && tar -C /target -xzf /backup/$(basename "$MINIO_BACKUP")"
+# 6. Post-create ownership, label, driver, options (no bind mounts), mountpoint & attachment proof
+TARGET_PROJECT="$(docker volume inspect --format '{{index .Labels "com.docker.compose.project"}}' "$RESTORE_TARGET_VOL")"
+TARGET_DRILL_LABEL="$(docker volume inspect --format '{{index .Labels "icpe.restore_drill_id"}}' "$RESTORE_TARGET_VOL")"
+TARGET_NONCE_LABEL="$(docker volume inspect --format '{{index .Labels "icpe.restore_run_nonce"}}' "$RESTORE_TARGET_VOL")"
+TARGET_DRIVER="$(docker volume inspect --format '{{.Driver}}' "$RESTORE_TARGET_VOL")"
+TARGET_OPTIONS="$(docker volume inspect --format '{{.Options}}' "$RESTORE_TARGET_VOL")"
+TARGET_MOUNT="$(docker volume inspect --format '{{.Mountpoint}}' "$RESTORE_TARGET_VOL")"
+ATTACHED_CONTAINERS="$(docker ps -a --filter "volume=${RESTORE_TARGET_VOL}" --format '{{.ID}}')"
 
-# Restart MinIO, confirm HTTPS readiness (§7), then restart consumers
-docker compose -p icpe-plesk -f docker-compose.plesk.yml --env-file .env up -d --no-deps minio
-docker compose -p icpe-plesk -f docker-compose.plesk.yml --env-file .env up -d --no-deps \
-  api worker-media-process worker-media-retention
+[[ "$TARGET_PROJECT" != "icpe-plesk" ]] || { echo "ABORT: target volume belongs to production project icpe-plesk" >&2; exit 1; }
+[[ "$TARGET_DRILL_LABEL" == "$DRILL_ID" ]] || { echo "ABORT: target volume missing matching icpe.restore_drill_id=${DRILL_ID}" >&2; exit 1; }
+[[ "$TARGET_NONCE_LABEL" == "$RUN_NONCE" ]] || { echo "ABORT: target volume ownership nonce mismatch (possible race/reuse); manual inspection required" >&2; exit 1; }
+[[ "$TARGET_DRIVER" == "local" ]] || { echo "ABORT: unexpected volume driver: $TARGET_DRIVER" >&2; exit 1; }
+[[ -z "$TARGET_OPTIONS" || "$TARGET_OPTIONS" == "<no value>" || "$TARGET_OPTIONS" == "map[]" ]] || { echo "ABORT: unexpected volume driver options/bind mount: $TARGET_OPTIONS" >&2; exit 1; }
+[[ -z "$ATTACHED_CONTAINERS" ]] || { echo "ABORT: target volume is already attached to container(s): $ATTACHED_CONTAINERS" >&2; exit 1; }
+[[ -n "$TARGET_MOUNT" ]] || { echo "ABORT: empty target mountpoint" >&2; exit 1; }
+[[ "$TARGET_MOUNT" != "/var/lib/minio"* ]] || { echo "ABORT: refusing host MinIO path" >&2; exit 1; }
+[[ "$TARGET_MOUNT" != *"icpe-plesk_icpe_plesk_"* ]] || { echo "ABORT: refusing production volume mountpoint" >&2; exit 1; }
+[[ -d "$TARGET_MOUNT" ]] || { echo "ABORT: target mountpoint missing: $TARGET_MOUNT" >&2; exit 1; }
+[[ -z "$(ls -A "$TARGET_MOUNT")" ]] || { echo "ABORT: target volume is NOT empty; refusing to overwrite" >&2; exit 1; }
+
+# 7. Extract using host GNU tar preserving numeric UID/GID, permissions, timestamps, xattrs & ACLs (no alpine:3.21)
+tar --numeric-owner -p --xattrs --acls -C "$TARGET_MOUNT" -xzf "$MINIO_BACKUP"
+echo "MINIO_RESTORE_INTO_FRESH_VOLUME_OK: $RESTORE_TARGET_VOL (nonce=$RUN_NONCE)"
 ```
+
+> **Failure behavior:** If any post-create check or `tar` extraction fails, this script exits non-zero and **intentionally retains** `$RESTORE_TARGET_VOL` for manual inspection rather than silently deleting a potentially contested volume. Remove it only after verifying its `icpe.restore_run_nonce` label matches the failed run.
+
+After verifying object integrity in the isolated restored volume (and obtaining explicit Product Owner approval for production cutover), switch the stack's MinIO volume binding to the verified volume and restart `minio`, `api`, `worker-media-process`, and `worker-media-retention`. See [Production Deployment §3.5](production-deployment.md#35-isolated-restore-drill-separate-from-production-recovery) for isolated drill steps.
 
 ---
 

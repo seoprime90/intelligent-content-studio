@@ -110,4 +110,6 @@ git diff --name-only <CURRENT_PROD_SHA>..<TARGET_SHA> -- backend/alembic/version
 - `release-images.yml` does not yet emit a downloadable release manifest artifact containing resolved `@sha256:` digests or SBOM/provenance summaries.
 - `release-images.yml` uses `cancel-in-progress: false`; stale queued runs must be monitored manually.
 - Host-side backup automation is not yet configured specifically for `icpe-plesk` (note: `deploy/prod/backup.sh` defaults to legacy `icpe-prod` paths unless overridden).
+- Off-host backup storage is not yet configured or verified (`rclone` is not installed on the Plesk host; `rsync` is installed).
 - Isolated restore drills for PostgreSQL and MinIO backups have not yet been executed and recorded on a non-production host.
+- Host does not have `pg_dump`, `pg_restore`, `psql`, or `alpine:3.21`; backup/restore runbooks use the `postgres` container's PG 17.12 tools and host GNU `tar` / `gzip`.
