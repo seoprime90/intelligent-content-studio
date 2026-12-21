@@ -496,6 +496,7 @@ describe("KI-01 Live Keyword Workspace", () => {
   it("parses valid and double-stringified GSC Service Account JSON and rejects non-objects", () => {
     const obj = { type: "service_account", client_email: "svc@test.example" };
     expect(parseServiceAccountJson(JSON.stringify(obj))).toEqual(obj);
+    expect(parseServiceAccountJson(`\uFEFF${JSON.stringify(obj)}`)).toEqual(obj);
     expect(parseServiceAccountJson(JSON.stringify(JSON.stringify(obj)))).toEqual(obj);
     expect(() => parseServiceAccountJson("[]")).toThrow();
     expect(() => parseServiceAccountJson("null")).toThrow();
