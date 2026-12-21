@@ -38,12 +38,7 @@ import {
 import { icpeClient } from "@/lib/api/icpeClient";
 import { DEMO_SITE_DASHBOARDS } from "@/mocks/keywordSites";
 import { faDate, faNumber } from "@/lib/format";
-import type {
-  KeywordKpiKey,
-  SiteOpportunity,
-  SiteTrendPoint,
-  SyncJobRecord,
-} from "@/types/domain";
+import type { KeywordKpiKey, SiteOpportunity, SiteTrendPoint, SyncJobRecord } from "@/types/domain";
 import { SiteHydrationGate, useSites } from "./SiteContext";
 import { SiteSelector } from "./SiteSelector";
 import { ConnectionIndicators } from "./ConnectionIndicators";
@@ -124,8 +119,7 @@ function formatProviderErrorSummary(job: SyncJobRecord): string {
     return errorEntries
       .map((h) => {
         const label = PROVIDER_LABELS[h.provider] ?? h.provider;
-        const detailErr =
-          typeof h.details?.["error"] === "string" ? h.details["error"].trim() : "";
+        const detailErr = typeof h.details?.["error"] === "string" ? h.details["error"].trim() : "";
         return detailErr ? `${label}: ${detailErr}` : `${label}: خطا در همگام‌سازی`;
       })
       .join(" | ");
@@ -133,7 +127,9 @@ function formatProviderErrorSummary(job: SyncJobRecord): string {
   return job.errorMessage?.trim() || "همگام‌سازی بدون جزئیات تکمیلی ناموفق بود.";
 }
 
-export function summarizeSyncJob(job: SyncJobRecord): Exclude<SyncOutcomeState, { state: "running" }> {
+export function summarizeSyncJob(
+  job: SyncJobRecord,
+): Exclude<SyncOutcomeState, { state: "running" }> {
   const history = job.history ?? [];
   if (job.status === "failed") {
     return {

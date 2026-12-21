@@ -325,9 +325,7 @@ async def test_gsc_fetch_performance_retries_transient_errors_and_recovers() -> 
 
 
 @pytest.mark.asyncio
-async def test_gsc_fetch_performance_exhausts_retries_and_does_not_retry_permanent_errors() -> (
-    None
-):
+async def test_gsc_fetch_performance_exhausts_retries_and_does_not_retry_permanent_errors() -> None:
     prop = "sc-domain:shop.example"
     url = "https://www.googleapis.com/webmasters/v3/sites/sc-domain%3Ashop.example/searchAnalytics/query"
     secret = "super-secret-oauth-token"
