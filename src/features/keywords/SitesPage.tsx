@@ -26,6 +26,14 @@ import { SiteHydrationGate, useSites } from "./SiteContext";
 import { SiteSelector } from "./SiteSelector";
 import { ConnectionIndicators } from "./ConnectionIndicators";
 import { WordPressCapabilitiesDialog } from "@/features/wordpress/WordPressCapabilitiesDialog";
+import {
+  GscJsonError,
+  formatGscBackendError,
+  parseAndValidateServiceAccountJson,
+  parseServiceAccountJson,
+} from "./gscServiceAccount";
+
+export { parseServiceAccountJson };
 
 export function SitesPage() {
   return (
@@ -281,18 +289,7 @@ function SiteDialog({
   );
 }
 
-export function parseServiceAccountJson(raw: string): Record<string, unknown> {
-  let rawParsed: unknown = JSON.parse(raw);
-  if (typeof rawParsed === "string") {
-    rawParsed = JSON.parse(rawParsed);
-  }
-  if (typeof rawParsed !== "object" || rawParsed === null || Array.isArray(rawParsed)) {
-    throw new Error("محتوای Service Account باید یک آبجکت معتبر JSON باشد");
-  }
-  return rawParsed as Record<string, unknown>;
-}
-
-function IntegrationDialog({
+export function IntegrationDialog({
   site,
   onClose,
   onSaved,
@@ -308,14 +305,35 @@ function IntegrationDialog({
 
   const [gscUri, setGscUri] = useState(`https://${site.domain}/`);
   const [gscJson, setGscJson] = useState("");
+  const [gscNotice, setGscNotice] = useState<string | null>(null);
 
   const [busy, setBusy] = useState(false);
   const [msg, setMsg] = useState<string | null>(null);
+
+  const validateGscLocally = () => {
+    setMsg(null);
+    setGscNotice(null);
+    try {
+      const result = parseAndValidateServiceAccountJson(gscJson);
+      setGscNotice(
+        result.recoveredMultilinePem
+          ? "ساختار Service Account JSON معتبر است و شکستگی خط‌های خام داخل private_key به‌صورت امن نرمال‌سازی شد."
+          : "ساختار Service Account JSON معتبر است و آماده ارسال به سرور می‌باشد.",
+      );
+    } catch (err) {
+      setMsg(
+        err instanceof GscJsonError
+          ? err.message
+          : "ساختار JSON نامعتبر است. لطفاً محتوای فایل Service Account را بررسی کنید.",
+      );
+    }
+  };
 
   const saveWp = async (e: React.FormEvent) => {
     e.preventDefault();
     setBusy(true);
     setMsg(null);
+    setGscNotice(null);
     try {
       const res = await icpeClient.configureWordPress(site.siteId, {
         base_url: wpUrl.trim(),
@@ -338,25 +356,37 @@ function IntegrationDialog({
 
   const saveGsc = async (e: React.FormEvent) => {
     e.preventDefault();
-    setBusy(true);
     setMsg(null);
-    try {
-      let parsed: Record<string, unknown> | undefined;
-      if (gscJson.trim()) {
-        parsed = parseServiceAccountJson(gscJson);
+    setGscNotice(null);
+
+    let parsed: Record<string, unknown> | undefined;
+    if (gscJson.trim()) {
+      try {
+        parsed = parseAndValidateServiceAccountJson(gscJson).data;
+      } catch (err) {
+        setMsg(
+          err instanceof GscJsonError
+            ? err.message
+            : "ساختار JSON نامعتبر است. لطفاً محتوای فایل Service Account را بررسی کنید.",
+        );
+        return;
       }
+    }
+
+    setBusy(true);
+    try {
       const res = await icpeClient.configureGsc(site.siteId, {
         property_uri: gscUri.trim(),
         ...(parsed ? { service_account_json: parsed } : {}),
       });
-      setGscJson("");
       if (res.status === "connected") {
+        setGscJson("");
         await onSaved();
       } else {
-        setMsg(res.last_error ?? "اتصال Search Console برقرار نشد");
+        setMsg(formatGscBackendError(res.last_error));
       }
     } catch (err) {
-      setMsg(err instanceof Error ? err.message : "JSON نامعتبر یا خطا در ثبت GSC");
+      setMsg(formatGscBackendError(err instanceof Error ? err.message : null));
     } finally {
       setBusy(false);
     }
@@ -371,7 +401,14 @@ function IntegrationDialog({
             اطلاعات احراز هویت مستقیماً به FastAPI ارسال و رمزنگاری می‌شوند.
           </DialogDescription>
         </DialogHeader>
-        <Tabs defaultValue="wp" dir="rtl">
+        <Tabs
+          defaultValue="wp"
+          dir="rtl"
+          onValueChange={() => {
+            setMsg(null);
+            setGscNotice(null);
+          }}
+        >
           <TabsList className="grid w-full grid-cols-2">
             <TabsTrigger value="wp">WordPress + Rank Math</TabsTrigger>
             <TabsTrigger value="gsc">Google Search Console</TabsTrigger>
@@ -427,8 +464,9 @@ function IntegrationDialog({
           <TabsContent value="gsc" className="pt-3">
             <form onSubmit={saveGsc} className="space-y-3">
               <div className="space-y-1">
-                <Label>Property URI</Label>
+                <Label htmlFor="gsc-property-uri">Property URI</Label>
                 <Input
+                  id="gsc-property-uri"
                   dir="ltr"
                   value={gscUri}
                   onChange={(e) => setGscUri(e.target.value)}
@@ -437,17 +475,41 @@ function IntegrationDialog({
                 />
               </div>
               <div className="space-y-1">
-                <Label>Service Account JSON (اختیاری در به‌روزرسانی)</Label>
+                <Label htmlFor="gsc-service-account-json">
+                  Service Account JSON (اختیاری در به‌روزرسانی)
+                </Label>
                 <Textarea
+                  id="gsc-service-account-json"
                   dir="ltr"
                   rows={5}
                   value={gscJson}
-                  onChange={(e) => setGscJson(e.target.value)}
+                  onChange={(e) => {
+                    setGscJson(e.target.value);
+                    setGscNotice(null);
+                    setMsg(null);
+                  }}
                   placeholder='{"type":"service_account",...}'
                 />
               </div>
-              {msg && <p className="text-xs text-destructive">{msg}</p>}
-              <DialogFooter>
+              {gscNotice && (
+                <p className="text-xs text-emerald-700 dark:text-emerald-400" role="status">
+                  {gscNotice}
+                </p>
+              )}
+              {msg && (
+                <p className="text-xs text-destructive" role="alert">
+                  {msg}
+                </p>
+              )}
+              <DialogFooter className="gap-2">
+                <Button
+                  type="button"
+                  variant="outline"
+                  disabled={busy || !gscJson.trim()}
+                  onClick={validateGscLocally}
+                >
+                  اعتبارسنجی JSON
+                </Button>
                 <Button type="submit" disabled={busy}>
                   {busy ? "در حال بررسی…" : "تست و ذخیره اتصال GSC"}
                 </Button>
