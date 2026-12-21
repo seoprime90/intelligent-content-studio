@@ -106,9 +106,9 @@ docker compose -p icpe-plesk -f docker-compose.plesk.yml --env-file .env up -d -
 
 ---
 
-## 5. ICPE MinIO Volume Restore (Isolated Fresh Volume — No `rm -rf`)
+## 5. ICPE MinIO Volume Restore (Fresh Volume Created in This Run — No `rm -rf`)
 
-**Never** silently wipe an existing volume with `rm -rf`, and **never** extract directly into the production volume `icpe-plesk_icpe_plesk_minio_data` or any volume labeled `com.docker.compose.project=icpe-plesk`. Checking only that a volume is empty or outside `/var/lib/minio` is **not** sufficient. Restore **only** into a freshly created, independently labeled volume matching a unique `DRILL_ID` (preserving all production volumes untouched until explicit Product Owner cutover approval).
+**Never** silently wipe an existing volume with `rm -rf`, **never** reuse a pre-existing volume (even if it already carries a matching `icpe.restore_drill_id` label), and **never** extract directly into `icpe-plesk_icpe_plesk_minio_data` or any volume labeled `com.docker.compose.project=icpe-plesk`. This script refuses any pre-existing volume, creates the target volume itself during the drill, verifies `Driver`, `Options` (no bind mounts), `Labels`, `Mountpoint`, and zero container attachments, and only then extracts the verified archive.
 
 ```bash
 set -euo pipefail
@@ -129,27 +129,43 @@ case "$RESTORE_TARGET_VOL" in
     ;;
 esac
 
-# 2. Fail-closed Docker label & isolation checks
+# 2. Refuse reuse: target volume MUST NOT already exist (even with matching drill label)
+if docker volume inspect "$RESTORE_TARGET_VOL" >/dev/null 2>&1; then
+  echo "ABORT: target volume already exists; refusing to reuse: $RESTORE_TARGET_VOL" >&2
+  exit 1
+fi
+
+# 3. Verify archive integrity BEFORE creating the volume
+test -s "$MINIO_BACKUP"
+sha256sum -c "$MINIO_SHA"
+tar -tzf "$MINIO_BACKUP" >/dev/null
+
+# 4. Create fresh isolated volume in THIS run
+CREATED_NAME="$(docker volume create --driver local --label "icpe.restore_drill_id=${DRILL_ID}" "$RESTORE_TARGET_VOL")"
+[[ "$CREATED_NAME" == "$RESTORE_TARGET_VOL" ]] || { echo "ABORT: unexpected created volume name: $CREATED_NAME" >&2; exit 1; }
+
+# 5. Inspect created volume: label, driver, options (no bind mounts), mountpoint, attachments
 TARGET_PROJECT="$(docker volume inspect --format '{{index .Labels "com.docker.compose.project"}}' "$RESTORE_TARGET_VOL")"
 TARGET_DRILL_LABEL="$(docker volume inspect --format '{{index .Labels "icpe.restore_drill_id"}}' "$RESTORE_TARGET_VOL")"
+TARGET_DRIVER="$(docker volume inspect --format '{{.Driver}}' "$RESTORE_TARGET_VOL")"
+TARGET_OPTIONS="$(docker volume inspect --format '{{.Options}}' "$RESTORE_TARGET_VOL")"
 TARGET_MOUNT="$(docker volume inspect --format '{{.Mountpoint}}' "$RESTORE_TARGET_VOL")"
+ATTACHED_CONTAINERS="$(docker ps -a --filter "volume=${RESTORE_TARGET_VOL}" --format '{{.ID}}')"
 
 [[ "$TARGET_PROJECT" != "icpe-plesk" ]] || { echo "ABORT: target volume belongs to production project icpe-plesk" >&2; exit 1; }
 [[ "$TARGET_DRILL_LABEL" == "$DRILL_ID" ]] || { echo "ABORT: target volume missing matching icpe.restore_drill_id=${DRILL_ID} label" >&2; exit 1; }
+[[ "$TARGET_DRIVER" == "local" ]] || { echo "ABORT: unexpected volume driver: $TARGET_DRIVER" >&2; exit 1; }
+[[ -z "$TARGET_OPTIONS" || "$TARGET_OPTIONS" == "<no value>" || "$TARGET_OPTIONS" == "map[]" ]] || { echo "ABORT: unexpected volume driver options/bind mount: $TARGET_OPTIONS" >&2; exit 1; }
+[[ -z "$ATTACHED_CONTAINERS" ]] || { echo "ABORT: target volume is already attached to container(s): $ATTACHED_CONTAINERS" >&2; exit 1; }
 [[ -n "$TARGET_MOUNT" ]] || { echo "ABORT: empty target mountpoint" >&2; exit 1; }
 [[ "$TARGET_MOUNT" != "/var/lib/minio"* ]] || { echo "ABORT: refusing host MinIO path" >&2; exit 1; }
 [[ "$TARGET_MOUNT" != *"icpe-plesk_icpe_plesk_"* ]] || { echo "ABORT: refusing production volume mountpoint" >&2; exit 1; }
 [[ -d "$TARGET_MOUNT" ]] || { echo "ABORT: target mountpoint missing: $TARGET_MOUNT" >&2; exit 1; }
 [[ -z "$(ls -A "$TARGET_MOUNT")" ]] || { echo "ABORT: target volume is NOT empty; refusing to overwrite" >&2; exit 1; }
 
-# 3. Verify archive integrity before extracting
-test -s "$MINIO_BACKUP"
-sha256sum -c "$MINIO_SHA"
-tar -tzf "$MINIO_BACKUP" >/dev/null
-
-# 4. Extract using host GNU tar preserving numeric UID/GID, permissions, timestamps, xattrs & ACLs (no alpine:3.21)
+# 6. Extract using host GNU tar preserving numeric UID/GID, permissions, timestamps, xattrs & ACLs (no alpine:3.21)
 tar --numeric-owner -p --xattrs --acls -C "$TARGET_MOUNT" -xzf "$MINIO_BACKUP"
-echo "MINIO_RESTORE_INTO_ISOLATED_VOLUME_OK: $RESTORE_TARGET_VOL"
+echo "MINIO_RESTORE_INTO_FRESH_VOLUME_OK: $RESTORE_TARGET_VOL"
 ```
 
 After verifying object integrity in the isolated restored volume (and obtaining explicit Product Owner approval for production cutover), switch the stack's MinIO volume binding to the verified volume and restart `minio`, `api`, `worker-media-process`, and `worker-media-retention`. See [Production Deployment §3.5](production-deployment.md#35-isolated-restore-drill-separate-from-production-recovery) for isolated drill steps.

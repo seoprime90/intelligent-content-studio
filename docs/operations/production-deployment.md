@@ -337,18 +337,98 @@ echo "MINIO_QUIESCENT_ARCHIVE_OK: $MINIO_FINAL"
 
 ### 3.5 Isolated Restore Drill (Separate from Production Recovery)
 
-Never run restore drills against `icpe_prod`, the production `postgres` container, or any volume belonging to Compose project `icpe-plesk`. **Do not assume `icpe_migrator` has `CREATE DATABASE` privilege**, and **never create or drop drill databases inside the production PostgreSQL instance**. Every restore drill must use a unique `DRILL_ID`, **freshly created independent** volumes, and **disposable test credentials**, and must clean up **only** the drill-created resources afterwards:
+Never run restore drills against `icpe_prod`, the production `postgres` container, or any volume/network belonging to Compose project `icpe-plesk`. **Do not assume `icpe_migrator` has `CREATE DATABASE` privilege**, and **never create or drop drill databases inside the production PostgreSQL instance**.
 
-- **PostgreSQL drill (independent disposable instance — never Production):**
-  1. Generate a unique `DRILL_ID` (e.g. `20261221t090000z`).
-  2. Create a fresh disposable volume `icpe_pg_drill_${DRILL_ID}` labeled `icpe.restore_drill_id=${DRILL_ID}` (with **no** `com.docker.compose.project=icpe-plesk` label).
-  3. Start an **isolated** PostgreSQL 17 container (`--network none`, dedicated disposable `POSTGRES_PASSWORD` generated for the drill, **never** reusing production credentials or connecting to the `icpe-plesk` network/container).
-  4. Restore `$PG_FINAL` into the disposable instance using `pg_restore --no-owner --exit-on-error`, run read-only `SELECT COUNT(*)` checks on core tables, then stop/remove **only** the disposable container and `icpe_pg_drill_${DRILL_ID}`.
-- **MinIO drill (independent disposable volume — never Production):**
-  1. Create a fresh empty volume labeled with the unique drill ID:
-     `docker volume create --label "icpe.restore_drill_id=${DRILL_ID}" "icpe_minio_restore_${DRILL_ID}"`
-  2. Run the fail-closed extraction procedure in [Rollback Procedure §5](rollback-procedure.md#5-icpe-minio-volume-restore-isolated-fresh-volume--no-rm--rf), which rejects `icpe-plesk_icpe_plesk_minio_data`, any volume with `com.docker.compose.project=icpe-plesk`, any volume missing the matching `icpe.restore_drill_id` label, any `/var/lib/minio*` path, and any non-empty target.
-  3. Verify expected file/object counts, then remove **only** `icpe_minio_restore_${DRILL_ID}`.
+#### PostgreSQL Isolated Restore Drill (Disposable Container & Volume)
+
+Uses a newly created Docker volume (`icpe_pg_drill_${DRILL_ID}`), a disposable `postgres:17-alpine` container on `--network none` with throwaway credentials, never touches `docker compose` or `icpe-plesk`, and cleans up **only** the drill container and volume created by this run:
+
+```bash
+set -euo pipefail
+umask 077
+
+PG_BACKUP="${PG_BACKUP:?Set PG_BACKUP to verified /var/backups/icpe-plesk/icpe_prod_<TS>.dump}"
+PG_SHA="${PG_BACKUP}.sha256"
+DRILL_ID="${DRILL_ID:?Set unique DRILL_ID for this isolated PG restore drill}"
+
+[[ "$DRILL_ID" =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]{7,63}$ ]] || { echo "ABORT: invalid DRILL_ID format" >&2; exit 1; }
+DRILL_VOL="icpe_pg_drill_${DRILL_ID}"
+DRILL_CONTAINER="icpe_pg_drill_db_${DRILL_ID}"
+
+# 1. Verify backup integrity before creating any drill resource
+test -s "$PG_BACKUP"
+sha256sum -c "$PG_SHA" >/dev/null
+
+# 2. Refuse reuse of any existing drill volume or container
+if docker volume inspect "$DRILL_VOL" >/dev/null 2>&1; then
+  echo "ABORT: drill volume already exists: $DRILL_VOL" >&2
+  exit 1
+fi
+if docker container inspect "$DRILL_CONTAINER" >/dev/null 2>&1; then
+  echo "ABORT: drill container already exists: $DRILL_CONTAINER" >&2
+  exit 1
+fi
+
+CREATED_VOL=0
+CREATED_CONTAINER=0
+IN_CLEANUP=0
+cleanup_drill() {
+  local rc=$?
+  if [[ "$IN_CLEANUP" -eq 1 ]]; then exit "$rc"; fi
+  IN_CLEANUP=1
+  trap - EXIT INT TERM
+  [[ "$CREATED_CONTAINER" -eq 1 ]] && docker rm -f "$DRILL_CONTAINER" >/dev/null 2>&1 || true
+  [[ "$CREATED_VOL" -eq 1 ]] && docker volume rm "$DRILL_VOL" >/dev/null 2>&1 || true
+  exit "$rc"
+}
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap cleanup_drill EXIT
+
+# 3. Create fresh isolated volume & verify driver/options/labels
+docker volume create --driver local --label "icpe.restore_drill_id=${DRILL_ID}" "$DRILL_VOL" >/dev/null
+CREATED_VOL=1
+
+VOL_PROJECT="$(docker volume inspect --format '{{index .Labels "com.docker.compose.project"}}' "$DRILL_VOL")"
+VOL_DRIVER="$(docker volume inspect --format '{{.Driver}}' "$DRILL_VOL")"
+VOL_OPTIONS="$(docker volume inspect --format '{{.Options}}' "$DRILL_VOL")"
+[[ "$VOL_PROJECT" != "icpe-plesk" ]] || { echo "ABORT: drill volume belongs to icpe-plesk" >&2; exit 1; }
+[[ "$VOL_DRIVER" == "local" ]] || { echo "ABORT: unexpected drill volume driver: $VOL_DRIVER" >&2; exit 1; }
+[[ -z "$VOL_OPTIONS" || "$VOL_OPTIONS" == "<no value>" || "$VOL_OPTIONS" == "map[]" ]] || { echo "ABORT: unexpected drill volume options: $VOL_OPTIONS" >&2; exit 1; }
+
+# 4. Start disposable PostgreSQL 17 instance with --network none & throwaway credentials
+DRILL_PG_PW="$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+docker run -d --name "$DRILL_CONTAINER" --network none \
+  --label "icpe.restore_drill_id=${DRILL_ID}" \
+  -e POSTGRES_USER=drill_admin \
+  -e POSTGRES_PASSWORD="$DRILL_PG_PW" \
+  -e POSTGRES_DB=drill_restore \
+  -v "${DRILL_VOL}:/var/lib/postgresql/data" \
+  postgres:17-alpine >/dev/null
+CREATED_CONTAINER=1
+
+# 5. Wait for disposable PostgreSQL readiness (never connects to Production)
+for i in $(seq 1 30); do
+  if docker exec "$DRILL_CONTAINER" pg_isready -U drill_admin -d drill_restore >/dev/null 2>&1; then
+    break
+  fi
+  sleep 1
+done
+docker exec "$DRILL_CONTAINER" pg_isready -U drill_admin -d drill_restore >/dev/null
+
+# 6. Restore archive and verify row counts strictly inside the disposable container
+docker exec -i "$DRILL_CONTAINER" pg_restore -U drill_admin -d drill_restore --no-owner --exit-on-error < "$PG_BACKUP"
+docker exec "$DRILL_CONTAINER" psql -U drill_admin -d drill_restore -Atc \
+  "SELECT 'tenants', COUNT(*) FROM tenants UNION ALL SELECT 'users', COUNT(*) FROM users;"
+echo "PG_ISOLATED_DRILL_OK: $DRILL_ID"
+```
+
+*(Note: line `POSTGRES_PASSWORD="$DRILL_PG_PW"` uses the disposable variable generated in-memory — never `.env` or production credentials. Automated tests validate this script with mocked `docker` commands; live execution against an isolated disposable container has not yet been performed.)*
+
+#### MinIO Isolated Restore Drill
+
+Use the fail-closed script in [Rollback Procedure §5](rollback-procedure.md#5-icpe-minio-volume-restore-fresh-volume-created-in-this-run--no-rm--rf), which creates `icpe_minio_restore_${DRILL_ID}` itself during the run (aborting if it already exists), verifies `Driver`, `Options` (no bind mounts), `Labels`, `Mountpoint`, and zero container attachments, extracts the verified archive, and leaves all production volumes untouched. After verifying file/object counts, remove **only** `icpe_minio_restore_${DRILL_ID}`.
+
 - **Production recovery** is documented separately in [Rollback Procedure](rollback-procedure.md) and requires explicit Product Owner approval.
 
 ---
