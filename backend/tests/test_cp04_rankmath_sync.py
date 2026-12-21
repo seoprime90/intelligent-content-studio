@@ -1388,7 +1388,6 @@ async def test_rankmath_zero_verifiable_fields_and_http_write_failure_fail_close
             assert res_http.error_code == "rankmath_http_500"
 
 
-
 @pytest.mark.asyncio
 async def test_rankmath_schema_lookup_suppressed_http_error_is_logged_without_exception_text(
     caplog: pytest.LogCaptureFixture,
