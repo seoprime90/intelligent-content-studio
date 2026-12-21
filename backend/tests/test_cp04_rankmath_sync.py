@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import uuid
 from typing import Literal
 
@@ -1385,3 +1386,29 @@ async def test_rankmath_zero_verifiable_fields_and_http_write_failure_fail_close
             assert res_http.ok is False
             assert res_http.verified is False
             assert res_http.error_code == "rankmath_http_500"
+
+
+@pytest.mark.asyncio
+async def test_rankmath_schema_lookup_suppressed_http_error_is_logged_without_exception_text(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A swallowed OPTIONS failure must remain observable without logging remote error details."""
+    with respx.mock(assert_all_called=False) as mock:
+        mock.request("OPTIONS", "https://wp-rm.example/wp-json/wp/v2/posts").mock(
+            side_effect=httpx.ConnectError("synthetic-sensitive-transport-detail")
+        )
+        async with httpx.AsyncClient() as client:
+            adapter = RankMathAdapter(
+                base_url="https://wp-rm.example",
+                username="synthetic-user",
+                app_password="synthetic-password",
+                client=client,
+            )
+            with caplog.at_level(logging.WARNING, logger="icpe.integrations.rankmath"):
+                result = await adapter._fetch_exposed_rest_meta_keys(client)
+
+    assert result is None
+    assert "schema lookup request failed" in caplog.text
+    assert "ConnectError" in caplog.text
+    assert "synthetic-sensitive-transport-detail" not in caplog.text
+    assert "synthetic-password" not in caplog.text

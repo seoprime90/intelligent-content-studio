@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any, Literal
@@ -10,6 +11,8 @@ import httpx
 
 from icpe.config import get_settings
 from icpe.security.network import SSRFError, build_ssrf_safe_async_client
+
+logger = logging.getLogger(__name__)
 
 APPROVED_RANKMATH_KEYS: tuple[str, ...] = (
     "rank_math_title",
@@ -424,6 +427,7 @@ class RankMathAdapter:
                 message=msg,
             )
         except (SSRFError, httpx.HTTPError, ValueError) as exc:
+            logger.warning("Rank Math sync failed (error_type=%s)", type(exc).__name__)
             return RankMathSyncResult(
                 ok=False,
                 verified=False,
@@ -440,21 +444,34 @@ class RankMathAdapter:
         """Inspect `OPTIONS /wp/v2/posts` schema to learn which `meta` keys are REST-readable."""
         try:
             opt_resp = await client.request("OPTIONS", f"{self.base_url}/wp-json/wp/v2/posts")
-        except (httpx.HTTPError, ValueError):
+        except (httpx.HTTPError, ValueError) as exc:
+            logger.warning(
+                "Rank Math REST meta schema lookup request failed (error_type=%s)",
+                type(exc).__name__,
+            )
             return None
         if opt_resp.status_code != 200:
+            logger.warning(
+                "Rank Math REST meta schema lookup returned HTTP %s", opt_resp.status_code
+            )
             return None
         try:
             opt_payload = opt_resp.json()
-        except ValueError:
+        except ValueError as exc:
+            logger.warning(
+                "Rank Math REST meta schema lookup returned invalid JSON (error_type=%s)",
+                type(exc).__name__,
+            )
             return None
         if not isinstance(opt_payload, dict):
+            logger.warning("Rank Math REST meta schema lookup returned a non-object payload")
             return None
         schema = opt_payload.get("schema")
         props = schema.get("properties") if isinstance(schema, dict) else None
         meta_schema = props.get("meta") if isinstance(props, dict) else None
         meta_props = meta_schema.get("properties") if isinstance(meta_schema, dict) else None
         if not isinstance(meta_props, dict) or not meta_props:
+            logger.warning("Rank Math REST meta schema is unavailable or exposes no meta keys")
             return None
         return {str(k) for k in meta_props}
 
