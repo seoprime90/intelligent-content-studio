@@ -181,6 +181,8 @@ tar --numeric-owner -p --xattrs --acls -C "$TARGET_MOUNT" -xzf "$MINIO_BACKUP"
 echo "MINIO_RESTORE_INTO_FRESH_VOLUME_OK: $RESTORE_TARGET_VOL (nonce=$RUN_NONCE)"
 ```
 
+> **Failure behavior:** If any post-create check or `tar` extraction fails, this script exits non-zero and **intentionally retains** `$RESTORE_TARGET_VOL` for manual inspection rather than silently deleting a potentially contested volume. Remove it only after verifying its `icpe.restore_run_nonce` label matches the failed run.
+
 After verifying object integrity in the isolated restored volume (and obtaining explicit Product Owner approval for production cutover), switch the stack's MinIO volume binding to the verified volume and restart `minio`, `api`, `worker-media-process`, and `worker-media-retention`. See [Production Deployment §3.5](production-deployment.md#35-isolated-restore-drill-separate-from-production-recovery) for isolated drill steps.
 
 ---

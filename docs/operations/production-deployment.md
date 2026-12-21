@@ -464,7 +464,7 @@ echo "PG_ISOLATED_DRILL_OK: $DRILL_ID (nonce=$RUN_NONCE)"
 
 #### MinIO Isolated Restore Drill
 
-Use the fail-closed script in [Rollback Procedure §5](rollback-procedure.md#5-icpe-minio-volume-restore-fresh-volume-created-in-this-run--no-rm--rf), which creates `icpe_minio_restore_${DRILL_ID}` itself during the run (aborting if it already exists), verifies `Driver`, `Options` (no bind mounts), `Labels`, `Mountpoint`, and zero container attachments, extracts the verified archive, and leaves all production volumes untouched. After verifying file/object counts, remove **only** `icpe_minio_restore_${DRILL_ID}`.
+Use the fail-closed script in [Rollback Procedure §5](rollback-procedure.md#5-icpe-minio-volume-restore-nonce-isolated-fresh-volume--no-rm--rf), which creates `icpe_minio_restore_${DRILL_ID}-${RUN_NONCE}` itself during the run (aborting if it already exists), verifies `Driver`, `Options` (no bind mounts), `Labels` (including `icpe.restore_run_nonce`), `Mountpoint`, and zero container attachments, extracts the verified archive, and leaves all production volumes untouched. After verifying file/object counts, remove **only** `icpe_minio_restore_${DRILL_ID}-${RUN_NONCE}` (after confirming its `icpe.restore_run_nonce` label matches the drill run).
 
 - **Production recovery** is documented separately in [Rollback Procedure](rollback-procedure.md) and requires explicit Product Owner approval.
 
