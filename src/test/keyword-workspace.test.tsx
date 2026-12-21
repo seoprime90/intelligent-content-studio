@@ -6,7 +6,7 @@ import { AuthContext } from "@/features/auth/AuthContext";
 import type { AuthContextValue } from "@/features/auth/authTypes";
 import * as demoPolicyModule from "@/features/auth/demoPolicy";
 import { SiteProvider } from "@/features/keywords/SiteContext";
-import { KeywordDashboard } from "@/features/keywords/KeywordDashboard";
+import { KeywordDashboard, summarizeSyncJob } from "@/features/keywords/KeywordDashboard";
 import { ConnectionIndicators } from "@/features/keywords/ConnectionIndicators";
 import { parseServiceAccountJson } from "@/features/keywords/SitesPage";
 import { KiDataProvider } from "@/features/keywords/ki/KiDataContext";
@@ -501,5 +501,198 @@ describe("KI-01 Live Keyword Workspace", () => {
     expect(() => parseServiceAccountJson("null")).toThrow();
     expect(() => parseServiceAccountJson("123")).toThrow();
     expect(() => parseServiceAccountJson(JSON.stringify('"plain-string"'))).toThrow();
+  });
+
+  it("never shows false success for failed, partial, or empty SyncJob results returned with HTTP 201", async () => {
+    vi.spyOn(hydratedModule, "useHydrated").mockReturnValue(true);
+    vi.spyOn(demoPolicyModule, "isDemoModeAllowed").mockReturnValue(false);
+
+    vi.spyOn(icpeClient, "health").mockResolvedValue({
+      status: "ok",
+      database: "ok",
+      redis: "ok",
+      nine_router_configured: false,
+    });
+    const listSitesSpy = vi.spyOn(icpeClient, "listSites").mockResolvedValue([
+      {
+        siteId: "site-sync-1",
+        tenantId: "ten-1",
+        name: "سایت تست همگام‌سازی",
+        domain: "sync.example",
+        status: "active",
+        connections: {
+          wordpress: "demo_connected",
+          rankmath: "demo_connected",
+          gsc: "demo_connected",
+        },
+        lastSyncAt: null,
+      },
+    ]);
+    vi.spyOn(icpeClient, "getSiteDashboard").mockResolvedValue({
+      kpis: {
+        indexed_pages: 0,
+        keywords: 0,
+        clusters: 0,
+        content_opportunities: 0,
+        update_opportunities: 0,
+        cannibalization_issues: 0,
+      },
+      trend: [],
+      recentSyncs: [
+        {
+          id: "job-prev-1",
+          siteId: "site-sync-1",
+          tenantId: "ten-1",
+          jobType: "full_sync",
+          status: "failed",
+          periodStart: "2026-11-23",
+          periodEnd: "2026-12-21",
+          triggeredBy: "admin",
+          itemsDiscovered: 0,
+          itemsUpserted: 0,
+          errorMessage: "wordpress: HTTP 500",
+          startedAt: "2026-12-21T10:00:00Z",
+          finishedAt: "2026-12-21T10:00:05Z",
+          createdAt: "2026-12-21T10:00:00Z",
+          history: [],
+        },
+      ],
+      topOpportunities: [],
+    });
+
+    const triggerSpy = vi.spyOn(icpeClient, "triggerSync").mockResolvedValueOnce({
+      id: "job-fail-1",
+      siteId: "site-sync-1",
+      tenantId: "ten-1",
+      jobType: "full_sync",
+      status: "failed",
+      periodStart: "2026-11-23",
+      periodEnd: "2026-12-21",
+      triggeredBy: "admin",
+      itemsDiscovered: 0,
+      itemsUpserted: 0,
+      errorMessage: "wordpress: HTTP 500; gsc: HTTP 503",
+      startedAt: "2026-12-21T10:05:00Z",
+      finishedAt: "2026-12-21T10:05:05Z",
+      createdAt: "2026-12-21T10:05:00Z",
+      history: [
+        {
+          id: "h-1",
+          provider: "wordpress",
+          action: "fetch_content",
+          status: "error",
+          recordsRead: 0,
+          recordsWritten: 0,
+          details: { error: "WordPress HTTP 500" },
+          recordedAt: "2026-12-21T10:05:02Z",
+        },
+      ],
+    });
+
+    const { container } = renderWorkspace(<KeywordDashboard />);
+    await flushUi(10);
+    // Recent sync error is visible
+    expect(container.textContent).toContain("wordpress: HTTP 500");
+    expect(container.textContent).toContain("ناموفق");
+
+    const syncBtn = Array.from(container.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("همگام‌سازی سایت"),
+    );
+    expect(syncBtn).toBeTruthy();
+
+    await act(async () => {
+      syncBtn!.click();
+    });
+    await flushUi(8);
+
+    expect(triggerSpy).toHaveBeenCalledWith("site-sync-1", "full_sync");
+    expect(listSitesSpy.mock.calls.length).toBeGreaterThanOrEqual(2);
+    expect(container.textContent).not.toContain("همگام‌سازی با موفقیت کامل شد");
+    expect(container.textContent).toContain("همگام‌سازی ناموفق بود");
+    expect(container.textContent).toContain("WordPress HTTP 500");
+
+    const partialRes = summarizeSyncJob({
+      id: "j-p",
+      siteId: "s",
+      tenantId: "t",
+      jobType: "full_sync",
+      status: "partial",
+      periodStart: null,
+      periodEnd: null,
+      triggeredBy: "u",
+      itemsDiscovered: 10,
+      itemsUpserted: 10,
+      errorMessage: "wordpress: HTTP 500",
+      startedAt: null,
+      finishedAt: null,
+      createdAt: "2026-12-21T10:00:00Z",
+      history: [
+        {
+          id: "h-wp",
+          provider: "wordpress",
+          action: "fetch_content",
+          status: "error",
+          recordsRead: 0,
+          recordsWritten: 0,
+          details: { error: "HTTP 500" },
+          recordedAt: "2026-12-21T10:00:00Z",
+        },
+        {
+          id: "h-gsc",
+          provider: "gsc",
+          action: "fetch_performance",
+          status: "success",
+          recordsRead: 10,
+          recordsWritten: 10,
+          details: {},
+          recordedAt: "2026-12-21T10:00:01Z",
+        },
+      ],
+    });
+    expect(partialRes.state).toBe("partial");
+    expect(partialRes.tone).toBe("warning");
+    expect(partialRes.message).toContain("Google Search Console");
+    expect(partialRes.message).toContain("HTTP 500");
+
+    const emptyRes = summarizeSyncJob({
+      id: "j-e",
+      siteId: "s",
+      tenantId: "t",
+      jobType: "full_sync",
+      status: "completed",
+      periodStart: null,
+      periodEnd: null,
+      triggeredBy: "u",
+      itemsDiscovered: 0,
+      itemsUpserted: 0,
+      errorMessage: null,
+      startedAt: null,
+      finishedAt: null,
+      createdAt: "2026-12-21T10:00:00Z",
+      history: [],
+    });
+    expect(emptyRes.state).toBe("empty");
+    expect(emptyRes.tone).toBe("warning");
+
+    const okRes = summarizeSyncJob({
+      id: "j-ok",
+      siteId: "s",
+      tenantId: "t",
+      jobType: "full_sync",
+      status: "completed",
+      periodStart: null,
+      periodEnd: null,
+      triggeredBy: "u",
+      itemsDiscovered: 5,
+      itemsUpserted: 5,
+      errorMessage: null,
+      startedAt: null,
+      finishedAt: null,
+      createdAt: "2026-12-21T10:00:00Z",
+      history: [],
+    });
+    expect(okRes.state).toBe("done");
+    expect(okRes.tone).toBe("success");
+    expect(okRes.message).toContain("همگام‌سازی با موفقیت کامل شد");
   });
 });

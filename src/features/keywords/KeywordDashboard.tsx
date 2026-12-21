@@ -38,7 +38,7 @@ import {
 import { icpeClient } from "@/lib/api/icpeClient";
 import { DEMO_SITE_DASHBOARDS } from "@/mocks/keywordSites";
 import { faDate, faNumber } from "@/lib/format";
-import type { KeywordKpiKey, SiteOpportunity, SiteTrendPoint } from "@/types/domain";
+import type { KeywordKpiKey, SiteOpportunity, SiteTrendPoint, SyncJobRecord } from "@/types/domain";
 import { SiteHydrationGate, useSites } from "./SiteContext";
 import { SiteSelector } from "./SiteSelector";
 import { ConnectionIndicators } from "./ConnectionIndicators";
@@ -88,6 +88,96 @@ const IMPACT = {
   low: { label: "اثر کم", tone: "neutral" },
 } as const;
 
+const PROVIDER_LABELS: Record<string, string> = {
+  wordpress: "WordPress",
+  gsc: "Google Search Console",
+  rankmath: "Rank Math",
+  sync: "همگام‌سازی",
+};
+
+const SYNC_STATUS_META: Record<
+  string,
+  { label: string; tone: "success" | "warning" | "danger" | "info" | "neutral" }
+> = {
+  completed: { label: "تکمیل‌شده", tone: "success" },
+  partial: { label: "تکمیل ناقص", tone: "warning" },
+  failed: { label: "ناموفق", tone: "danger" },
+  running: { label: "در حال اجرا", tone: "info" },
+  queued: { label: "در صف", tone: "neutral" },
+};
+
+export type SyncOutcomeState =
+  | { state: "running" }
+  | { state: "done"; message: string; tone: "success" }
+  | { state: "empty"; message: string; tone: "warning" }
+  | { state: "partial"; message: string; tone: "warning" }
+  | { state: "error"; message: string; tone: "danger" };
+
+function formatProviderErrorSummary(job: SyncJobRecord): string {
+  const errorEntries = (job.history ?? []).filter((h) => h.status === "error");
+  if (errorEntries.length > 0) {
+    return errorEntries
+      .map((h) => {
+        const label = PROVIDER_LABELS[h.provider] ?? h.provider;
+        const detailErr = typeof h.details?.["error"] === "string" ? h.details["error"].trim() : "";
+        return detailErr ? `${label}: ${detailErr}` : `${label}: خطا در همگام‌سازی`;
+      })
+      .join(" | ");
+  }
+  return job.errorMessage?.trim() || "همگام‌سازی بدون جزئیات تکمیلی ناموفق بود.";
+}
+
+export function summarizeSyncJob(
+  job: SyncJobRecord,
+): Exclude<SyncOutcomeState, { state: "running" }> {
+  const history = job.history ?? [];
+  if (job.status === "failed") {
+    return {
+      state: "error",
+      tone: "danger",
+      message: `همگام‌سازی ناموفق بود — ${formatProviderErrorSummary(job)}`,
+    };
+  }
+  if (job.status === "partial") {
+    const okProviders = history
+      .filter((h) => h.status === "success")
+      .map((h) => PROVIDER_LABELS[h.provider] ?? h.provider);
+    const failedSummary = formatProviderErrorSummary(job);
+    const okText = okProviders.length > 0 ? `موفق: ${okProviders.join("، ")} — ` : "";
+    return {
+      state: "partial",
+      tone: "warning",
+      message: `همگام‌سازی به‌صورت ناقص انجام شد (${okText}${failedSummary})`,
+    };
+  }
+  if (job.itemsDiscovered === 0 && job.itemsUpserted === 0) {
+    const gscWarning = history.find(
+      (h) => h.provider === "gsc" && h.details?.["reason"] === "gsc_not_configured",
+    );
+    const wpWarning = history.find(
+      (h) => h.provider === "wordpress" && h.details?.["reason"] === "wordpress_not_configured",
+    );
+    if (gscWarning && wpWarning) {
+      return {
+        state: "empty",
+        tone: "warning",
+        message: "هیچ اتصال فعالی برای WordPress یا Search Console پیکربندی نشده است.",
+      };
+    }
+    return {
+      state: "empty",
+      tone: "warning",
+      message:
+        "همگام‌سازی انجام شد، اما هیچ رکوردی در بازه انتخاب‌شده دریافت نشد (پاسخ خالی از ارائه‌دهنده).",
+    };
+  }
+  return {
+    state: "done",
+    tone: "success",
+    message: `همگام‌سازی با موفقیت کامل شد (${faNumber(job.itemsUpserted)} مورد ذخیره شد)`,
+  };
+}
+
 export function KeywordDashboard() {
   return (
     <SiteHydrationGate>
@@ -108,9 +198,7 @@ function KeywordDashboardContent() {
   });
 
   const [kpiOpen, setKpiOpen] = useState<KeywordKpiKey | null>(null);
-  const [sync, setSync] = useState<{ siteId: string; state: "running" | "done" | "error" } | null>(
-    null,
-  );
+  const [sync, setSync] = useState<({ siteId: string } & SyncOutcomeState) | null>(null);
   const [analyzing, setAnalyzing] = useState(false);
   const [analysisStatus, setAnalysisStatus] = useState<{
     tone: "success" | "error";
@@ -126,19 +214,33 @@ function KeywordDashboardContent() {
 
     if (mode === "live") {
       try {
-        await icpeClient.triggerSync(id, "full_sync");
+        const job = await icpeClient.triggerSync(id, "full_sync");
         await refreshSites();
         await queryClient.invalidateQueries({ queryKey: ["icpe"] });
-        setSync({ siteId: id, state: "done" });
-      } catch {
-        setSync({ siteId: id, state: "error" });
+        const summary = summarizeSyncJob(job);
+        setSync({ siteId: id, ...summary });
+      } catch (err) {
+        setSync({
+          siteId: id,
+          state: "error",
+          tone: "danger",
+          message:
+            err instanceof Error && err.message
+              ? `خطا در همگام‌سازی با سرور: ${err.message}`
+              : "خطا در همگام‌سازی با سرور",
+        });
       }
       return;
     }
 
     timer.current = setTimeout(() => {
       markSynced(id, new Date().toISOString());
-      setSync({ siteId: id, state: "done" });
+      setSync({
+        siteId: id,
+        state: "done",
+        tone: "success",
+        message: "شبیه‌سازی کامل شد — هیچ داده واقعی دریافت نشد",
+      });
     }, 1200);
   };
 
@@ -178,7 +280,7 @@ function KeywordDashboardContent() {
     }
   };
 
-  const siteSync = sync && sync.siteId === activeSite?.siteId ? sync.state : null;
+  const siteSync = sync && sync.siteId === activeSite?.siteId ? sync : null;
 
   const kpis: Record<KeywordKpiKey, number> | null =
     mode === "live"
@@ -266,9 +368,9 @@ function KeywordDashboardContent() {
                   size="sm"
                   variant="outline"
                   onClick={() => void runSync()}
-                  disabled={siteSync === "running"}
+                  disabled={siteSync?.state === "running"}
                 >
-                  {siteSync === "running" ? (
+                  {siteSync?.state === "running" ? (
                     <Loader2 className="size-4 animate-spin" />
                   ) : (
                     <RefreshCw className="size-4" />
@@ -296,20 +398,13 @@ function KeywordDashboardContent() {
                 آخرین همگام‌سازی: {activeSite.lastSyncAt ? faDate(activeSite.lastSyncAt) : "هرگز"}
               </span>
               <span role="status" aria-live="polite">
-                {siteSync === "running" && (
+                {siteSync?.state === "running" && (
                   <StatusBadge tone="info">
                     {mode === "live" ? "در حال همگام‌سازی…" : "در حال شبیه‌سازی…"}
                   </StatusBadge>
                 )}
-                {siteSync === "done" && (
-                  <StatusBadge tone="success">
-                    {mode === "live"
-                      ? "همگام‌سازی با موفقیت کامل شد"
-                      : "شبیه‌سازی کامل شد — هیچ داده واقعی دریافت نشد"}
-                  </StatusBadge>
-                )}
-                {siteSync === "error" && (
-                  <StatusBadge tone="danger">خطا در همگام‌سازی با سرور</StatusBadge>
+                {siteSync && siteSync.state !== "running" && (
+                  <StatusBadge tone={siteSync.tone}>{siteSync.message}</StatusBadge>
                 )}
               </span>
             </div>
@@ -429,22 +524,35 @@ function KeywordDashboardContent() {
                       </p>
                     ) : (
                       <ul className="space-y-3">
-                        {liveDashQ.data!.recentSyncs.map((j) => (
-                          <li key={j.id} className="flex items-start justify-between gap-3">
-                            <div>
-                              <p className="text-sm font-medium">
-                                {j.jobType} ({faNumber(j.itemsUpserted)} مورد)
-                              </p>
-                              <p className="text-xs text-muted-foreground">{j.status}</p>
-                            </div>
-                            <time
-                              className="shrink-0 text-xs text-muted-foreground"
-                              dateTime={j.createdAt}
-                            >
-                              {faDate(j.createdAt)}
-                            </time>
-                          </li>
-                        ))}
+                        {liveDashQ.data!.recentSyncs.map((j) => {
+                          const meta = SYNC_STATUS_META[j.status] ?? {
+                            label: j.status,
+                            tone: "neutral" as const,
+                          };
+                          return (
+                            <li key={j.id} className="flex items-start justify-between gap-3">
+                              <div className="min-w-0 space-y-1">
+                                <div className="flex flex-wrap items-center gap-2">
+                                  <p className="text-sm font-medium">
+                                    {j.jobType} ({faNumber(j.itemsUpserted)} مورد)
+                                  </p>
+                                  <StatusBadge tone={meta.tone}>{meta.label}</StatusBadge>
+                                </div>
+                                {j.errorMessage && (
+                                  <p className="break-words text-xs text-destructive">
+                                    {j.errorMessage}
+                                  </p>
+                                )}
+                              </div>
+                              <time
+                                className="shrink-0 text-xs text-muted-foreground"
+                                dateTime={j.createdAt}
+                              >
+                                {faDate(j.createdAt)}
+                              </time>
+                            </li>
+                          );
+                        })}
                       </ul>
                     )
                   ) : !demoData || demoData.activity.length === 0 ? (
