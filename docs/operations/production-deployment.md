@@ -341,7 +341,7 @@ Never run restore drills against `icpe_prod`, the production `postgres` containe
 
 #### PostgreSQL Isolated Restore Drill (Disposable Container & Volume)
 
-Uses a newly created Docker volume (`icpe_pg_drill_${DRILL_ID}`), a disposable `postgres:17-alpine` container on `--network none` with throwaway credentials, never touches `docker compose` or `icpe-plesk`, and cleans up **only** the drill container and volume created by this run:
+Acquires a local `flock` lock before preflight (held until cleanup completes), generates an unpredictable 128-bit `RUN_NONCE` inside the script, builds unique names `icpe_pg_drill_${DRILL_ID}-${RUN_NONCE}` and `icpe_pg_drill_db_${DRILL_ID}-${RUN_NONCE}`, verifies `Driver`, `Options`, `Labels`, `Mountpoint`, and zero attachments before `docker run --network none`, and performs **ownership-proven cleanup** (deletes a container or volume **only** when its live `icpe.restore_run_nonce` label equals this run's `$RUN_NONCE` — covering partial `docker run` failures without ever deleting foreign resources):
 
 ```bash
 set -euo pipefail
@@ -349,17 +349,27 @@ umask 077
 
 PG_BACKUP="${PG_BACKUP:?Set PG_BACKUP to verified /var/backups/icpe-plesk/icpe_prod_<TS>.dump}"
 PG_SHA="${PG_BACKUP}.sha256"
-DRILL_ID="${DRILL_ID:?Set unique DRILL_ID for this isolated PG restore drill}"
+DRILL_ID="${DRILL_ID:?Set DRILL_ID prefix for this isolated PG restore drill}"
+LOCK_FILE="${LOCK_FILE:-/var/lock/icpe-restore-drill.lock}"
 
-[[ "$DRILL_ID" =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]{7,63}$ ]] || { echo "ABORT: invalid DRILL_ID format" >&2; exit 1; }
-DRILL_VOL="icpe_pg_drill_${DRILL_ID}"
-DRILL_CONTAINER="icpe_pg_drill_db_${DRILL_ID}"
+# 1. Acquire exclusive advisory lock BEFORE preflight (held on fd 9 until exit)
+mkdir -p "$(dirname "$LOCK_FILE")"
+exec 9>"$LOCK_FILE"
+flock -n 9 || { echo "ABORT: another restore drill holds lock: $LOCK_FILE" >&2; exit 1; }
 
-# 1. Verify backup integrity before creating any drill resource
+# 2. Validate DRILL_ID and generate unpredictable per-run 128-bit nonce
+[[ "$DRILL_ID" =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]{7,40}$ ]] || { echo "ABORT: invalid DRILL_ID format" >&2; exit 1; }
+RUN_NONCE="$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+[[ "$RUN_NONCE" =~ ^[0-9a-f]{32}$ ]] || { echo "ABORT: failed to generate valid RUN_NONCE" >&2; exit 1; }
+
+DRILL_VOL="icpe_pg_drill_${DRILL_ID}-${RUN_NONCE}"
+DRILL_CONTAINER="icpe_pg_drill_db_${DRILL_ID}-${RUN_NONCE}"
+
+# 3. Verify backup integrity before creating any drill resource
 test -s "$PG_BACKUP"
 sha256sum -c "$PG_SHA" >/dev/null
 
-# 2. Refuse reuse of any existing drill volume or container
+# 4. Refuse reuse of any existing drill volume or container
 if docker volume inspect "$DRILL_VOL" >/dev/null 2>&1; then
   echo "ABORT: drill volume already exists: $DRILL_VOL" >&2
   exit 1
@@ -369,45 +379,72 @@ if docker container inspect "$DRILL_CONTAINER" >/dev/null 2>&1; then
   exit 1
 fi
 
-CREATED_VOL=0
-CREATED_CONTAINER=0
 IN_CLEANUP=0
 cleanup_drill() {
   local rc=$?
   if [[ "$IN_CLEANUP" -eq 1 ]]; then exit "$rc"; fi
   IN_CLEANUP=1
   trap - EXIT INT TERM
-  [[ "$CREATED_CONTAINER" -eq 1 ]] && docker rm -f "$DRILL_CONTAINER" >/dev/null 2>&1 || true
-  [[ "$CREATED_VOL" -eq 1 ]] && docker volume rm "$DRILL_VOL" >/dev/null 2>&1 || true
+
+  # Ownership-proven cleanup: handles partial `docker run` failures without deleting foreign resources
+  if docker container inspect "$DRILL_CONTAINER" >/dev/null 2>&1; then
+    local c_nonce
+    c_nonce="$(docker container inspect --format '{{index .Config.Labels "icpe.restore_run_nonce"}}' "$DRILL_CONTAINER" 2>/dev/null || true)"
+    if [[ "$c_nonce" == "$RUN_NONCE" ]]; then
+      docker rm -f "$DRILL_CONTAINER" >/dev/null 2>&1 || echo "WARN: failed to remove owned drill container $DRILL_CONTAINER" >&2
+    else
+      echo "WARN: refusing to remove container $DRILL_CONTAINER (nonce mismatch; manual inspection required)" >&2
+    fi
+  fi
+
+  if docker volume inspect "$DRILL_VOL" >/dev/null 2>&1; then
+    local v_nonce
+    v_nonce="$(docker volume inspect --format '{{index .Labels "icpe.restore_run_nonce"}}' "$DRILL_VOL" 2>/dev/null || true)"
+    if [[ "$v_nonce" == "$RUN_NONCE" ]]; then
+      docker volume rm "$DRILL_VOL" >/dev/null 2>&1 || echo "WARN: failed to remove owned drill volume $DRILL_VOL" >&2
+    else
+      echo "WARN: refusing to remove volume $DRILL_VOL (nonce mismatch; manual inspection required)" >&2
+    fi
+  fi
+
   exit "$rc"
 }
 trap 'exit 130' INT
 trap 'exit 143' TERM
 trap cleanup_drill EXIT
 
-# 3. Create fresh isolated volume & verify driver/options/labels
-docker volume create --driver local --label "icpe.restore_drill_id=${DRILL_ID}" "$DRILL_VOL" >/dev/null
-CREATED_VOL=1
+# 5. Create fresh isolated volume tagged with RUN_NONCE & verify ownership/driver/options/mountpoint/attachments
+docker volume create --driver local \
+  --label "icpe.restore_drill_id=${DRILL_ID}" \
+  --label "icpe.restore_run_nonce=${RUN_NONCE}" \
+  "$DRILL_VOL" >/dev/null
 
 VOL_PROJECT="$(docker volume inspect --format '{{index .Labels "com.docker.compose.project"}}' "$DRILL_VOL")"
+VOL_NONCE="$(docker volume inspect --format '{{index .Labels "icpe.restore_run_nonce"}}' "$DRILL_VOL")"
 VOL_DRIVER="$(docker volume inspect --format '{{.Driver}}' "$DRILL_VOL")"
 VOL_OPTIONS="$(docker volume inspect --format '{{.Options}}' "$DRILL_VOL")"
+VOL_MOUNT="$(docker volume inspect --format '{{.Mountpoint}}' "$DRILL_VOL")"
+ATTACHED_CONTAINERS="$(docker ps -a --filter "volume=${DRILL_VOL}" --format '{{.ID}}')"
+
 [[ "$VOL_PROJECT" != "icpe-plesk" ]] || { echo "ABORT: drill volume belongs to icpe-plesk" >&2; exit 1; }
+[[ "$VOL_NONCE" == "$RUN_NONCE" ]] || { echo "ABORT: drill volume ownership nonce mismatch (possible race/reuse)" >&2; exit 1; }
 [[ "$VOL_DRIVER" == "local" ]] || { echo "ABORT: unexpected drill volume driver: $VOL_DRIVER" >&2; exit 1; }
 [[ -z "$VOL_OPTIONS" || "$VOL_OPTIONS" == "<no value>" || "$VOL_OPTIONS" == "map[]" ]] || { echo "ABORT: unexpected drill volume options: $VOL_OPTIONS" >&2; exit 1; }
+[[ -n "$VOL_MOUNT" && "$VOL_MOUNT" != "/var/lib/minio"* && "$VOL_MOUNT" != *"icpe-plesk_icpe_plesk_"* ]] || { echo "ABORT: unsafe drill volume mountpoint: $VOL_MOUNT" >&2; exit 1; }
+[[ -z "$ATTACHED_CONTAINERS" ]] || { echo "ABORT: drill volume already attached to container(s): $ATTACHED_CONTAINERS" >&2; exit 1; }
 
-# 4. Start disposable PostgreSQL 17 instance with --network none & throwaway credentials
+# 6. Start disposable PostgreSQL 17 instance with --network none & throwaway credentials
 DRILL_PG_PW="$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')"
 docker run -d --name "$DRILL_CONTAINER" --network none \
   --label "icpe.restore_drill_id=${DRILL_ID}" \
+  --label "icpe.restore_run_nonce=${RUN_NONCE}" \
   -e POSTGRES_USER=drill_admin \
   -e POSTGRES_PASSWORD="$DRILL_PG_PW" \
   -e POSTGRES_DB=drill_restore \
   -v "${DRILL_VOL}:/var/lib/postgresql/data" \
   postgres:17-alpine >/dev/null
-CREATED_CONTAINER=1
 
-# 5. Wait for disposable PostgreSQL readiness (never connects to Production)
+# 7. Wait for disposable PostgreSQL readiness (never connects to Production)
 for i in $(seq 1 30); do
   if docker exec "$DRILL_CONTAINER" pg_isready -U drill_admin -d drill_restore >/dev/null 2>&1; then
     break
@@ -416,11 +453,11 @@ for i in $(seq 1 30); do
 done
 docker exec "$DRILL_CONTAINER" pg_isready -U drill_admin -d drill_restore >/dev/null
 
-# 6. Restore archive and verify row counts strictly inside the disposable container
+# 8. Restore archive and verify row counts strictly inside the disposable container
 docker exec -i "$DRILL_CONTAINER" pg_restore -U drill_admin -d drill_restore --no-owner --exit-on-error < "$PG_BACKUP"
 docker exec "$DRILL_CONTAINER" psql -U drill_admin -d drill_restore -Atc \
   "SELECT 'tenants', COUNT(*) FROM tenants UNION ALL SELECT 'users', COUNT(*) FROM users;"
-echo "PG_ISOLATED_DRILL_OK: $DRILL_ID"
+echo "PG_ISOLATED_DRILL_OK: $DRILL_ID (nonce=$RUN_NONCE)"
 ```
 
 *(Note: line `POSTGRES_PASSWORD="$DRILL_PG_PW"` uses the disposable variable generated in-memory — never `.env` or production credentials. Automated tests validate this script with mocked `docker` commands; live execution against an isolated disposable container has not yet been performed.)*
